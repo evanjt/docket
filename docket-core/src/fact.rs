@@ -27,11 +27,11 @@ pub const FACTS: [(&str, &str); 30] = [
     ),
     (
         "job_clean",
-        "a shell command run in a job's slot worktree once the job is removed and the slot parked, and in a reused slot or the land gate's worktree while free space is below job_clean_below, such as removing build output; a failure is logged to clean.log beside the jobs and fails nothing",
+        "a shell command run in a job's slot worktree as soon as collect, a discard or a remove clears the job and parks the slot, before the change is queued to land, and in a reused slot or the land gate's worktree while free space is below job_clean_below, such as removing build output; a failure is logged to clean.log beside the jobs and fails nothing",
     ),
     (
         "job_clean_below",
-        "GB free on the disk holding a slot below which job_clean runs; unset, it runs on every slot a removed job frees and never on a reused slot or the gate's worktree, set, only while the disk is that short, so warm caches stay while space is ample",
+        "GB free on the disk holding a slot below which job_clean runs; unset, it runs on every slot a cleared job frees and never on a reused slot or the gate's worktree, set, only while the disk is that short, so warm caches stay while space is ample",
     ),
     (
         "traps",

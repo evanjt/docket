@@ -134,11 +134,14 @@ the job parks the slot, its head detached and its ignored files kept, and the ne
 with a warm build. Two facts keep those builds from filling the disk:
 
 ```bash
-docket skills set job_clean "rm -rf target"   # run in a slot once its job is cleared
+docket skills set job_clean "rm -rf target"   # run in a slot once collect clears its job
 docket skills set job_clean_below 100         # only while the slot's disk has under 100 GB free
 ```
 
-With `job_clean` alone, every slot a cleared job frees is cleaned. With `job_clean_below` as well, a
+`collect` clears the job as soon as its change is committed here, before `land` queues it, and
+`collect --discard` clears a failed or lost job the same way: the gate builds in its own worktree,
+so the slot's output is not needed past that point. With `job_clean` alone, every slot a cleared
+job frees is cleaned. With `job_clean_below` as well, a
 slot is cleaned only while its disk is that short, whether it is being freed or reused, and the
 gate run's kept worktree is cleaned between batches on the same terms. A watermark keeps the caches
 warm while space is ample and gives it back before a job runs out. A failing command fails nothing:

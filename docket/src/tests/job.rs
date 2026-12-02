@@ -1228,8 +1228,6 @@ fn built_job(m: &Machine) -> Started {
     fs::create_dir_all(job.worktree.join("target")).unwrap();
     fs::write(job.worktree.join("target/built"), "x").unwrap();
     fs::write(job.worktree.join(".gitignore"), "target\n").unwrap();
-    git(&job.worktree, &["add", ".gitignore"]).unwrap();
-    git(&job.worktree, &["commit", "-qm", "ignore target"]).unwrap();
     job
 }
 

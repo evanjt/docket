@@ -54,6 +54,16 @@ project's `gates` fact in a fresh worktree, with what the `traps` fact says a
 fresh worktree needs (installing dependencies, the test database). Say in your
 first report line that the setting is derived from the `gates` fact.
 
+Read `docket skills job_clean`. Jobs run in slot worktrees that keep their
+build output, so with nothing set each slot's build grows until the disk fills.
+When `job_clean` is unset and the `gates` or `traps` fact names build output
+(a cargo `target`, a bundler cache), set it before the loop: `docket skills set
+job_clean "..."` to a shell command, run in a slot's root, that removes that
+output and nothing a fresh worktree is given by `provision` (never a linked
+`node_modules`), and `docket skills set job_clean_below N` to the GB free under
+which it runs, so warm builds stay while space is ample. Say in your first
+report line that the setting is derived from those facts.
+
 ## The loop
 
 ### 1. Hold the lead

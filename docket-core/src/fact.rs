@@ -6,7 +6,7 @@ use crate::item::Refused;
 use crate::text::quoted;
 
 /// Every fact a project carries, in the order `docket skills` prints them, with its one-line meaning.
-pub const FACTS: [(&str, &str); 28] = [
+pub const FACTS: [(&str, &str); 30] = [
     ("owner", "the owner's name, as the skills address them"),
     (
         "worktree",
@@ -24,6 +24,14 @@ pub const FACTS: [(&str, &str); 28] = [
     (
         "provision",
         "a shell command run in each job's new worktree before the job starts, such as linking node_modules; the job is refused when it fails",
+    ),
+    (
+        "job_clean",
+        "a shell command run in a job's slot worktree once the job is removed and the slot parked, and in a reused slot or the land gate's worktree while free space is below job_clean_below, such as removing build output; a failure is logged to clean.log beside the jobs and fails nothing",
+    ),
+    (
+        "job_clean_below",
+        "GB free on the disk holding a slot below which job_clean runs; unset, it runs on every slot a removed job frees and never on a reused slot or the gate's worktree, set, only while the disk is that short, so warm caches stay while space is ample",
     ),
     (
         "traps",
@@ -330,6 +338,14 @@ pub fn land_bisect(skills: &BTreeMap<String, String>) -> bool {
     effective(skills, "land_bisect").is_none_or(|v| v != "off")
 }
 
+/// The `job_clean` command and its `job_clean_below` watermark in GB free; `None` for either unset.
+#[must_use]
+pub fn job_clean(skills: &BTreeMap<String, String>) -> (Option<String>, Option<u64>) {
+    let cmd = effective(skills, "job_clean").filter(|c| !c.trim().is_empty());
+    let below = effective(skills, "job_clean_below").and_then(|v| v.parse().ok());
+    (cmd, below)
+}
+
 /// The facts docket reads out of a stored set, leaving out retired and unknown keys.
 #[must_use]
 pub fn known(skills: &BTreeMap<String, String>) -> BTreeMap<String, String> {
@@ -347,7 +363,7 @@ pub const CHOICES: [(&str, &[&str]); 2] = [
 ];
 
 /// Facts that hold a whole number above 0.
-pub const COUNTS: [&str; 8] = [
+pub const COUNTS: [&str; 9] = [
     "stale_claim",
     "job_timeout",
     "lead_lapse",
@@ -356,6 +372,7 @@ pub const COUNTS: [&str; 8] = [
     "failure_limit",
     "sendback_limit",
     "land_batch",
+    "job_clean_below",
 ];
 
 /// The keys a `models` entry may name: a build's complexity, then the audit, plan and lead roles.

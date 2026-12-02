@@ -386,6 +386,7 @@ fn lander(ctx: &mut Ctx, slug: &str, here: &Here, work: &str) -> Result<i32> {
             gate: &gate,
             bisect,
             resolve: resolve.as_deref(),
+            clean: job::Clean::of(&skills),
         };
         if let Err(e) = run.batch(ctx, &picked) {
             run.requeue(ctx, &picked);
@@ -403,6 +404,9 @@ struct Run<'a> {
     bisect: bool,
     /// The `land_resolve` fact's command, run on a conflicting merge.
     resolve: Option<&'a str>,
+    /// The `job_clean` facts: the kept worktree is cleaned between batches only while the disk is
+    /// short, since its warm build is what makes a gate run quick.
+    clean: job::Clean,
 }
 
 /// How a set of builds fared at the gate.
@@ -834,6 +838,8 @@ impl Run<'_> {
             if git(&tree, &["checkout", "--quiet", "--force", "--detach", base]).is_ok()
                 && git(&tree, &["clean", "-ffdq"]).is_ok()
             {
+                let logs = self.here.dir.parent().unwrap_or(&self.here.dir);
+                self.clean.tidy(job::Moment::Gate, &tree, logs);
                 return Ok(());
             }
             let _ = git(

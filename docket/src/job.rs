@@ -6,6 +6,7 @@
 use std::fmt::Write as _;
 use std::fs;
 use std::io;
+use std::io::Write as _;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -824,6 +825,8 @@ pub struct Spec {
     pub role: String,
     /// A shell command run in the new worktree before the session starts.
     pub provision: Option<String>,
+    /// What cleans a reused slot while the disk is short.
+    pub clean: Clean,
     /// The repository the item names, under the project root; none is the `checkout` fact's.
     pub repo: Option<String>,
     pub launch: Launch,
@@ -990,6 +993,8 @@ pub fn run(
     let worktree = if let Some(slot) = parked_slot(checkout, stem)? {
         git(&slot, &["checkout", "--quiet", &spec.branch])?;
         reset_submodules(&slot)?;
+        spec.clean
+            .tidy(Moment::Reused, &slot, dir.parent().unwrap_or(&dir));
         slot
     } else {
         let worktree = (1..=u32::MAX)
@@ -1261,6 +1266,123 @@ fn provision(dir: &Path, cmd: Option<&str>) -> Result<(), String> {
         out.status,
         text.trim()
     ))
+}
+
+/// The `job_clean` fact's command and its `job_clean_below` watermark, read once where a job is
+/// started or removed or a gate run begins.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Clean {
+    pub cmd: Option<String>,
+    /// GB free below which a tree is cleaned; `None` cleans every freed slot and nothing else.
+    pub below: Option<u64>,
+}
+
+/// When a tree is looked at for cleaning.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Moment {
+    /// A removed job's slot, parked for the next job.
+    Freed,
+    /// A parked slot about to take a job.
+    Reused,
+    /// The land gate's worktree, reset for the next batch.
+    Gate,
+}
+
+impl Moment {
+    fn word(self) -> &'static str {
+        match self {
+            Moment::Freed => "freed",
+            Moment::Reused => "reused",
+            Moment::Gate => "gate",
+        }
+    }
+}
+
+impl Clean {
+    #[must_use]
+    pub fn of(skills: &std::collections::BTreeMap<String, String>) -> Self {
+        let (cmd, below) = docket_core::fact::job_clean(skills);
+        Self { cmd, below }
+    }
+
+    /// Whether a tree is cleaned at `at` with `free` GB left on its disk. Without a watermark only a
+    /// freed slot is, since a reused slot was cleaned when it was freed and the gate's worktree is
+    /// kept warm on purpose. With one, any tree is while the disk is short, and a disk that cannot
+    /// be read counts as short: losing a warm cache costs a rebuild, a full disk crashes jobs.
+    #[must_use]
+    pub fn due(&self, at: Moment, free: Option<u64>) -> bool {
+        match (self.cmd.as_deref(), self.below) {
+            (None, _) => false,
+            (Some(_), None) => at == Moment::Freed,
+            (Some(_), Some(below)) => free.is_none_or(|f| f < below),
+        }
+    }
+
+    /// The command run in `tree` when due, its outcome appended to `clean.log` in `log_dir` and
+    /// printed to stderr. Never fails: a cleanup that breaks must not stop a job or a landing.
+    pub fn tidy(&self, at: Moment, tree: &Path, log_dir: &Path) {
+        let Some(cmd) = self.cmd.as_deref() else {
+            return;
+        };
+        let before = free_gb(tree);
+        if !self.due(at, before) {
+            return;
+        }
+        let ran = Command::new("sh")
+            .arg("-c")
+            .arg(cmd)
+            .current_dir(tree)
+            .stdin(Stdio::null())
+            .output();
+        let after = free_gb(tree);
+        let shown = |gb: Option<u64>| gb.map_or_else(|| "?".to_string(), |g| g.to_string());
+        let outcome = match ran {
+            Ok(out) if out.status.success() => "done".to_string(),
+            Ok(out) => {
+                let text = format!(
+                    "{}{}",
+                    String::from_utf8_lossy(&out.stdout),
+                    String::from_utf8_lossy(&out.stderr)
+                );
+                let last: Vec<&str> = text.trim().lines().rev().take(5).collect();
+                let last: Vec<&str> = last.into_iter().rev().collect();
+                format!("failed ({}): {}", out.status, last.join(" | "))
+            }
+            Err(e) => format!("failed to start: {e}"),
+        };
+        let line = format!(
+            "{} job_clean {} {}: {outcome}, {} GB free before, {} after",
+            now(),
+            at.word(),
+            tree.display(),
+            shown(before),
+            shown(after)
+        );
+        eprintln!("{line}");
+        let _ = fs::create_dir_all(log_dir);
+        if let Ok(mut f) = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(log_dir.join("clean.log"))
+        {
+            let _ = writeln!(f, "{line}");
+        }
+    }
+}
+
+/// Whole GB free to an unprivileged user on the disk holding `path`, as `df -h` counts them.
+#[must_use]
+pub fn free_gb(path: &Path) -> Option<u64> {
+    use std::os::unix::ffi::OsStrExt;
+    let c = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
+    // SAFETY: statvfs writes only into the zeroed struct passed, and `c` is a valid C string.
+    let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::statvfs(c.as_ptr(), &raw mut st) } != 0 {
+        return None;
+    }
+    #[allow(clippy::unnecessary_cast)]
+    let bytes = (st.f_bavail as u64).saturating_mul(st.f_frsize as u64);
+    Some(bytes / (1 << 30))
 }
 
 /// A command run in the background under the recording shell, as a job's session is, with nothing
@@ -1614,11 +1736,12 @@ pub fn kill(dir: &Path) -> Result<(), String> {
 }
 
 /// Remove a job that has ended: its worktree, or each of its repositories', its branch in the
-/// checkout unless kept, and its directory.
+/// checkout unless kept, and its directory. A slot worktree is parked for the next job and `clean`
+/// run in it when due.
 ///
 /// # Errors
 /// The job is still running, or git refuses to remove the worktree or the branch.
-pub fn remove(dir: &Path, keep_branch: bool) -> Result<(), String> {
+pub fn remove(dir: &Path, keep_branch: bool, clean: &Clean) -> Result<(), String> {
     let at = now();
     let r = row(dir, at).ok_or_else(|| format!("{}: no job here", dir.display()))?;
     if r.state == State::Running {
@@ -1655,6 +1778,7 @@ pub fn remove(dir: &Path, keep_branch: bool) -> Result<(), String> {
             .is_some_and(|n| n.to_string_lossy().contains(&format!("-{SLOT}")));
         if slot {
             park(worktree)?;
+            clean.tidy(Moment::Freed, worktree, dir.parent().unwrap_or(dir));
         } else {
             git(&checkout, &["worktree", "remove", "--force", &r.worktree])?;
         }

@@ -100,9 +100,27 @@ fn test_the_old_loops_facts_are_retired() {
         "checkout",
         "models",
         "provision",
+        "job_clean",
+        "job_clean_below",
     ] {
         assert!(meaning(key).is_some(), "{key}");
     }
+}
+
+#[test]
+fn test_job_clean_below_holds_a_count_and_reads_with_its_command() {
+    assert!(check("job_clean_below", "lots").is_err());
+    assert!(check("job_clean_below", "0").is_err());
+    assert!(check("job_clean_below", "100").is_ok());
+    assert_eq!(job_clean(&skills(&[])), (None, None));
+    assert_eq!(
+        job_clean(&skills(&[
+            ("job_clean", "rm -rf target"),
+            ("job_clean_below", "100")
+        ])),
+        (Some("rm -rf target".to_string()), Some(100))
+    );
+    assert_eq!(job_clean(&skills(&[("job_clean", "  ")])), (None, None));
 }
 
 #[test]

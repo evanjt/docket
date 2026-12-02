@@ -83,7 +83,7 @@ pub fn job(flags: &Flags, what: &JobCmd) -> Result<i32> {
             keep_branch,
         } => {
             let dir = job::find(&root, name, flags.project.as_deref()).map_err(Fail::refused)?;
-            job::remove(&dir, *keep_branch).map_err(Fail::refused)?;
+            job::remove(&dir, *keep_branch, &clean_of(&dir)).map_err(Fail::refused)?;
             println!("removed {name}");
             Ok(0)
         }
@@ -108,6 +108,24 @@ pub fn job(flags: &Flags, what: &JobCmd) -> Result<i32> {
             let dir = job::find(&root, name, flags.project.as_deref()).map_err(Fail::refused)?;
             println!("{}", job::tail(&dir, *n));
             Ok(0)
+        }
+    }
+}
+
+/// The `job_clean` facts of the project the job in `dir` belongs to. A server that cannot be
+/// reached cleans nothing rather than keep the job from being removed.
+fn clean_of(dir: &std::path::Path) -> job::Clean {
+    let Some(project) = job::row(dir, job::now()).map(|r| r.project) else {
+        return job::Clean::default();
+    };
+    let facts = Ctx::new(false, Some(project.clone()), None)
+        .map_err(|e| e.to_string())
+        .and_then(|ctx| ctx.api.facts(&project).map_err(|e| e.to_string()));
+    match facts {
+        Ok(f) => job::Clean::of(&f.skills),
+        Err(e) => {
+            eprintln!("job_clean not read for {project}, nothing cleaned: {e}");
+            job::Clean::default()
         }
     }
 }
@@ -157,7 +175,9 @@ fn run(flags: &Flags, root: &std::path::Path, asked: &Asked) -> Result<i32> {
     for r in &named {
         checkouts.push((r.clone(), checkout(&mut ctx, &slug, Some(r))?));
     }
-    let provision = ctx.api.facts(&slug)?.skills.get("provision").cloned();
+    let facts = ctx.api.facts(&slug)?.skills;
+    let provision = facts.get("provision").cloned();
+    let clean = job::Clean::of(&facts);
     let spec = Spec {
         project: slug.clone(),
         id: crate::ctx::id(id)?,
@@ -167,6 +187,7 @@ fn run(flags: &Flags, root: &std::path::Path, asked: &Asked) -> Result<i32> {
         effort: effort.filter(|e| !e.is_empty()).map(str::to_string),
         role: role.to_string(),
         provision,
+        clean,
         repo,
         launch: Launch {
             reporter: std::env::current_exe().ok(),

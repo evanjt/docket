@@ -129,6 +129,21 @@ inside a submodule becomes a commit in the lead's own clone of that submodule, o
 for the job and pushed nowhere, and the job's commit points at it. A change that cannot be
 committed leaves the job where it ran, to collect again. `jobs --wait` returns once one of the running jobs ends.
 
+A job runs in a slot worktree beside the machine's checkout (`<project>-slot1`, `-slot2`). Clearing
+the job parks the slot, its head detached and its ignored files kept, and the next job there starts
+with a warm build. Two facts keep those builds from filling the disk:
+
+```bash
+docket skills set job_clean "rm -rf target"   # run in a slot once its job is cleared
+docket skills set job_clean_below 100         # only while the slot's disk has under 100 GB free
+```
+
+With `job_clean` alone, every slot a cleared job frees is cleaned. With `job_clean_below` as well, a
+slot is cleaned only while its disk is that short, whether it is being freed or reused, and the
+gate run's kept worktree is cleaned between batches on the same terms. A watermark keeps the caches
+warm while space is ample and gives it back before a job runs out. A failing command fails nothing:
+its outcome goes to `clean.log` beside the project's jobs.
+
 ```bash
 docket land [T14 ...]                # queue finished builds; default: every claim reading to land
 docket land --back T14 "why"         # give one build of a failed gate run back, requeue the rest

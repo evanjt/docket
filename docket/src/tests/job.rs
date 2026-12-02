@@ -339,6 +339,7 @@ impl Machine {
             effort: Some("high".into()),
             role: "build".into(),
             provision: None,
+            clean: Clean::default(),
             repo: None,
             launch: Launch {
                 reporter: None,
@@ -459,7 +460,7 @@ fn test_a_job_in_several_repositories_holds_a_worktree_of_each_on_its_branch_in_
     assert!(changes[0].change.patch.contains("new.txt"), "{changes:?}");
     assert!(changes[1].change.is_empty());
 
-    remove(&started.dir, false).unwrap();
+    remove(&started.dir, false, &Clean::default()).unwrap();
     assert!(!started.dir.exists());
     for co in [m.checkout(), lanterns] {
         assert_eq!(git(&co, &["worktree", "list"]).unwrap().lines().count(), 1);
@@ -832,7 +833,7 @@ fn test_removing_a_lead_job_leaves_the_checkout_and_its_branch() {
     };
     fs::write(dir.join("meta.json"), serde_json::to_string(&meta).unwrap()).unwrap();
     fs::write(dir.join("exit"), "0").unwrap();
-    remove(&dir, false).unwrap();
+    remove(&dir, false, &Clean::default()).unwrap();
     assert!(!dir.exists());
     assert!(m.checkout().join(".git").exists());
     let branch = git(&m.checkout(), &["branch", "--show-current"]).unwrap();
@@ -856,7 +857,7 @@ fn test_a_removed_job_parks_its_worktree_and_the_next_job_reuses_it() {
     fs::write(first.worktree.join("target/built"), "x").unwrap();
     fs::write(first.worktree.join(".gitignore"), "target\n").unwrap();
     fs::write(first.worktree.join("stray"), "x").unwrap();
-    remove(&first.dir, false).unwrap();
+    remove(&first.dir, false, &Clean::default()).unwrap();
     assert!(
         first.worktree.is_dir(),
         "the worktree is parked, not removed"
@@ -1185,4 +1186,121 @@ fn test_a_submodule_a_job_staged_without_checking_it_out_stays_in_its_change() {
     git_as(repo, &["apply", "--index", "p.patch"]);
     assert_eq!(git_as(repo, &["ls-tree", "HEAD", "x"]), "");
     assert!(git_as(repo, &["ls-files", "--stage", "x"]).starts_with("160000"));
+}
+
+#[test]
+fn test_job_clean_runs_on_every_freed_slot_without_a_watermark_and_only_when_short_with_one() {
+    let always = Clean {
+        cmd: Some("true".into()),
+        below: None,
+    };
+    assert!(always.due(Moment::Freed, Some(500)));
+    assert!(always.due(Moment::Freed, None));
+    assert!(!always.due(Moment::Reused, Some(1)));
+    assert!(!always.due(Moment::Gate, Some(1)));
+
+    let short = Clean {
+        cmd: Some("true".into()),
+        below: Some(100),
+    };
+    for at in [Moment::Freed, Moment::Reused, Moment::Gate] {
+        assert!(short.due(at, Some(99)), "{at:?}");
+        assert!(!short.due(at, Some(100)), "{at:?}");
+        assert!(
+            short.due(at, None),
+            "an unreadable disk counts as short: {at:?}"
+        );
+    }
+    assert!(!Clean::default().due(Moment::Freed, Some(0)));
+}
+
+/// A finished job in a slot whose ignored `target/` holds build output.
+fn built_job(m: &Machine) -> Started {
+    let mut job = run(
+        &Machine::spec("lead/t14-1"),
+        &m.checkout(),
+        &m.state(),
+        &[],
+        &m.runner("true"),
+    )
+    .unwrap();
+    job.child.wait().unwrap();
+    fs::create_dir_all(job.worktree.join("target")).unwrap();
+    fs::write(job.worktree.join("target/built"), "x").unwrap();
+    fs::write(job.worktree.join(".gitignore"), "target\n").unwrap();
+    git(&job.worktree, &["add", ".gitignore"]).unwrap();
+    git(&job.worktree, &["commit", "-qm", "ignore target"]).unwrap();
+    job
+}
+
+#[test]
+fn test_removing_a_job_runs_job_clean_in_its_parked_slot() {
+    let m = Machine::new();
+    let job = built_job(&m);
+    let clean = Clean {
+        cmd: Some("rm -rf target; pwd > ../cleaned-in".into()),
+        below: None,
+    };
+    remove(&job.dir, false, &clean).unwrap();
+    assert!(job.worktree.is_dir(), "the slot is parked, not removed");
+    assert!(!job.worktree.join("target").exists());
+    let at = fs::read_to_string(m.tmp.path().join("cleaned-in")).unwrap();
+    assert_eq!(
+        fs::canonicalize(at.trim()).unwrap(),
+        fs::canonicalize(&job.worktree).unwrap()
+    );
+    let log = fs::read_to_string(m.state().join("o-sample/clean.log")).unwrap();
+    assert!(
+        log.contains("job_clean freed") && log.contains("done"),
+        "{log}"
+    );
+}
+
+#[test]
+fn test_a_failing_job_clean_is_logged_and_the_job_is_still_removed() {
+    let m = Machine::new();
+    let job = built_job(&m);
+    let clean = Clean {
+        cmd: Some("echo disk says no >&2; exit 3".into()),
+        below: None,
+    };
+    remove(&job.dir, false, &clean).unwrap();
+    assert!(!job.dir.exists());
+    assert!(
+        git(
+            &m.checkout(),
+            &["rev-parse", "--verify", "-q", "lead/t14-1"]
+        )
+        .is_err()
+    );
+    let log = fs::read_to_string(m.state().join("o-sample/clean.log")).unwrap();
+    assert!(
+        log.contains("failed") && log.contains("disk says no"),
+        "{log}"
+    );
+}
+
+#[test]
+fn test_a_reused_slot_is_cleaned_before_its_job_starts_while_the_disk_is_short() {
+    let m = Machine::new();
+    let first = built_job(&m);
+    remove(&first.dir, false, &Clean::default()).unwrap();
+    assert!(first.worktree.join("target/built").exists());
+
+    git(&m.checkout(), &["branch", "lead/t15-2"]).unwrap();
+    let spec = Spec {
+        clean: Clean {
+            cmd: Some("rm -rf target".into()),
+            below: Some(u64::MAX),
+        },
+        ..Machine::spec("lead/t15-2")
+    };
+    let program = m.runner("test -e target && echo warm > saw || echo cold > saw");
+    let mut second = run(&spec, &m.checkout(), &m.state(), &[], &program).unwrap();
+    second.child.wait().unwrap();
+    assert_eq!(second.worktree, first.worktree);
+    assert_eq!(
+        fs::read_to_string(second.worktree.join("saw")).unwrap(),
+        "cold\n"
+    );
 }

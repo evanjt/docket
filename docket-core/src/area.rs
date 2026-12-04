@@ -20,6 +20,15 @@ pub struct Area {
     pub history: bool,
 }
 
+/// The area a filing with no area of its own goes to: the first, in position order, that takes open items.
+#[must_use]
+pub fn default_open(all: &[Area]) -> Option<String> {
+    all.iter()
+        .filter(|a| !a.history)
+        .min_by_key(|a| a.position)
+        .map(|a| a.name.clone())
+}
+
 /// An area as `/areas` lists it: the row's id and the area.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Row {

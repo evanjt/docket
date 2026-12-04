@@ -128,3 +128,12 @@ fn test_open_into_refuses_a_history_area_and_lists_the_others() {
         "{why}"
     );
 }
+
+#[test]
+fn test_an_ask_with_no_plan_area_takes_the_first_area_that_accepts_open_items() {
+    let mut old = area("archive", 1);
+    old.history = true;
+    let all = [old, area("harbour", 2), area("quay", 3)];
+    assert_eq!(default_open(&all).as_deref(), Some("harbour"));
+    assert_eq!(default_open(&all[..1]), None);
+}

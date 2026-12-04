@@ -139,7 +139,7 @@ fn open_ask(ctx: &mut Ctx, title: &str) -> Result<Option<String>> {
 }
 
 /// Asks the owner to push the published ref, unless that ask is open already. It is filed in the
-/// area of the first of `plans` that has one. The ask carries every push command, each
+/// area of the first of `plans` that has one, else the project's first area that takes open items. The ask carries every push command, each
 /// submodule's before the parent's.
 pub fn ask_push(ctx: &mut Ctx, target: &Publish, groups: &[Group], pushes: &[String]) {
     if let Err(why) = file_push(ctx, target, groups, pushes) {
@@ -163,6 +163,13 @@ fn file_push(ctx: &mut Ctx, target: &Publish, groups: &[Group], pushes: &[String
             area = Some(a.to_string());
             break;
         }
+    }
+    if area.is_none() {
+        let slug = ctx.project()?;
+        let found = ctx.api.get("/areas", &[("project", slug)])?;
+        let rows: Vec<docket_core::area::Row> = serde_json::from_value(found).unwrap_or_default();
+        let all: Vec<docket_core::area::Area> = rows.into_iter().map(|r| r.area).collect();
+        area = docket_core::area::default_open(&all);
     }
     let command = pushes.join("\n");
     let mut req = docket_core::api::NewRequest {

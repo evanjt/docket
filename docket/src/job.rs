@@ -1273,7 +1273,7 @@ fn provision(dir: &Path, cmd: Option<&str>) -> Result<(), String> {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Clean {
     pub cmd: Option<String>,
-    /// GB free below which a tree is cleaned; `None` cleans every freed slot and nothing else.
+    /// GB free below which a tree is cleaned; every freed slot is cleaned either way; `None` adds nothing else.
     pub below: Option<u64>,
 }
 
@@ -1305,16 +1305,17 @@ impl Clean {
         Self { cmd, below }
     }
 
-    /// Whether a tree is cleaned at `at` with `free` GB left on its disk. Without a watermark only a
-    /// freed slot is, since a reused slot was cleaned when it was freed and the gate's worktree is
-    /// kept warm on purpose. With one, any tree is while the disk is short, and a disk that cannot
-    /// be read counts as short: losing a warm cache costs a rebuild, a full disk crashes jobs.
+    /// Whether a tree is cleaned at `at` with `free` GB left on its disk. A freed slot is always
+    /// cleaned. Without a watermark nothing else is, since a reused slot was cleaned when it was
+    /// freed and the gate's worktree is kept warm on purpose. A watermark is a failsafe added on
+    /// top: a reused slot or the gate is also cleaned while the disk is short, and a disk that
+    /// cannot be read counts as short: losing a warm cache costs a rebuild, a full disk crashes jobs.
     #[must_use]
     pub fn due(&self, at: Moment, free: Option<u64>) -> bool {
         match (self.cmd.as_deref(), self.below) {
             (None, _) => false,
             (Some(_), None) => at == Moment::Freed,
-            (Some(_), Some(below)) => free.is_none_or(|f| f < below),
+            (Some(_), Some(below)) => at == Moment::Freed || free.is_none_or(|f| f < below),
         }
     }
 

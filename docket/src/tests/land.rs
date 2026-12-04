@@ -178,3 +178,25 @@ fn test_the_builds_of_a_dead_batch_still_gating_are_those_picked() {
     let picked = ["T2".to_string(), "T3".to_string()];
     assert_eq!(still_gating(&rows, &picked), ["T2"]);
 }
+
+#[test]
+fn test_a_build_in_two_repositories_closes_only_when_the_last_has_landed() {
+    let first = settle(None, "app@abc1234", &["lib".to_string()]);
+    assert_eq!(first, Settled::Wait("app@abc1234".to_string()));
+    let last = settle(Some("app@abc1234"), "lib@def5678", &[]);
+    assert_eq!(last, Settled::Close("app@abc1234 lib@def5678".to_string()));
+}
+
+#[test]
+fn test_a_build_in_one_repository_closes_with_its_sha_alone() {
+    assert_eq!(
+        settle(None, "abc1234", &[]),
+        Settled::Close("abc1234".to_string())
+    );
+}
+
+#[test]
+fn test_the_repositories_landed_so_far_are_kept_across_each_requeue() {
+    let mid = settle(Some("a@1"), "b@2", &["c".to_string()]);
+    assert_eq!(mid, Settled::Wait("a@1 b@2".to_string()));
+}

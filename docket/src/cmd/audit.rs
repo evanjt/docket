@@ -997,11 +997,9 @@ fn job_branches(ctx: &mut Ctx, slug: &str, project: &Value, prune: bool) -> Resu
     if dirs.is_empty() {
         return Ok(());
     }
-    let filter = serde_json::json!({ "project": slug }).to_string();
-    let items = ctx.api.get(
-        "/items",
-        &[("filter", filter), ("range", "[0,99999]".to_string())],
-    )?;
+    let items = ctx
+        .api
+        .every("/items", &serde_json::json!({ "project": slug }))?;
     let states: HashMap<String, String> = items
         .as_array()
         .into_iter()
@@ -1075,11 +1073,8 @@ fn closed_off_integration(
     if dirs.is_empty() {
         return Ok(Vec::new());
     }
-    let filter = serde_json::json!({ "project": slug, "state": "done" }).to_string();
-    let rows = ctx.api.get(
-        "/items",
-        &[("filter", filter), ("range", "[0,99999]".to_string())],
-    )?;
+    let filter = serde_json::json!({ "project": slug, "state": "done" });
+    let rows = ctx.api.every("/items", &filter)?;
     let done: Vec<Value> = rows
         .as_array()
         .into_iter()

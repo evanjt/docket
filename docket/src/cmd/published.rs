@@ -113,14 +113,8 @@ pub fn offer(ctx: &mut Ctx) -> Option<String> {
         .as_secs();
     let now = i64::try_from(now).ok()?;
     let slug = ctx.project().ok()?;
-    let filter = serde_json::json!({ "project": slug, "state": "done" }).to_string();
-    let rows = ctx
-        .api
-        .get(
-            "/items",
-            &[("filter", filter), ("range", "[0,99999]".into())],
-        )
-        .ok()?;
+    let filter = serde_json::json!({ "project": slug, "state": "done" });
+    let rows = ctx.api.every("/items", &filter).ok()?;
     let covered: Vec<&String> = p.publications.iter().flat_map(|q| &q.plans).collect();
     let unpublished: Vec<String> = rows
         .as_array()?

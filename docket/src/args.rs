@@ -251,6 +251,9 @@ pub enum Cmd {
         /// the plan it is filed under; without --release it takes the plan's release, and it may not name a later one
         #[arg(long, value_name = "PLAN")]
         parent: Option<String>,
+        /// the item that named it, recorded as its origin when it is filed
+        #[arg(long, value_name = "ID")]
+        origin: Option<String>,
     },
     /// file a side finding as a low-priority ticket
     Add {

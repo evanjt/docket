@@ -225,6 +225,7 @@ fn run_write(ctx: &mut Ctx, cmd: &Cmd) -> Result<i32> {
             repo,
             area,
             parent,
+            origin,
         } => write::new(
             ctx,
             &write::New {
@@ -240,6 +241,7 @@ fn run_write(ctx: &mut Ctx, cmd: &Cmd) -> Result<i32> {
                 repo,
                 area: area.as_ref(),
                 parent: parent.as_ref(),
+                origin: origin.as_ref(),
             },
         ),
         Cmd::Add {

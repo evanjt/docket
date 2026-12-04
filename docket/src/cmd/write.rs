@@ -165,6 +165,7 @@ pub struct New<'a> {
     pub repo: &'a [String],
     pub area: Option<&'a String>,
     pub parent: Option<&'a String>,
+    pub origin: Option<&'a String>,
 }
 
 /// # Errors
@@ -187,6 +188,7 @@ pub fn new(ctx: &mut Ctx, n: &New) -> Result<i32> {
         repo: (!n.repo.is_empty()).then(|| n.repo.join(",")),
         area: n.area.cloned(),
         parent: n.parent.cloned(),
+        origin: n.origin.cloned(),
     };
     let out: Opened = ctx.api.post("new", &req)?;
     opened(ctx, &out, body.as_deref());

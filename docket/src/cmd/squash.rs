@@ -285,11 +285,9 @@ fn landings(ctx: &mut Ctx, slug: &str, repo: &Path, from: &str, tip: &str) -> Re
         at.extend(brought.lines().map(|l| (l.to_string(), i)));
         before.clone_from(&s.sha);
     }
-    let filter = serde_json::json!({ "project": slug }).to_string();
-    let rows = ctx.api.get(
-        "/items",
-        &[("filter", filter), ("range", "[0,99999]".to_string())],
-    )?;
+    let rows = ctx
+        .api
+        .every("/items", &serde_json::json!({ "project": slug }))?;
     let rows: &[Value] = rows.as_array().map_or(&[], Vec::as_slice);
     let plan_of: HashMap<i64, &str> = rows
         .iter()

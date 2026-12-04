@@ -90,7 +90,7 @@ fn step_of(req: &LandRequest) -> Result<Step, Failure> {
     match req.action.as_str() {
         "queue" => Ok(Step {
             kind: "land_queued",
-            note: None,
+            note: given(req.log.as_deref()).map(str::to_string),
             data,
         }),
         "gating" => {

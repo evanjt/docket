@@ -1203,7 +1203,8 @@ fn test_job_clean_runs_on_every_freed_slot_without_a_watermark_and_only_when_sho
         cmd: Some("true".into()),
         below: Some(100),
     };
-    for at in [Moment::Freed, Moment::Reused, Moment::Gate] {
+    assert!(short.due(Moment::Freed, Some(500)));
+    for at in [Moment::Reused, Moment::Gate] {
         assert!(short.due(at, Some(99)), "{at:?}");
         assert!(!short.due(at, Some(100)), "{at:?}");
         assert!(

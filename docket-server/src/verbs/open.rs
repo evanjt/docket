@@ -61,6 +61,7 @@ pub async fn add(
         repo: None,
         area: req.area,
         parent: req.parent,
+        origin: None,
     };
     open_item(call, as_new, req.from, from).await.map(Json)
 }
@@ -197,6 +198,15 @@ async fn open_item(
         crate::verbs::turn::ensure_owner_room(&call).await?;
     }
     let plan = parent_plan(&call, req.parent.as_deref()).await?;
+    let named_origin = match req
+        .origin
+        .as_deref()
+        .map(str::trim)
+        .filter(|o| !o.is_empty())
+    {
+        Some(id) => Some(call.item(id).await?),
+        None => None,
+    };
     let release_id = match (req.release.as_deref(), &plan) {
         (Some(given), _) => release_id(&call.tx.conn, &call.slug, given).await?,
         (None, Some(plan)) => plan.release_id,
@@ -245,6 +255,9 @@ async fn open_item(
         )
         .await?;
     let mut r = call.tx.fresh(r.rid).await?;
+    if let Some(origin) = &named_origin {
+        call.tx.set_link(r.rid, "origin", origin.rid, false).await?;
+    }
     if let Some(plan) = &plan {
         r = file_under(&mut call, plan, &r).await?;
     }

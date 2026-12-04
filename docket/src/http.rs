@@ -34,6 +34,18 @@ impl Api {
             .map_err(|e| failed(&self.base, &e))
     }
 
+    /// Every row of a listing route that `filter` matches, in `rid` order, read a page at a time
+    /// because the server answers at most a page per request.
+    ///
+    /// # Errors
+    /// The server cannot be reached, or refuses.
+    pub fn every(&self, path: &str, filter: &Value) -> Result<Value> {
+        self.client
+            .all(path, filter, r#"["rid","ASC"]"#)
+            .map(Value::Array)
+            .map_err(|e| failed(&self.base, &e))
+    }
+
     /// A write verb, its answer read as `T`.
     ///
     /// # Errors

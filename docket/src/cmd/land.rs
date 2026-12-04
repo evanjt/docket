@@ -756,22 +756,63 @@ impl Run<'_> {
             let branch = m.row.claim_branch.clone().unwrap_or_default();
             let short =
                 git(&self.here.repo, &["rev-parse", "--short", &m.sha]).map_err(Fail::refused)?;
-            let req = CloseRequest {
-                common: self.common(&branch),
-                id: m.row.id.clone(),
-                resolution: Some(short.clone()),
-                gates: Some("passed".to_string()),
-                runner: None,
-                model: None,
-            };
-            let _: Closed = ctx.api.post("close", &req)?;
-            eprintln!("landed {} as {short}", m.row.id);
+            let (mine, awaiting) = self.sides(ctx, &m.row.id, &branch, &short)?;
+            let prior = m.row.claim_land.as_ref().and_then(|l| l.note.as_deref());
+            match settle(prior, &mine, &awaiting) {
+                Settled::Wait(landed) => {
+                    self.step(ctx, &m.row, "queue", |r| r.log = Some(landed))?;
+                    eprintln!(
+                        "landed {} as {mine}; it still awaits {}",
+                        m.row.id,
+                        awaiting.join(", ")
+                    );
+                }
+                Settled::Close(resolution) => {
+                    let req = CloseRequest {
+                        common: self.common(&branch),
+                        id: m.row.id.clone(),
+                        resolution: Some(resolution.clone()),
+                        gates: Some("passed".to_string()),
+                        runner: None,
+                        model: None,
+                    };
+                    let _: Closed = ctx.api.post("close", &req)?;
+                    eprintln!("landed {} as {resolution}", m.row.id);
+                }
+            }
             if let Err(why) = git(&self.here.repo, &["branch", "-D", &branch]) {
                 eprintln!("{branch} is kept: {why}");
             }
         }
         self.clear();
         Ok(())
+    }
+
+    /// This repository's `REPO@SHA` for a build naming several repositories (the bare sha for one
+    /// naming one), and the other repositories that still hold its branch.
+    fn sides(
+        &self,
+        ctx: &mut Ctx,
+        id: &str,
+        branch: &str,
+        short: &str,
+    ) -> Result<(String, Vec<String>)> {
+        let item = ctx.read(&format!("/show/{id}"), &[])?;
+        let named = crate::cmd::dispatch::repos_named(&item);
+        if named.len() < 2 {
+            return Ok((short.to_string(), Vec::new()));
+        }
+        let mut mine = short.to_string();
+        let mut awaiting = Vec::new();
+        for name in named.iter().map(|n| n.as_deref().unwrap_or(".")) {
+            let dir = crate::cmd::dispatch::lead_repo(ctx, self.slug, Some(name))?;
+            if crate::cmd::dispatch::same_repo(&dir, &self.here.repo) {
+                mine = format!("{name}@{short}");
+            } else if has_branch(&dir, branch) {
+                awaiting.push(name.to_string());
+            }
+        }
+        Ok((mine, awaiting))
     }
 
     /// Each build of a batch that did not land recorded as failed with why, and the worktree removed.
@@ -876,6 +917,31 @@ fn unmerged(tree: &Path) -> Vec<String> {
 /// Whether `tip` is `sha` or has it as an ancestor.
 fn descends(tree: &Path, sha: &str, tip: &str) -> bool {
     !sha.is_empty() && git(tree, &["merge-base", "--is-ancestor", sha, tip]).is_ok()
+}
+
+/// What a build does once it has landed in one repository: closes with every `REPO@SHA`, or waits
+/// with those landed so far while `awaiting` repositories still hold its branch.
+#[derive(Debug, PartialEq, Eq)]
+enum Settled {
+    Close(String),
+    Wait(String),
+}
+
+/// `prior` is the note the build was last queued with, the `REPO@SHA` words landed before; `mine`
+/// is this repository's. A build naming one repository has no prior and nothing awaiting.
+fn settle(prior: Option<&str>, mine: &str, awaiting: &[String]) -> Settled {
+    let mut landed: Vec<&str> = prior
+        .unwrap_or_default()
+        .split_whitespace()
+        .filter(|w| w.contains('@'))
+        .collect();
+    landed.push(mine);
+    let words = landed.join(" ");
+    if awaiting.is_empty() {
+        Settled::Close(words)
+    } else {
+        Settled::Wait(words)
+    }
 }
 
 fn has_branch(repo: &Path, branch: &str) -> bool {

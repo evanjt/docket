@@ -182,7 +182,7 @@ fn from_line(named: &[Option<String>], pushes: &[Push]) -> String {
 
 /// The repositories an item changes, as the server reads them; one `None`, the `checkout` fact's,
 /// for an item naming none.
-fn repos_named(item: &Value) -> Vec<Option<String>> {
+pub(crate) fn repos_named(item: &Value) -> Vec<Option<String>> {
     let mut out: Vec<Option<String>> = item["repos"]
         .as_array()
         .into_iter()
@@ -1456,7 +1456,7 @@ fn ready_row(ctx: &mut Ctx, id: &str) -> Result<Option<Value>> {
 
 /// The lead's repository for an item, the one it merges into: the repository the item names, else
 /// the `checkout` fact's, under the project root the lead stands in, by [`Here::repo`].
-fn lead_repo(ctx: &mut Ctx, slug: &str, named: Option<&str>) -> Result<PathBuf> {
+pub(crate) fn lead_repo(ctx: &mut Ctx, slug: &str, named: Option<&str>) -> Result<PathBuf> {
     if let Some(rel) = named.filter(|r| docket_core::label::foreign(r).is_some()) {
         let dir = crate::local::resolve_repo(&ctx.roots.roots, "", rel).map_err(Fail::refused)?;
         return top_of(&dir, rel);
@@ -1504,7 +1504,7 @@ fn top_of(dir: &Path, wanted: &str) -> Result<PathBuf> {
     }
 }
 
-fn same_repo(a: &Path, b: &Path) -> bool {
+pub(crate) fn same_repo(a: &Path, b: &Path) -> bool {
     let common = |p: &Path| {
         git(
             p,

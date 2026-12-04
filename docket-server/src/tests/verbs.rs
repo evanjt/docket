@@ -1610,6 +1610,36 @@ async fn test_a_job_files_its_findings_from_the_research_it_holds() {
 }
 
 #[tokio::test]
+async fn test_new_with_an_origin_links_it_in_the_same_call() {
+    let s = Scratch::new().await;
+    s.open("B", "Order total drifts").await;
+    s.ok(
+        "new",
+        json!({ "key": "T", "title": "Round totals once", "origin": "B1" }),
+    )
+    .await;
+    assert_eq!(s.item("T1").await["origin"], json!(["B1"]));
+
+    let (status, out) = s
+        .post_as(
+            "ownerkey",
+            "new",
+            json!({ "key": "T", "title": "Never filed", "origin": "B99" }),
+        )
+        .await;
+    assert_ne!(status, StatusCode::OK, "{out}");
+    let (status, _) = s
+        .send(
+            Method::GET,
+            &format!("/show/T2?project={SLUG}"),
+            "ownerkey",
+            None,
+        )
+        .await;
+    assert_ne!(status, StatusCode::OK);
+}
+
+#[tokio::test]
 async fn test_a_job_files_under_the_plan_and_from_the_question_it_holds() {
     let s = Scratch::new().await;
     s.open("A", "Hill strength bests").await;

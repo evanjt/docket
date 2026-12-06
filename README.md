@@ -90,7 +90,7 @@ A lead claims an item and starts a job for it on a machine, locally or over ssh,
 branch is in that machine's checkout of the project:
 
 ```bash
-docket -p OWNER/REPO --branch lead/t14-123 job run --id T14 --runner claude --model MODEL --effort high --role build
+docket -p OWNER/REPO --branch lead/t14-123 job run --id T14 --runner claude --model MODEL --effort high --role build --timeout 120
 docket job status            # every job here: running, done, failed or lost, and its report
 docket job log lead-t14-123  # the last lines of its event stream
 docket job kill lead-t14-123 # stops its whole process group
@@ -104,6 +104,12 @@ branch and ends its final message with `DONE <sha>`, `WAITING Q<n>` or `FAILED <
 refuses `start`, `release`, `close`, `drop`, `reopen` and `land` inside one (`DOCKET_JOB` set),
 which are the lead's. `DOCKET_JOB_RUNNER_CLAUDE` and `DOCKET_JOB_RUNNER_CODEX` replace the program
 run.
+
+`--timeout` is the job's budget in minutes, which `dispatch` passes from the `job_timeout` fact (240
+when none is given). A Claude session starts with `BASH_MAX_TIMEOUT_MS` at that budget and
+`BASH_DEFAULT_TIMEOUT_MS` at 30 minutes, so a native build or a measurement runs in the foreground
+as long as the job may. A value already set in the environment of `job run` is kept. Codex gets
+neither.
 
 ## Dispatch
 

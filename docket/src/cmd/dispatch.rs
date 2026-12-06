@@ -59,6 +59,7 @@ pub fn dispatch(ctx: &mut Ctx, ask: &Ask) -> Result<i32> {
     unserved_repos(&item).map_err(Fail::refused)?;
     let named = repos_named(&item);
     let (model, m, pushes) = placed(ctx, ask, &item, &role, ready.as_ref(), &named)?;
+    let minutes = budget(&ctx.api.facts(&slug)?);
     let via = Via::of(&m, &here);
     let branch = branch_for(&id, nonce());
     let name = job::name_of(&branch);
@@ -90,6 +91,7 @@ pub fn dispatch(ctx: &mut Ctx, ask: &Ask) -> Result<i32> {
             role: &role,
             model: &model,
             repos: &named,
+            minutes,
         },
     );
     if let Err(why) = started {
@@ -1124,6 +1126,8 @@ struct Job<'a> {
     model: &'a Model,
     /// The repositories the item names; a `None` is the `checkout` fact's.
     repos: &'a [Option<String>],
+    /// The minutes the job may run.
+    minutes: u64,
 }
 
 /// One repository's base, pushed from the lead's repository to the machine's checkout at `url`.
@@ -1165,7 +1169,16 @@ fn start(via: &Via, pushes: &[Push], job: &Job) -> std::result::Result<String, S
     for r in job.repos.iter().flatten() {
         args.extend(strings(&["--repo", r]));
     }
+    args.extend(strings(&["--timeout", &job.minutes.to_string()]));
     via.docket(&args)
+}
+
+/// The minutes a job may run: the `job_timeout` fact, the project's, else the owner's, else its
+/// default. The lead stops a job past it, and the job's session may spend all of it on one command.
+fn budget(facts: &Facts) -> u64 {
+    fact::effective(&fact::merged(&facts.skills, &facts.owner), "job_timeout")
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(job::BUDGET)
 }
 
 /// `docket job where` for the repository an item names, or the `checkout` fact's when it names

@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use crate::args::JobCmd;
 use crate::ctx::Ctx;
 use crate::fail::{Fail, Result};
-use crate::job::{self, Cap, Launch, Row, Spec};
+use crate::job::{self, Launch, Row, Spec};
 use crate::local;
 
 /// The flags `docket job` reads from the command line around it.
@@ -27,6 +27,7 @@ pub fn job(flags: &Flags, what: &JobCmd) -> Result<i32> {
             effort,
             role,
             repo,
+            timeout,
         } => run(
             flags,
             &root,
@@ -37,6 +38,7 @@ pub fn job(flags: &Flags, what: &JobCmd) -> Result<i32> {
                 effort: effort.as_deref(),
                 role,
                 repos: repo,
+                minutes: *timeout,
             },
         ),
         JobCmd::Status { job: name } => {
@@ -138,6 +140,7 @@ struct Asked<'a> {
     effort: Option<&'a str>,
     role: &'a str,
     repos: &'a [String],
+    minutes: u64,
 }
 
 /// `docket job run`: the checkout found, the job started, its name and where it runs printed.
@@ -149,6 +152,7 @@ fn run(flags: &Flags, root: &std::path::Path, asked: &Asked) -> Result<i32> {
         effort,
         role,
         repos,
+        minutes,
     } = *asked;
     let Some(branch) = flags.branch.clone().filter(|b| !b.is_empty()) else {
         return Err(Fail::refused(
@@ -191,7 +195,8 @@ fn run(flags: &Flags, root: &std::path::Path, asked: &Asked) -> Result<i32> {
         repo,
         launch: Launch {
             reporter: std::env::current_exe().ok(),
-            cap: Cap::detect(),
+            minutes,
+            ..Launch::default()
         },
     };
     let name = job::name_of(&spec.branch);

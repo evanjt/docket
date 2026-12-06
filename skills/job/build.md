@@ -28,6 +28,13 @@ parallel jobs never pick the same name.
 Run every command in the foreground and wait for it. A command left running in the background ends
 this job when you end your turn, and nothing wakes you.
 
+A long command, a native build or a measurement, still runs in the foreground, with the Bash tool's
+timeout raised to fit it. One command may run as long as the job may.
+
+A ticket whose deliverable is a run (a device pass, a capture, a measurement) has no failing test:
+the run is the work. Make it, and your note names what was seen. A run that could not be made is
+`FAILED` with the reason, never `DONE`.
+
 The work is done in your own turn: no background subagent, no workflow, no waiting on a
 notification. A job that ends its turn to wait is stopped, and its work is lost.
 

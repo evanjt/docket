@@ -896,6 +896,15 @@ pub enum JobCmd {
         /// the checkout fact
         #[arg(long, value_name = "PATH")]
         repo: Vec<String>,
+        /// the minutes the job may run, from the lead's job timeout fact: one command of a Claude
+        /// session may take as long
+        #[arg(
+            long,
+            value_name = "MINUTES",
+            default_value_t = crate::job::BUDGET,
+            value_parser = clap::value_parser!(u64).range(1..)
+        )]
+        timeout: u64,
     },
     /// every job on this machine, or the one named: running, done, failed or lost, and its report
     Status { job: Option<String> },

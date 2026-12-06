@@ -96,7 +96,13 @@ impl Cap {
     }
 }
 
-/// How a job is launched: who reports its end, and what caps its processes.
+/// The minutes a job may run when the lead names no budget.
+pub const BUDGET: u64 = 240;
+
+/// The minutes a Claude session's Bash tool gives a command that names no timeout of its own.
+pub const COMMAND_DEFAULT: u64 = 30;
+
+/// How a job is launched: who reports its end, what caps its processes, and how long it may run.
 #[derive(Clone, Debug)]
 pub struct Launch {
     /// The program run as `job report DIR` once the session ends. None where nothing should run: a
@@ -104,6 +110,10 @@ pub struct Launch {
     /// binary under test.
     pub reporter: Option<PathBuf>,
     pub cap: Cap,
+    /// The job's budget in minutes, the lead's `job_timeout`.
+    pub minutes: u64,
+    /// The caller's environment, read for a value it already sets.
+    pub inherited: fn(&str) -> Option<String>,
 }
 
 impl Default for Launch {
@@ -111,8 +121,38 @@ impl Default for Launch {
         Self {
             reporter: None,
             cap: Cap::detect(),
+            minutes: BUDGET,
+            inherited: |k| std::env::var(k).ok(),
         }
     }
+}
+
+/// The Bash tool's timeouts a session starts with, in milliseconds. Claude Code caps one command
+/// at ten minutes unless told otherwise, which a native build outlasts, so a command may run as
+/// long as the job may, `minutes`, and one naming no timeout gets half an hour. A value the
+/// caller's environment sets is kept. Codex reads neither.
+#[must_use]
+pub fn bash_timeouts(
+    runner: &str,
+    minutes: u64,
+    inherited: impl Fn(&str) -> Option<String>,
+) -> Vec<(&'static str, String)> {
+    if runner != "claude" {
+        return Vec::new();
+    }
+    [
+        ("BASH_MAX_TIMEOUT_MS", minutes),
+        ("BASH_DEFAULT_TIMEOUT_MS", COMMAND_DEFAULT),
+    ]
+    .into_iter()
+    .map(|(key, m)| {
+        let kept = inherited(key).filter(|v| !v.trim().is_empty());
+        (
+            key,
+            kept.unwrap_or_else(|| m.saturating_mul(60_000).to_string()),
+        )
+    })
+    .collect()
 }
 
 /// What a job is started with, recorded as `meta.json`.
@@ -856,9 +896,10 @@ fn slot_stem(project: &str, repo: Option<&str>) -> String {
     }
 }
 
-/// A slot worktree of the checkout with no job on it: its head is detached. Reusing it keeps the
-/// build output and dependencies the ignored files hold, which a fresh worktree would rebuild.
-fn parked_slot(checkout: &Path, stem: &str) -> Result<Option<PathBuf>, String> {
+/// A slot worktree of the checkout with no job on it: its head is detached and no live job under
+/// `root` holds it. Reusing it keeps the build output and dependencies the ignored files hold,
+/// which a fresh worktree would rebuild.
+fn parked_slot(checkout: &Path, stem: &str, root: &Path) -> Result<Option<PathBuf>, String> {
     let listing = git(checkout, &["worktree", "list", "--porcelain"])?;
     let prefix = format!("{stem}-{SLOT}");
     let mut found = None;
@@ -872,11 +913,43 @@ fn parked_slot(checkout: &Path, stem: &str) -> Result<Option<PathBuf>, String> {
                     && p.file_name()
                         .is_some_and(|n| n.to_string_lossy().starts_with(&prefix))
             }) {
-                found = found.or(Some(p));
+                if found.is_none() && !held(root, &p) {
+                    found = Some(p);
+                }
             }
         }
     }
     Ok(found)
+}
+
+/// Whether a job under the state root holds `tree`: its directory names it as its worktree or as
+/// one of its parts, and its process group still runs. A running job's head can be detached, on a
+/// commit it checked out or mid-rebase, so a detached head alone does not free a slot.
+fn held(root: &Path, tree: &Path) -> bool {
+    let real = fs::canonicalize(tree).ok();
+    let names = |named: &str| {
+        let named = Path::new(named);
+        named == tree || real.is_some() && fs::canonicalize(named).ok() == real
+    };
+    let Ok(projects) = fs::read_dir(root) else {
+        return false;
+    };
+    projects
+        .flatten()
+        .filter_map(|p| fs::read_dir(p.path()).ok())
+        .flat_map(Iterator::flatten)
+        .any(|j| {
+            let dir = j.path();
+            let Some(meta) =
+                read(&dir, "meta.json").and_then(|m| serde_json::from_str::<Meta>(&m).ok())
+            else {
+                return false;
+            };
+            (names(&meta.worktree) || meta.parts.iter().any(|p| names(&p.worktree)))
+                && number(&dir, "pgid")
+                    .or_else(|| number(&dir, "pid"))
+                    .is_some_and(group_alive)
+        })
 }
 
 /// Free a worktree for the next job: its head detached, its tracked changes and untracked files
@@ -990,7 +1063,7 @@ pub fn run(
     let stem = slot_stem(&spec.project, spec.repo.as_deref());
     let stem = stem.as_str();
     let parent = checkout.parent().unwrap_or(checkout);
-    let worktree = if let Some(slot) = parked_slot(checkout, stem)? {
+    let worktree = if let Some(slot) = parked_slot(checkout, stem, root)? {
         git(&slot, &["checkout", "--quiet", &spec.branch])?;
         reset_submodules(&slot)?;
         spec.clean
@@ -1197,7 +1270,16 @@ fn begin(
         &worktree,
         &dir.join("final"),
     );
-    let child = spawn(dir, &worktree, program, &argv, env, launch)
+    let given = |k: &str| {
+        env.iter()
+            .find(|(e, _)| *e == k)
+            .map(|(_, v)| (*v).to_string())
+            .or_else(|| (launch.inherited)(k))
+    };
+    let timeouts = bash_timeouts(&meta.runner, launch.minutes, given);
+    let mut env = env.to_vec();
+    env.extend(timeouts.iter().map(|(k, v)| (*k, v.as_str())));
+    let child = spawn(dir, &worktree, program, &argv, &env, launch)
         .map_err(|e| format!("cannot start {}: {e}", meta.runner))?;
     let pid = child.id().to_string();
     write("pid", &pid)?;

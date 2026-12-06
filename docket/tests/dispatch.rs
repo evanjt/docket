@@ -244,6 +244,8 @@ impl World {
                 ),
             )
             .env_remove("GIT_SSH_COMMAND")
+            .env_remove("BASH_MAX_TIMEOUT_MS")
+            .env_remove("BASH_DEFAULT_TIMEOUT_MS")
             .output()
             .unwrap()
     }
@@ -296,7 +298,10 @@ fn assert_parked(machine: &Path) {
 
 #[test]
 fn test_a_lead_dispatches_to_another_machine_and_collects_the_branch() {
-    let w = World::new();
+    let mut w = World::new();
+    w.does = "echo $BASH_MAX_TIMEOUT_MS $BASH_DEFAULT_TIMEOUT_MS > budget".into();
+    let budget = w.lead(&["skills", "set", "job_timeout", "45"]);
+    assert!(budget.status.success(), "{}", text(&budget));
     let out = w.lead(&["dispatch", "T1", "--on", "beta"]);
     assert!(out.status.success(), "{}", text(&out));
     assert!(
@@ -336,6 +341,11 @@ fn test_a_lead_dispatches_to_another_machine_and_collects_the_branch() {
     assert_eq!(
         sh(&alpha, &format!("git log -1 --format=%s {branch}")),
         "Write the job marker"
+    );
+    assert_eq!(
+        sh(&alpha, &format!("git show {branch}:budget")),
+        "2700000 1800000",
+        "one command of the job may run as long as the job_timeout fact lets the job"
     );
     let beta = w.home("beta").join("src/p");
     assert_parked(&beta);

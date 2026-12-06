@@ -344,6 +344,8 @@ impl Machine {
             launch: Launch {
                 reporter: None,
                 cap: Cap::Rlimit(u32::MAX),
+                minutes: 90,
+                inherited: |_| None,
             },
         }
     }
@@ -903,6 +905,127 @@ fn test_a_running_jobs_worktree_is_not_handed_to_another_job() {
     )
     .unwrap();
     assert_ne!(one.worktree, two.worktree);
+}
+
+/// The value of `key` in the environment a job's session printed with `env` to `seen`.
+fn seen_env(worktree: &Path, key: &str) -> Option<String> {
+    let seen = fs::read_to_string(worktree.join("seen")).unwrap();
+    seen.lines()
+        .find_map(|l| l.strip_prefix(&format!("{key}=")).map(str::to_string))
+}
+
+#[test]
+fn test_a_claude_job_may_run_one_command_as_long_as_the_job_may() {
+    let m = Machine::new();
+    let mut s = run(
+        &Machine::spec("lead/t14-1"),
+        &m.checkout(),
+        &m.state(),
+        &[],
+        &m.runner("env > seen"),
+    )
+    .unwrap();
+    s.child.wait().unwrap();
+    assert_eq!(
+        seen_env(&s.worktree, "BASH_MAX_TIMEOUT_MS").as_deref(),
+        Some("5400000")
+    );
+    assert_eq!(
+        seen_env(&s.worktree, "BASH_DEFAULT_TIMEOUT_MS").as_deref(),
+        Some("1800000")
+    );
+}
+
+#[test]
+fn test_a_bash_timeout_the_caller_sets_is_kept() {
+    let m = Machine::new();
+    let mut spec = Machine::spec("lead/t14-1");
+    spec.launch.inherited = |k| (k == "BASH_MAX_TIMEOUT_MS").then(|| "7".to_string());
+    let mut s = run(
+        &spec,
+        &m.checkout(),
+        &m.state(),
+        &[],
+        &m.runner("env > seen"),
+    )
+    .unwrap();
+    s.child.wait().unwrap();
+    assert_eq!(
+        seen_env(&s.worktree, "BASH_MAX_TIMEOUT_MS").as_deref(),
+        Some("7")
+    );
+    assert_eq!(
+        seen_env(&s.worktree, "BASH_DEFAULT_TIMEOUT_MS").as_deref(),
+        Some("1800000")
+    );
+}
+
+#[test]
+fn test_a_codex_job_gets_no_bash_timeout() {
+    assert_eq!(bash_timeouts("codex", 90, |_| None), []);
+    assert_eq!(bash_timeouts("claude", 90, |_| None).len(), 2);
+}
+
+/// A job still running in its slot with its head detached, as a job checking out a commit or
+/// rebasing leaves it.
+fn live_job_detached(m: &Machine) -> Started {
+    let one = run(
+        &Machine::spec("lead/t14-1"),
+        &m.checkout(),
+        &m.state(),
+        &[],
+        &m.runner("sleep 30"),
+    )
+    .unwrap();
+    git(&one.worktree, &["checkout", "--quiet", "--detach"]).unwrap();
+    git(&m.checkout(), &["branch", "lead/t15-2"]).unwrap();
+    one
+}
+
+#[test]
+fn test_a_detached_slot_a_live_job_holds_is_not_handed_to_another_job() {
+    let m = Machine::new();
+    let mut one = live_job_detached(&m);
+    let head = git(&one.worktree, &["rev-parse", "HEAD"]).unwrap();
+    let mut two = run(
+        &Machine::spec("lead/t15-2"),
+        &m.checkout(),
+        &m.state(),
+        &[],
+        &m.runner("true"),
+    )
+    .unwrap();
+    two.child.wait().unwrap();
+    assert_ne!(two.worktree, one.worktree);
+    assert_eq!(
+        git(&one.worktree, &["branch", "--show-current"]).unwrap(),
+        ""
+    );
+    assert_eq!(git(&one.worktree, &["rev-parse", "HEAD"]).unwrap(), head);
+    kill(&one.dir).unwrap();
+    one.child.wait().unwrap();
+}
+
+#[test]
+fn test_a_detached_slot_whose_job_has_ended_is_reused() {
+    let m = Machine::new();
+    let mut one = live_job_detached(&m);
+    kill(&one.dir).unwrap();
+    one.child.wait().unwrap();
+    let mut two = run(
+        &Machine::spec("lead/t15-2"),
+        &m.checkout(),
+        &m.state(),
+        &[],
+        &m.runner("true"),
+    )
+    .unwrap();
+    two.child.wait().unwrap();
+    assert_eq!(two.worktree, one.worktree);
+    assert_eq!(
+        git(&two.worktree, &["branch", "--show-current"]).unwrap(),
+        "lead/t15-2"
+    );
 }
 
 /// A reporter standing in for `docket`: it records its arguments and whether the exit file was

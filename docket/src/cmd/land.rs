@@ -1,16 +1,27 @@
 //! `docket land`: finished builds queued to land, and one gate run per checkout that takes them in
-//! batches until the queue is empty: each batch merged onto the work branch's head in a worktree,
-//! gated with the `gate` fact's command, fast-forwarded and its items closed. It never pushes.
+//! batches until the queue is empty: each build of a batch carried onto the work branch's head in a
+//! worktree as one commit, replayed from its own base, the batch gated with the `gate` fact's
+//! command, fast-forwarded and its items closed. It never pushes.
 //!
 //! The worktree is kept from batch to batch, reset to the work branch's head with its ignored files
-//! left, so a gate that builds starts warm. Merges there run no hooks: the `gate` fact is the gate.
+//! left, so a gate that builds starts warm. Commits there run no hooks: the `gate` fact is the gate.
+//!
+//! A gate may scope its lanes to the paths a landing changes, which `DOCKET_LAND_PATHS` names, so a
+//! break in one area can land green and fail every later build that touches it. Before a failing
+//! build is sent back, the head is gated alone on that build's paths: a head that fails is red, its
+//! builds go back in the queue uncounted, one critical item is filed for it, and builds are gated one
+//! at a time until one lands and the new head passes on the red paths.
 
 use std::fs;
+use std::hash::{Hash, Hasher};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use docket_core::api::{CloseRequest, Closed, Common, LandRequest, MovedMany};
+use docket_core::api::{
+    CloseRequest, Closed, Common, DropRequest, Dropped, LandRequest, LinkRequest, Linked,
+    MovedMany, NewRequest, Opened,
+};
 use docket_core::assignment::Stage;
 use docket_core::fact;
 use docket_core::rows::Row;
@@ -20,6 +31,7 @@ use crate::ctx::Ctx;
 use crate::dispatch::git;
 use crate::fail::{Fail, Result};
 use crate::job;
+use crate::replay;
 use crate::row::rows_of;
 
 /// The most lines of a gate's summary file its items carry.
@@ -30,8 +42,8 @@ const SUMMARY_LINES: usize = 300;
 const KEEP_LOGS: usize = 50;
 const KEEP_SECS: u64 = 14 * 86_400;
 
-/// Merges and commits in the batch's worktree run no hooks. A kept worktree has whatever hooks its
-/// gate installed, and a hook on every merge would run the gate once per build.
+/// Commits in the batch's worktree run no hooks. A kept worktree has whatever hooks its gate
+/// installed, and a hook on every commit would run the gate once per build.
 const NO_HOOKS: [&str; 2] = ["-c", "core.hooksPath=/dev/null"];
 
 /// What `docket land` was asked for.
@@ -43,6 +55,8 @@ pub struct Ask<'a> {
     pub log: Option<&'a str>,
     /// Run the gate loop itself on this work branch, as `docket land` starts it.
     pub run: Option<&'a str>,
+    /// The build put at the front of the queue, queued first when it is not.
+    pub first: Option<&'a str>,
 }
 
 /// Queue builds and see a gate run going, send one back, print the log, or be the gate run.
@@ -60,9 +74,14 @@ pub fn land(ctx: &mut Ctx, ask: &Ask) -> Result<i32> {
         return lander(ctx, &slug, &here, work);
     }
     gate_of(ctx, &slug)?;
-    let (queued, refused) = match ask.back {
-        Some((id, why)) => (send_back(ctx, &slug, id, why)?, Vec::new()),
-        None => queue(ctx, &slug, &here, ask.ids)?,
+    let (queued, refused) = match (ask.back, ask.first) {
+        (Some((id, why)), _) => {
+            let queued = send_back(ctx, &slug, id, why)?;
+            unfirst(&here.dir, &crate::ctx::id(id)?);
+            (queued, Vec::new())
+        }
+        (None, Some(id)) => put_first(ctx, &slug, &here, id)?,
+        (None, None) => queue(ctx, &slug, &here, ask.ids)?,
     };
     let mut queued = queued;
     let free = lock(&here.dir)?.is_some();
@@ -77,7 +96,12 @@ pub fn land(ctx: &mut Ctx, ask: &Ask) -> Result<i32> {
         queued.push(id.to_string());
     }
     let rows = rows_of(&ctx.read("/wip", &[])?);
-    let waiting = batch(&rows, usize::MAX, |b| has_branch(&here.repo, b));
+    let waiting = batch(
+        &rows,
+        usize::MAX,
+        |b| has_branch(&here.repo, b),
+        &firsts(&here.dir),
+    );
     let started = if run_wanted(&queued, &waiting) {
         Some(keep_running(
             &slug,
@@ -98,6 +122,90 @@ pub fn land(ctx: &mut Ctx, ask: &Ask) -> Result<i32> {
         say(&queued, &refused, started, &waiting, &here);
     }
     Ok(i32::from(!refused.is_empty()))
+}
+
+/// A build's change carried onto the work branch's head as one commit on its branch, that head
+/// recorded as its base: in no worktree, a conflict leaving the branch as it was, or in `dir`,
+/// added on the branch when missing, a conflict left there to settle and commit.
+///
+/// # Errors
+/// Inside a job, the item holds no claim whose branch is here, or git fails for a reason other than
+/// a conflict.
+pub fn rebase(ctx: &mut Ctx, id: &str, dir: Option<&Path>) -> Result<i32> {
+    refuse_in_job("rebase")?;
+    let slug = ctx.project()?;
+    let here = checkout(ctx, &slug)?;
+    let id = crate::ctx::id(id)?;
+    let item = ctx.read(&format!("/show/{id}"), &[])?;
+    let Some(branch) = item["claim_branch"].as_str().map(str::to_string) else {
+        return Err(Fail::refused(format!(
+            "{id} holds no claim: nothing to rebase"
+        )));
+    };
+    if !has_branch(&here.repo, &branch) {
+        return Err(Fail::refused(format!(
+            "{id}'s branch {branch} is not in {}: collect it first, or run docket rebase in the repository it changes",
+            here.repo.display()
+        )));
+    }
+    let work = work_branch(ctx, &slug, &here)?;
+    if work == branch {
+        return Err(Fail::refused(format!(
+            "{id}'s branch {branch} is the branch the work lands on"
+        )));
+    }
+    let onto = format!("refs/heads/{work}");
+    let (files, old, at) = match dir {
+        None => (
+            replay::carry(&here.repo, &branch, &onto).map_err(Fail::refused)?,
+            None,
+            None,
+        ),
+        Some(dir) => {
+            let dir = ctx.cwd.join(dir);
+            if !dir.exists() {
+                let shown = dir.display().to_string();
+                git(&here.repo, &["worktree", "add", "--quiet", &shown, &branch])
+                    .map_err(Fail::refused)?;
+            }
+            let (files, old) =
+                replay::carry_in(&dir, &here.repo, &branch, &onto).map_err(Fail::refused)?;
+            (files, Some(old), Some(dir))
+        }
+    };
+    let tip = git(
+        &here.repo,
+        &["rev-parse", "--short", &format!("refs/heads/{branch}")],
+    )
+    .map_err(Fail::refused)?;
+    let picking = at
+        .as_deref()
+        .is_some_and(|d| git(d, &["rev-parse", "--quiet", "--verify", "CHERRY_PICK_HEAD"]).is_ok());
+    if ctx.json {
+        let out = serde_json::json!({
+            "id": id, "branch": branch, "onto": work, "tip": tip, "conflicts": files,
+            "worktree": at, "old_tip": old, "in_progress": picking,
+        });
+        println!("{out}");
+    } else if files.is_empty() {
+        println!("{branch} carried onto {work} as one commit, {tip}, which is now its base");
+    } else {
+        println!(
+            "{branch}'s change conflicts with {work} in:\n{}",
+            files.join("\n")
+        );
+        match (&at, picking) {
+            (Some(d), true) => println!(
+                "settle them in {}, git cherry-pick --continue, then docket land {id}; the build's old tip is {}",
+                d.display(),
+                old.as_deref().unwrap_or_default()
+            ),
+            _ => println!(
+                "{branch} is left as it was; docket rebase {id} --in DIR leaves a conflict in DIR to settle"
+            ),
+        }
+    }
+    Ok(i32::from(!files.is_empty()))
 }
 
 /// What a `docket land` that queued did, in lines.
@@ -251,7 +359,65 @@ fn queue_one(ctx: &mut Ctx, slug: &str, here: &Here, id: &str) -> Result<()> {
             here.repo.display()
         )));
     }
+    if let Ok(work) = work_branch(ctx, slug, here) {
+        let head = format!("refs/heads/{work}");
+        if replay::holds_head(&here.repo, &branch, &head) {
+            return Err(Fail::refused(format!(
+                "{id}'s branch {branch} holds commits of {work} after its base, which a landing never brings in: docket rebase {id} carries its change onto {work} as one commit, then docket land {id}"
+            )));
+        }
+    }
     step(ctx, slug, &branch, "queue", id, |_| {})
+}
+
+/// `id` put at the front of the queue, and queued when it is neither queued nor gating.
+fn put_first(
+    ctx: &mut Ctx,
+    slug: &str,
+    here: &Here,
+    id: &str,
+) -> Result<(Vec<String>, Vec<String>)> {
+    let id = crate::ctx::id(id)?;
+    let row: Row = serde_json::from_value(ctx.read(&format!("/show/{id}"), &[])?)
+        .map_err(|e| Fail::refused(format!("/show/{id}: {e}")))?;
+    let waiting = row
+        .claim_land
+        .as_ref()
+        .is_some_and(|l| matches!(l.stage, Stage::Queued | Stage::Gating));
+    let (queued, refused) = if waiting {
+        (Vec::new(), Vec::new())
+    } else {
+        queue(ctx, slug, here, std::slice::from_ref(&id))?
+    };
+    if refused.is_empty() {
+        let mut list = firsts(&here.dir);
+        list.retain(|i| *i != id);
+        list.insert(0, id.clone());
+        fs::create_dir_all(&here.dir)
+            .and_then(|()| fs::write(here.dir.join("first"), list.join("\n")))
+            .map_err(|e| Fail::refused(format!("{}: {e}", here.dir.display())))?;
+        println!("{id} is first in the queue");
+    }
+    Ok((queued, refused))
+}
+
+/// The builds `docket land --first` put at the front of this checkout's queue, the latest first.
+fn firsts(dir: &Path) -> Vec<String> {
+    fs::read_to_string(dir.join("first"))
+        .unwrap_or_default()
+        .lines()
+        .filter(|l| !l.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+/// `id` taken off the front of the queue, once it has landed or gone back.
+fn unfirst(dir: &Path, id: &str) {
+    let mut list = firsts(dir);
+    if list.iter().any(|i| i == id) {
+        list.retain(|i| i != id);
+        let _ = fs::write(dir.join("first"), list.join("\n"));
+    }
 }
 
 /// One build of a failed gate run given back, and the rest of its batch queued again.
@@ -384,8 +550,9 @@ fn newest_log(dir: &Path) -> Option<PathBuf> {
         .map(|(_, p)| p)
 }
 
-/// The gate run: batches taken oldest first until none is queued, holding the checkout's lock. The
-/// lock is let go before the last look at the queue, so a build queued while it ends either is
+/// The gate run: batches taken by priority, then oldest first, until none is queued, holding the
+/// checkout's lock. While the head is red, one build is taken at a time and none twice on one head.
+/// The lock is let go before the last look at the queue, so a build queued while it ends either is
 /// seen here or finds the lock free and starts the next run.
 fn lander(ctx: &mut Ctx, slug: &str, here: &Here, work: &str) -> Result<i32> {
     let Some(mut held) = lock(&here.dir)? else {
@@ -394,13 +561,28 @@ fn lander(ctx: &mut Ctx, slug: &str, here: &Here, work: &str) -> Result<i32> {
     };
     loop {
         let gate = gate_of(ctx, slug)?;
-        let n = fact::land_batch(&ctx.api.facts(slug)?.skills);
+        let skills = ctx.api.facts(slug)?.skills;
+        let n = fact::land_batch(&skills);
+        let resolve = fact::effective(&skills, "land_resolve");
+        let run = Run {
+            slug,
+            here,
+            work,
+            gate: &gate,
+            bisect: fact::land_bisect(&skills),
+            lines: fact::land_log_lines(&skills),
+            resolve: resolve.as_deref(),
+            clean: job::Clean::of(&skills),
+        };
+        let red = run.recheck_red(ctx)?;
         let rows = rows_of(&ctx.read("/wip", &[])?);
-        let picked = batch(&rows, n, |b| has_branch(&here.repo, b));
+        let here_ = |b: &str| has_branch(&here.repo, b);
+        let picked = pick(&rows, n, here_, &firsts(&here.dir), red.as_ref());
         if picked.is_empty() {
             drop(held);
             let rows = rows_of(&ctx.read("/wip", &[])?);
-            if batch(&rows, 1, |b| has_branch(&here.repo, b)).is_empty() {
+            let red = load_red(&here.dir);
+            if pick(&rows, 1, here_, &[], red.as_ref()).is_empty() {
                 return Ok(0);
             }
             let Some(again) = lock(&here.dir)? else {
@@ -409,20 +591,11 @@ fn lander(ctx: &mut Ctx, slug: &str, here: &Here, work: &str) -> Result<i32> {
             held = again;
             continue;
         }
-        let skills = ctx.api.facts(slug)?.skills;
-        let bisect = fact::land_bisect(&skills);
-        let resolve = fact::effective(&skills, "land_resolve");
-        let run = Run {
-            slug,
-            here,
-            work,
-            gate: &gate,
-            bisect,
-            lines: fact::land_log_lines(&skills),
-            resolve: resolve.as_deref(),
-            clean: job::Clean::of(&skills),
+        let ran = match &red {
+            Some(red) => run.one_on_red(ctx, &picked, red),
+            None => run.batch(ctx, &picked),
         };
-        if let Err(e) = run.batch(ctx, &picked) {
+        if let Err(e) = ran {
             run.requeue(ctx, &picked);
             return Err(e);
         }
@@ -438,7 +611,7 @@ struct Run<'a> {
     bisect: bool,
     /// The `land_log_lines` fact: the log lines an item carries when the gate wrote no summary.
     lines: usize,
-    /// The `land_resolve` fact's command, run on a conflicting merge.
+    /// The `land_resolve` fact's command, run on a conflicting replay.
     resolve: Option<&'a str>,
     /// The `job_clean` facts: the kept worktree is cleaned between batches only while the disk is
     /// short, since its warm build is what makes a gate run quick.
@@ -450,32 +623,33 @@ enum Gated {
     /// Every build conflicted, so nothing was gated.
     Empty,
     /// The gate passed on `base`, the work branch's head; `clean` when nothing conflicted or moved.
-    /// `tip` is the worktree's head: the last merge, or a commit the gate made over it.
+    /// `tip` is the worktree's head: the last build's commit, or a commit the gate made over it.
     Passed {
         merged: Vec<Merged>,
         base: String,
         tip: String,
         clean: bool,
     },
+    /// The gate failed on `base`, the work branch's head the set merged onto.
     Failed {
         merged: Vec<Merged>,
+        base: String,
         log: String,
     },
     /// The set could not be gated to a verdict, as the work branch kept moving.
-    Stopped {
-        merged: Vec<Merged>,
-        why: String,
-    },
+    Stopped { merged: Vec<Merged>, why: String },
 }
 
 fn rows_of_merged(merged: Vec<Merged>) -> Vec<Row> {
     merged.into_iter().map(|m| m.row).collect()
 }
 
-/// A build merged into the batch, and the merge commit that brought it in.
+/// A build carried into the batch, the commit that brought it in, and each submodule commit that
+/// commit pins anew, put on its submodule's branch once the batch lands.
 struct Merged {
     row: Row,
     sha: String,
+    pins: Vec<replay::Pinned>,
 }
 
 impl Run<'_> {
@@ -495,27 +669,37 @@ impl Run<'_> {
         .map_err(Fail::refused)
     }
 
-    /// The batch gated and, when the gate passes, landed and closed. A failed gate splits the batch
-    /// when `land_bisect` is on, and keeps its builds out as failed when it is off.
-    fn batch(&self, ctx: &mut Ctx, picked: &[Row]) -> Result<()> {
-        let stem = format!("{}-{}", job::name_of(self.work), job::now());
-        let mut name = stem.clone();
+    /// A gate run name from `stem` whose log is not kept yet, a count added when it is.
+    fn fresh(&self, stem: &str) -> String {
+        let mut name = stem.to_string();
         let mut again = 1;
         while self.here.logs().join(format!("{name}.log")).exists() {
             again += 1;
             name = format!("{stem}-{again}");
         }
+        name
+    }
+
+    /// The batch gated and, when the gate passes, landed and closed. A failed gate first gates the
+    /// head alone on the batch's paths: a red head sends the batch back to the queue uncounted.
+    /// Otherwise it splits the batch when `land_bisect` is on, and keeps its builds out as failed
+    /// when it is off.
+    fn batch(&self, ctx: &mut Ctx, picked: &[Row]) -> Result<()> {
+        let name = self.fresh(&format!("{}-{}", job::name_of(self.work), job::now()));
         match self.gate_set(ctx, picked, &name)? {
             Gated::Empty => {}
             Gated::Passed {
                 merged, base, tip, ..
             } => self.land(ctx, &merged, &base, &tip)?,
             Gated::Stopped { merged, why } => self.fail(ctx, &merged, &why)?,
-            Gated::Failed { merged, log } => {
-                if self.bisect {
-                    self.settle(ctx, rows_of_merged(merged), &log, &name)?;
-                } else {
-                    self.fail(ctx, &merged, &log)?;
+            Gated::Failed { merged, base, log } => {
+                let rows: Vec<Row> = merged.iter().map(|m| m.row.clone()).collect();
+                if !self.red_head(ctx, &rows, &base)? {
+                    if self.bisect {
+                        self.settle(ctx, rows, &log, &base, &name)?;
+                    } else {
+                        self.fail(ctx, &merged, &log)?;
+                    }
                 }
             }
         }
@@ -523,13 +707,288 @@ impl Run<'_> {
         Ok(())
     }
 
+    /// One build gated on a red head: it lands when it passes, and goes back in the queue uncounted,
+    /// marked as tried on this head, when it fails.
+    fn one_on_red(&self, ctx: &mut Ctx, picked: &[Row], red: &Red) -> Result<()> {
+        let name = self.fresh(&format!("{}-{}", job::name_of(self.work), job::now()));
+        match self.gate_set(ctx, picked, &name)? {
+            Gated::Empty => {}
+            Gated::Passed {
+                merged, base, tip, ..
+            } => self.land(ctx, &merged, &base, &tip)?,
+            Gated::Stopped { merged, why } => self.fail(ctx, &merged, &why)?,
+            Gated::Failed { merged, .. } => {
+                let mut red = red.clone();
+                for m in &merged {
+                    red.tried.push(m.row.id.clone());
+                    eprintln!(
+                        "{} fails on the red head {}: queued again, not sent back",
+                        m.row.id,
+                        short(&red.head)
+                    );
+                }
+                save_red(&self.here.dir, Some(&red));
+                self.requeue_rows(ctx, &rows_of_merged(merged))?;
+            }
+        }
+        self.clear();
+        Ok(())
+    }
+
+    /// The red state checked against the work branch's head: a head that moved is gated alone on
+    /// the red paths, and a pass clears it. The red state that still holds, if any.
+    fn recheck_red(&self, ctx: &mut Ctx) -> Result<Option<Red>> {
+        let Some(mut red) = load_red(&self.here.dir) else {
+            return Ok(None);
+        };
+        let head = self.head()?;
+        if head == red.head {
+            return Ok(Some(red));
+        }
+        if self.head_fails(&head, &red.paths)?.is_some() {
+            eprintln!(
+                "the head {} still fails on {}: one build at a time",
+                short(&head),
+                red.paths.join(", ")
+            );
+            red.head = head;
+            red.tried.clear();
+            save_red(&self.here.dir, Some(&red));
+            return Ok(Some(red));
+        }
+        eprintln!(
+            "the head {} passes on {}: the red state is cleared and batching resumes",
+            short(&head),
+            red.paths.join(", ")
+        );
+        save_red(&self.here.dir, None);
+        self.retire(ctx, &red, &head);
+        Ok(None)
+    }
+
+    /// The item filed for a red head dropped once the head passes, when nobody holds it.
+    fn retire(&self, ctx: &mut Ctx, red: &Red, head: &str) {
+        let Ok(item) = ctx.read(&format!("/show/{}", red.item), &[]) else {
+            return;
+        };
+        if item["state"] != "open" || !item["claim_branch"].is_null() {
+            return;
+        }
+        let req = DropRequest {
+            common: self.common_of(None),
+            id: red.item.clone(),
+            why: Some(format!(
+                "the head {} of {} passes the gate on {}",
+                short(head),
+                self.work,
+                red.paths.join(", ")
+            )),
+            superseded_by: None,
+        };
+        if let Err(Fail::Refused(why)) = ctx.api.post::<Dropped>("drop", &req) {
+            eprintln!("{} is kept: {why}", red.item);
+        }
+    }
+
+    /// Whether the head `base` fails the gate on its own on the paths `rows` change: when it does,
+    /// the head is red and `rows` go back in the queue uncounted.
+    fn red_head(&self, ctx: &mut Ctx, rows: &[Row], base: &str) -> Result<bool> {
+        let paths = self.paths_of(rows, base);
+        let Some(log) = self.head_fails(base, &paths)? else {
+            return Ok(false);
+        };
+        self.redden(ctx, rows, base, &paths, &log)?;
+        Ok(true)
+    }
+
+    /// The paths each build changes from its own base, the one its replay onto `base` starts from,
+    /// sorted and once each.
+    fn paths_of(&self, rows: &[Row], base: &str) -> Vec<String> {
+        let mut paths: Vec<String> = rows
+            .iter()
+            .filter_map(|r| r.claim_branch.as_deref())
+            .flat_map(|branch| {
+                let from = replay::base_of(&self.here.repo, branch, base)
+                    .map_or_else(|_| base.to_string(), |b| b.sha);
+                git(
+                    &self.here.repo,
+                    &[
+                        "diff",
+                        "--name-only",
+                        &from,
+                        &format!("refs/heads/{branch}"),
+                    ],
+                )
+                .unwrap_or_default()
+                .lines()
+                .map(str::to_string)
+                .collect::<Vec<_>>()
+            })
+            .collect();
+        paths.sort();
+        paths.dedup();
+        paths
+    }
+
+    /// The head gated alone on `paths` under a run name of its own, so its whole log is kept with
+    /// the others, its verdict kept in the run's directory per head and path set: the gate's note
+    /// when it fails.
+    fn head_fails(&self, head: &str, paths: &[String]) -> Result<Option<String>> {
+        let dir = self.here.dir.join("verdicts");
+        let file = dir.join(verdict_name(head, paths));
+        if let Ok(kept) = fs::read_to_string(&file) {
+            return Ok(kept.strip_prefix("fail\n").map(str::to_string));
+        }
+        self.ready(head)?;
+        eprintln!(
+            "gating the head {} alone on {}",
+            short(head),
+            paths.join(", ")
+        );
+        let _ = fs::write(
+            self.here.dir.join("members"),
+            format!("head {}", short(head)),
+        );
+        let name = self.fresh(&format!(
+            "{}-head-{}-{}",
+            job::name_of(self.work),
+            short(head),
+            job::now()
+        ));
+        let verdict = self.gate(head, &name, paths).err();
+        self.clear();
+        let _ = fs::create_dir_all(&dir);
+        if let Ok(old) = fs::read_dir(&dir) {
+            for f in old.flatten() {
+                if !f.file_name().to_string_lossy().starts_with(head) {
+                    let _ = fs::remove_file(f.path());
+                }
+            }
+        }
+        let kept = verdict
+            .as_ref()
+            .map_or_else(|| "pass".to_string(), |log| format!("fail\n{log}"));
+        let _ = fs::write(&file, kept);
+        Ok(verdict)
+    }
+
+    /// The head marked red on `paths`, with `rows` gone back in the queue uncounted and linked to
+    /// the item filed for it: one item while the head stays red, filed the first time.
+    fn redden(
+        &self,
+        ctx: &mut Ctx,
+        rows: &[Row],
+        head: &str,
+        paths: &[String],
+        log: &str,
+    ) -> Result<()> {
+        let ids: Vec<String> = rows.iter().map(|r| r.id.clone()).collect();
+        let red = match load_red(&self.here.dir) {
+            Some(mut red) => {
+                if red.head != head {
+                    red.head = head.to_string();
+                    red.tried.clear();
+                }
+                red.paths.extend(paths.iter().cloned());
+                red.paths.sort();
+                red.paths.dedup();
+                red.tried.extend(ids.iter().cloned());
+                red
+            }
+            None => Red {
+                head: head.to_string(),
+                paths: paths.to_vec(),
+                item: self.file_red(ctx, rows, head, paths, log)?,
+                tried: ids.clone(),
+            },
+        };
+        save_red(&self.here.dir, Some(&red));
+        eprintln!(
+            "the head {} fails the gate on its own on {}: {} queued again, not sent back; {} fixes it",
+            short(head),
+            paths.join(", "),
+            ids.join(", "),
+            red.item
+        );
+        let link = LinkRequest {
+            common: self.common_of(None),
+            a: ids,
+            kind: "related".to_string(),
+            b: red.item.clone(),
+            remove: false,
+        };
+        if let Err(Fail::Refused(why)) = ctx.api.post::<Linked>("link", &link) {
+            eprintln!("the held builds are not linked to {}: {why}", red.item);
+        }
+        self.requeue_rows(ctx, rows)
+    }
+
+    /// The critical item a red head is filed as, under the area of the last build landed here and
+    /// the current release, or the backlog when there is no current release.
+    fn file_red(
+        &self,
+        ctx: &mut Ctx,
+        rows: &[Row],
+        head: &str,
+        paths: &[String],
+        log: &str,
+    ) -> Result<String> {
+        let landed = fs::read_to_string(self.here.dir.join("landed")).unwrap_or_default();
+        let area = Some(landed.trim())
+            .filter(|id| !id.is_empty())
+            .and_then(|id| ctx.read(&format!("/show/{id}"), &[]).ok())
+            .and_then(|v| v["area"].as_str().map(str::to_string))
+            .or_else(|| rows.iter().find_map(|r| r.area.clone()));
+        let ids: Vec<&str> = rows.iter().map(|r| r.id.as_str()).collect();
+        let mut req = NewRequest {
+            common: self.common_of(None),
+            key: "B".to_string(),
+            title: format!(
+                "The head {} of {} fails the gate on its own",
+                short(head),
+                self.work
+            ),
+            body: Some(red_body(head, self.work, paths, log, &ids)),
+            priority: Some("critical".to_string()),
+            release: Some(docket_core::release::CURRENT.to_string()),
+            area,
+            ..NewRequest::default()
+        };
+        let opened: Opened = match ctx.api.post("new", &req) {
+            Ok(o) => o,
+            Err(Fail::Refused(why)) if why.contains("no current release") => {
+                req.release = None;
+                ctx.api.post("new", &req)?
+            }
+            Err(e) => return Err(e),
+        };
+        Ok(opened.item.id)
+    }
+
+    /// Builds put back in the queue with no send-back, so nothing is counted against them.
+    fn requeue_rows(&self, ctx: &mut Ctx, rows: &[Row]) -> Result<()> {
+        for row in rows {
+            self.step(ctx, row, "queue", |_| {})?;
+        }
+        Ok(())
+    }
+
     /// Builds that fail the gate on the work branch's head, split in halves and gated again until
     /// the build that fails is found. The first half is gated: a passing half lands and the rest,
     /// which fails on the new head by what was already gated, is split in turn; a failing half is
     /// settled itself before the rest is gated. A build that fails alone goes back to its item with
-    /// the log's tail.
-    fn settle(&self, ctx: &mut Ctx, mut rows: Vec<Row>, log: &str, name: &str) -> Result<()> {
+    /// the log's tail, unless the head fails alone on its paths: then the head is red, and the build
+    /// and every build not yet settled go back in the queue uncounted. Whether the head went red.
+    fn settle(
+        &self,
+        ctx: &mut Ctx,
+        mut rows: Vec<Row>,
+        log: &str,
+        base: &str,
+        name: &str,
+    ) -> Result<bool> {
         let mut log = log.to_string();
+        let mut base = base.to_string();
         let mut failing = true;
         let mut splits = 0;
         while !rows.is_empty() {
@@ -547,18 +1006,28 @@ impl Run<'_> {
                         self.fail(ctx, &merged, &why)?;
                         break;
                     }
-                    Gated::Failed { merged, log: tail } => {
+                    Gated::Failed {
+                        merged,
+                        base: on,
+                        log: tail,
+                    } => {
                         rows = rows_of_merged(merged);
                         log = tail;
+                        base = on;
                     }
                 }
             }
             if rows.len() == 1 {
+                if self.red_head(ctx, &rows, &base)? {
+                    self.clear();
+                    return Ok(true);
+                }
                 let why = format!(
-                    "the gate fails with this build merged onto {}:\n{log}",
+                    "the gate fails with this build carried onto {}:\n{log}",
                     self.work
                 );
                 self.step(ctx, &rows[0], "back", |r| r.reason = Some(why))?;
+                unfirst(&self.here.dir, &rows[0].id);
                 eprintln!("{} fails the gate and goes back", rows[0].id);
                 break;
             }
@@ -581,18 +1050,26 @@ impl Run<'_> {
                     self.fail(ctx, &merged, &why)?;
                     failing = false;
                 }
-                Gated::Failed { merged, log: tail } => {
-                    self.settle(ctx, rows_of_merged(merged), &tail, &sub)?;
+                Gated::Failed {
+                    merged,
+                    base: on,
+                    log: tail,
+                } => {
+                    if self.settle(ctx, rows_of_merged(merged), &tail, &on, &sub)? {
+                        self.requeue_rows(ctx, &rows)?;
+                        self.clear();
+                        return Ok(true);
+                    }
                     failing = false;
                 }
             }
         }
         self.clear();
-        Ok(())
+        Ok(false)
     }
 
-    /// The builds merged in a fresh worktree on the work branch's head and gated under a batch
-    /// name. A work branch that moved during the gate run is merged onto again, once.
+    /// The builds carried onto the work branch's head in a fresh worktree and gated under a batch
+    /// name. A work branch that moved during the gate run is carried onto again, once.
     fn gate_set(&self, ctx: &mut Ctx, picked: &[Row], name: &str) -> Result<Gated> {
         let tree = self.tree();
         let mut base = self.head()?;
@@ -612,9 +1089,14 @@ impl Run<'_> {
                     r.members.clone_from(&members);
                 })?;
             }
-            if let Err(log) = self.gate(&base, name) {
+            let paths: Vec<String> = git(&tree, &["diff", "--name-only", &base, "HEAD"])
+                .unwrap_or_default()
+                .lines()
+                .map(str::to_string)
+                .collect();
+            if let Err(log) = self.gate(&base, name, &paths) {
                 eprintln!("the gate failed for {}", members.join(", "));
-                return Ok(Gated::Failed { merged, log });
+                return Ok(Gated::Failed { merged, base, log });
             }
             let now = self.head()?;
             if now == base {
@@ -622,7 +1104,8 @@ impl Run<'_> {
                 let tip = git(&tree, &["rev-parse", "HEAD"]).map_err(Fail::refused)?;
                 let last = merged.last().map(|m| m.sha.clone()).unwrap_or_default();
                 if !descends(&tree, &last, &tip) {
-                    let why = "the gate moved the batch's worktree off its merges".to_string();
+                    let why =
+                        "the gate moved the batch's worktree off its builds' commits".to_string();
                     return Ok(Gated::Stopped { merged, why });
                 }
                 if tip != last {
@@ -652,62 +1135,77 @@ impl Run<'_> {
         Ok(Gated::Empty)
     }
 
-    /// A gated set fast-forwarded onto the work branch at `tip`, which holds every merge, and
-    /// closed.
+    /// A gated set fast-forwarded onto the work branch at `tip`, which holds every build's commit,
+    /// each submodule commit it pins anew put on its submodule's branch, and closed.
     fn land(&self, ctx: &mut Ctx, merged: &[Merged], base: &str, tip: &str) -> Result<()> {
         if let Err(why) = self.fast_forward(base, tip) {
             return self.fail(ctx, merged, &why);
         }
+        for m in merged {
+            for why in replay::advance(&m.pins, self.work) {
+                eprintln!("{}: {why}", m.row.id);
+            }
+        }
         self.close(ctx, merged)
     }
 
-    /// Each build merged `--no-ff` under its commit's subject onto `base`. One that conflicts is
-    /// handed to the `land_resolve` command when there is one, and left out with its files named on
-    /// its item when there is none or it does not settle the merge.
+    /// Each build carried onto the worktree's head as one commit under its commit's subject: its
+    /// change from its own base, replayed as a three-way merge with that base, so nothing of its
+    /// branch's history is brought in. One that conflicts is handed to the `land_resolve` command
+    /// when there is one, and left out with its files named on its item when there is none, it
+    /// does not settle the replay, or the conflict is inside a submodule.
     fn merge_all(&self, ctx: &mut Ctx, rows: &[Row], base: &str) -> Result<Vec<Merged>> {
         let tree = self.tree();
         let mut out = Vec::new();
         for row in rows {
             let branch = row.claim_branch.clone().unwrap_or_default();
             let reference = format!("refs/heads/{branch}");
-            let subject =
+            let message =
                 git(&tree, &["log", "-1", "--format=%s", &reference]).map_err(Fail::refused)?;
-            let message = subject;
             let before = git(&tree, &["rev-parse", "HEAD"]).map_err(Fail::refused)?;
-            let mut args = NO_HOOKS.to_vec();
-            args.extend(["merge", "--no-ff", "--quiet", "-m", &message, &reference]);
-            let merge = git(&tree, &args);
-            if let Err(why) = &merge {
-                let mut files = unmerged(&tree);
-                if files.is_empty() {
-                    files.push(why.lines().next().unwrap_or_default().to_string());
-                }
-                if self.resolved(row, &branch, &message, &files, base) {
-                    eprintln!(
-                        "{} conflicted in {}; land_resolve settled it",
-                        row.id,
-                        files.join(", ")
-                    );
-                } else {
-                    let _ = git(&tree, &["merge", "--abort"]);
-                    let _ = git(&tree, &["reset", "--hard", "--quiet", &before]);
-                    eprintln!("{} conflicts in {}", row.id, files.join(", "));
-                    self.step(ctx, row, "conflict", |r| r.files = files)?;
+            let from = replay::base_of(&self.here.repo, &branch, &before)
+                .map_err(Fail::refused)?
+                .sha;
+            let replayed = replay::replay(&tree, &self.here.repo, &branch, &from, &message)
+                .map_err(Fail::refused)?;
+            let (files, pins, settle) = match replayed {
+                replay::Replayed::Clean { sha, pins } => {
+                    out.push(Merged {
+                        row: row.clone(),
+                        sha,
+                        pins,
+                    });
                     continue;
                 }
+                replay::Replayed::Conflict { files, pins } => (files, pins, true),
+                replay::Replayed::Inside { files } => (files, Vec::new(), false),
+            };
+            if settle && self.resolved(row, &branch, &message, &files, base, &before) {
+                eprintln!(
+                    "{} conflicted in {}; land_resolve settled it",
+                    row.id,
+                    files.join(", ")
+                );
+                let sha = git(&tree, &["rev-parse", "HEAD"]).map_err(Fail::refused)?;
+                out.push(Merged {
+                    row: row.clone(),
+                    sha,
+                    pins,
+                });
+                continue;
             }
-            let sha = git(&tree, &["rev-parse", "HEAD"]).map_err(Fail::refused)?;
-            out.push(Merged {
-                row: row.clone(),
-                sha,
-            });
+            let _ = git(&tree, &["cherry-pick", "--abort"]);
+            let _ = git(&tree, &["reset", "--hard", "--quiet", &before]);
+            eprintln!("{} conflicts in {}", row.id, files.join(", "));
+            self.step(ctx, row, "conflict", |r| r.files = files)?;
         }
         Ok(out)
     }
 
-    /// Whether the `land_resolve` command settled a conflicting merge of `branch`: it exited 0, left
-    /// no path unmerged, and the worktree's head is a merge of the branch, committed here under
-    /// `message` when the command left it staged. Its output goes to the run's `resolve.log`.
+    /// Whether the `land_resolve` command settled a conflicting replay of `branch` onto `before`:
+    /// it exited 0, left no path unmerged, and the worktree's head is one commit on `before`,
+    /// committed here under `message` when the command left it staged. Its output goes to the
+    /// run's `resolve.log`.
     fn resolved(
         &self,
         row: &Row,
@@ -715,6 +1213,7 @@ impl Run<'_> {
         message: &str,
         files: &[String],
         base: &str,
+        before: &str,
     ) -> bool {
         let Some(command) = self.resolve else {
             return false;
@@ -743,24 +1242,36 @@ impl Run<'_> {
         if !status.is_ok_and(|s| s.success()) || !unmerged(&tree).is_empty() {
             return false;
         }
-        if git(&tree, &["rev-parse", "--quiet", "--verify", "MERGE_HEAD"]).is_ok() {
+        if git(
+            &tree,
+            &["rev-parse", "--quiet", "--verify", "CHERRY_PICK_HEAD"],
+        )
+        .is_ok()
+        {
             let mut args = NO_HOOKS.to_vec();
-            args.extend(["commit", "--quiet", "--no-edit", "-m", message]);
+            args.extend([
+                "commit",
+                "--quiet",
+                "--allow-empty",
+                "--no-edit",
+                "-m",
+                message,
+            ]);
             if git(&tree, &args).is_err() {
                 return false;
             }
         }
-        let tip = git(&tree, &["rev-parse", &format!("refs/heads/{branch}")]).unwrap_or_default();
+        let head = git(&tree, &["rev-parse", "HEAD"]).unwrap_or_default();
         let parents = git(&tree, &["log", "-1", "--format=%P", "HEAD"]).unwrap_or_default();
-        let parents: Vec<&str> = parents.split_whitespace().collect();
-        parents.len() == 2 && parents[1] == tip
+        head != before && parents == before
     }
 
     /// The `gate` command run in the batch's worktree with `DOCKET_LAND_BASE` set to the head the
-    /// batch merged onto and `DOCKET_LAND_SUMMARY` to a file the gate may write its failing blocks
-    /// to. Its output is the run's whole log, kept as `logs/<name>.log`; when it does not exit 0
-    /// the error is the status, where the log is, and the summary or the log's last lines.
-    fn gate(&self, base: &str, name: &str) -> std::result::Result<(), String> {
+    /// batch was carried onto, `DOCKET_LAND_PATHS` to the paths it changes, one per line, and
+    /// `DOCKET_LAND_SUMMARY` to a file the gate may write its failing blocks to. Its output is the
+    /// run's whole log, kept as `logs/<name>.log`; when it does not exit 0 the error is the status,
+    /// where the log is, and the summary or the log's last lines.
+    fn gate(&self, base: &str, name: &str, paths: &[String]) -> std::result::Result<(), String> {
         let logs = self.here.logs();
         fs::create_dir_all(&logs).map_err(|e| format!("{}: {e}", logs.display()))?;
         prune_logs(&logs);
@@ -774,6 +1285,7 @@ impl Run<'_> {
             .arg(self.gate)
             .current_dir(self.tree())
             .env("DOCKET_LAND_BASE", base)
+            .env("DOCKET_LAND_PATHS", paths.join("\n"))
             .env("DOCKET_LAND_SUMMARY", &summary)
             .stdin(Stdio::null())
             .stdout(log)
@@ -840,8 +1352,11 @@ impl Run<'_> {
                     eprintln!("landed {} as {resolution}", m.row.id);
                 }
             }
-            if let Err(why) = git(&self.here.repo, &["branch", "-D", &branch]) {
-                eprintln!("{branch} is kept: {why}");
+            let _ = fs::write(self.here.dir.join("landed"), &m.row.id);
+            unfirst(&self.here.dir, &m.row.id);
+            match git(&self.here.repo, &["branch", "-D", &branch]) {
+                Ok(_) => replay::forget(&self.here.repo, &branch),
+                Err(why) => eprintln!("{branch} is kept: {why}"),
             }
         }
         self.clear();
@@ -896,9 +1411,13 @@ impl Run<'_> {
     }
 
     fn common(&self, branch: &str) -> Common {
+        self.common_of(Some(branch))
+    }
+
+    fn common_of(&self, branch: Option<&str>) -> Common {
         Common {
             project: self.slug.to_string(),
-            branch: Some(branch.to_string()),
+            branch: branch.map(str::to_string),
             force: false,
         }
     }
@@ -919,13 +1438,14 @@ impl Run<'_> {
         }
     }
 
-    /// The batch's worktree emptied of what a batch left: a merge in progress, staged and untracked
+    /// The batch's worktree emptied of what a batch left: a replay in progress, staged and untracked
     /// files. Ignored files stay, so the next gate's caches are warm.
     fn clear(&self) {
         let tree = self.tree();
         if !tree.join(".git").exists() {
             return;
         }
+        let _ = git(&tree, &["cherry-pick", "--abort"]);
         let _ = git(&tree, &["merge", "--abort"]);
         let _ = git(&tree, &["reset", "--hard", "--quiet"]);
         let _ = git(&tree, &["clean", "-ffdq"]);
@@ -965,7 +1485,7 @@ impl Run<'_> {
     }
 }
 
-/// The paths a merge in progress in `tree` leaves unmerged.
+/// The paths a replay in progress in `tree` leaves unmerged.
 fn unmerged(tree: &Path) -> Vec<String> {
     git(tree, &["diff", "--name-only", "--diff-filter=U"])
         .unwrap_or_default()
@@ -1066,9 +1586,20 @@ pub fn run_wanted(queued: &[String], waiting: &[Row]) -> bool {
     !queued.is_empty() || !waiting.is_empty()
 }
 
-/// The next batch: up to `n` queued builds whose branch is in this checkout, oldest queued first.
+/// Where an item's priority puts its build in the queue: critical first, then high, normal, low.
+fn rank(priority: &str) -> u8 {
+    match priority {
+        "critical" => 0,
+        "high" => 1,
+        "low" => 3,
+        _ => 2,
+    }
+}
+
+/// The next batch: up to `n` queued builds whose branch is in this checkout; those put `first` lead
+/// in that order, then the rest by item priority, then oldest queued first.
 #[must_use]
-pub fn batch(rows: &[Row], n: usize, here: impl Fn(&str) -> bool) -> Vec<Row> {
+pub fn batch(rows: &[Row], n: usize, here: impl Fn(&str) -> bool, first: &[String]) -> Vec<Row> {
     let mut queued: Vec<&Row> = rows
         .iter()
         .filter(|r| {
@@ -1085,9 +1616,134 @@ pub fn batch(rows: &[Row], n: usize, here: impl Fn(&str) -> bool) -> Vec<Row> {
                 .map(|l| l.at.clone())
                 .unwrap_or_default()
         };
-        at(a).cmp(&at(b))
+        let front = |r: &Row| first.iter().position(|f| *f == r.id).unwrap_or(usize::MAX);
+        (front(a), rank(&a.priority), at(a)).cmp(&(front(b), rank(&b.priority), at(b)))
     });
     queued.into_iter().take(n).cloned().collect()
+}
+
+/// What the gate run takes next: a batch of up to `n`, or while the head is red the first build
+/// not yet gated on that head.
+#[must_use]
+pub fn pick(
+    rows: &[Row],
+    n: usize,
+    here: impl Fn(&str) -> bool,
+    first: &[String],
+    red: Option<&Red>,
+) -> Vec<Row> {
+    match red {
+        None => batch(rows, n, here, first),
+        Some(red) => batch(rows, usize::MAX, here, first)
+            .into_iter()
+            .filter(|r| !red.tried.contains(&r.id))
+            .take(1)
+            .collect(),
+    }
+}
+
+/// A head that fails the gate on its own, kept in the gate run's directory until a head passes on
+/// its paths.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Red {
+    /// The work branch's head, in full, the last time it was gated.
+    pub head: String,
+    /// The paths it fails on, those of the builds it held.
+    pub paths: Vec<String>,
+    /// The critical item filed for it.
+    pub item: String,
+    /// The builds already gated on this head, which are not gated on it again.
+    #[serde(default)]
+    pub tried: Vec<String>,
+}
+
+fn load_red(dir: &Path) -> Option<Red> {
+    serde_json::from_str(&fs::read_to_string(dir.join("red.json")).ok()?).ok()
+}
+
+/// The red state written to the gate run's directory, or removed.
+pub fn save_red(dir: &Path, red: Option<&Red>) {
+    let path = dir.join("red.json");
+    match red.and_then(|r| serde_json::to_string(r).ok()) {
+        Some(text) => {
+            let _ = fs::write(path, text);
+        }
+        None => {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+/// A sha cut to the length a line shows.
+fn short(sha: &str) -> &str {
+    &sha[..sha.len().min(7)]
+}
+
+/// The file a head's verdict on a path set is kept in: the head, then a hash of the sorted paths.
+#[must_use]
+pub fn verdict_name(head: &str, paths: &[String]) -> String {
+    let mut sorted: Vec<&String> = paths.iter().collect();
+    sorted.sort();
+    sorted.dedup();
+    let mut hash = std::hash::DefaultHasher::new();
+    sorted.hash(&mut hash);
+    format!("{head}-{:016x}", hash.finish())
+}
+
+/// The `Red:` line `docket next` and `docket jobs` print for a red head.
+#[must_use]
+pub fn red_line(red: &Red) -> String {
+    const SHOWN: usize = 5;
+    let shown = red
+        .paths
+        .iter()
+        .take(SHOWN)
+        .cloned()
+        .collect::<Vec<_>>()
+        .join(", ");
+    let paths = match red.paths.len().saturating_sub(SHOWN) {
+        0 => shown,
+        more => format!("{shown} and {more} more"),
+    };
+    format!(
+        "Red: the head {} fails the gate on its own on {paths}: {} fixes it; dispatch it at once and land it with docket land --first {}",
+        short(&red.head),
+        red.item,
+        red.item
+    )
+}
+
+/// The `Red:` lines of every gate run of the project on this machine.
+#[must_use]
+pub fn red_lines(root: &Path, slug: &str) -> Vec<String> {
+    let Ok(dirs) = fs::read_dir(job::project_dir(root, slug)) else {
+        return Vec::new();
+    };
+    let mut lines: Vec<String> = dirs
+        .flatten()
+        .filter(|d| d.file_name().to_string_lossy().starts_with(".land-"))
+        .filter_map(|d| load_red(&d.path()))
+        .map(|r| red_line(&r))
+        .collect();
+    lines.sort();
+    lines
+}
+
+/// The body of the item a red head is filed as.
+fn red_body(head: &str, work: &str, paths: &[String], log: &str, builds: &[&str]) -> String {
+    let indent = |text: &str| {
+        text.lines()
+            .map(|l| format!("    {l}"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    format!(
+        "**Evidence.** The head {} of {work} fails the gate on its own, with DOCKET_LAND_PATHS naming the paths the builds it held change:\n\n{}\n\nThe gate's last lines:\n\n{}\n\nIt held {}, queued again and not sent back.\n\n**Fix.** Make the head pass the gate on those paths, and land the fix first with docket land --first and this item's id. Until a head passes on them, builds are gated one at a time.\n\n**Release.** current: a red head holds every build that touches these paths.",
+        short(head),
+        indent(&paths.join("\n")),
+        indent(log),
+        builds.join(", ")
+    )
 }
 
 /// The other builds of a failed gate run, which go back in the queue when one is sent back.

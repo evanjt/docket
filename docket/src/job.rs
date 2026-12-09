@@ -28,8 +28,8 @@ pub const BRIEFS: [(&str, &str); 3] = [
 ];
 
 /// The verbs only the lead runs: a job asking for one is refused.
-pub const LEAD_VERBS: [&str; 7] = [
-    "start", "unclaim", "release", "close", "drop", "reopen", "land",
+pub const LEAD_VERBS: [&str; 8] = [
+    "start", "unclaim", "release", "close", "drop", "reopen", "land", "rebase",
 ];
 
 /// The shell that runs the session, records its exit code once it ends, then has the reporter post

@@ -9,6 +9,7 @@ mod http;
 mod job;
 mod jsonout;
 mod local;
+mod replay;
 mod row;
 mod templates;
 

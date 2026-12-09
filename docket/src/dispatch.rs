@@ -700,36 +700,6 @@ pub fn commit_message<'a>(own: Option<&'a str>, proposed: Option<&'a str>) -> Op
     own.filter(|m| !m.is_empty()).or(proposed)
 }
 
-/// `onto` merged into `branch` in a scratch worktree of `repo`, which is removed afterwards, so
-/// nothing is checked out or left half-merged. A clean merge moves `branch`; a conflict leaves it
-/// where it was and returns the conflicting files. A branch already holding `onto` is left alone.
-///
-/// # Errors
-/// The worktree cannot be made, or the merge fails for a reason other than a conflict.
-pub fn catch_up(repo: &Path, branch: &str, onto: &str) -> Result<Vec<String>, String> {
-    if git(repo, &["merge-base", "--is-ancestor", onto, branch]).is_ok() {
-        return Ok(Vec::new());
-    }
-    let tmp = scratch("worktree");
-    let tmp_s = tmp.display().to_string();
-    git(repo, &["worktree", "add", "--detach", &tmp_s, branch])?;
-    let done = (|| {
-        if git(&tmp, &["merge", "--no-ff", "-m", "Catch up", onto]).is_ok() {
-            let head = git(&tmp, &["rev-parse", "HEAD"])?;
-            git(repo, &["branch", "-f", branch, &head])?;
-            return Ok(Vec::new());
-        }
-        let files = git(&tmp, &["diff", "--name-only", "--diff-filter=U"])?;
-        let _ = git(&tmp, &["merge", "--abort"]);
-        if files.is_empty() {
-            return Err(format!("merging {onto} into {branch} failed"));
-        }
-        Ok(files.lines().map(str::to_string).collect())
-    })();
-    let _ = git(repo, &["worktree", "remove", "--force", &tmp_s]);
-    done
-}
-
 /// A path for a scratch file or worktree of this process, a different one on every call.
 #[must_use]
 pub fn scratch(kind: &str) -> PathBuf {

@@ -1158,7 +1158,7 @@ fn test_land_is_refused_until_the_gate_fact_is_set() {
 }
 
 #[test]
-fn test_two_jobs_and_a_hand_branch_land_as_one_batch_and_close_with_their_merge_shas() {
+fn test_two_jobs_and_a_hand_branch_land_as_one_batch_of_single_commits_and_close_with_their_shas() {
     let mut w = World::new();
     w.does = WRITES_ITS_OWN_FILE.into();
     for id in ["T1", "T3"] {
@@ -1174,7 +1174,6 @@ fn test_two_jobs_and_a_hand_branch_land_as_one_batch_and_close_with_their_merge_
         .map(|id| w.show(id)["claim_branch"].as_str().unwrap().to_string())
         .collect();
     set_fact(&w, "gate", "echo gated here");
-
     let out = w.lead(&["land", "T1", "T3", "T4"]);
     assert!(out.status.success(), "{}", text(&out));
     assert!(text(&out).contains("queued"), "{}", text(&out));
@@ -1183,18 +1182,19 @@ fn test_two_jobs_and_a_hand_branch_land_as_one_batch_and_close_with_their_merge_
     }
 
     let alpha = w.home("alpha").join("src/p");
-    let merges = sh(&alpha, "git log --first-parent --format='%H %P|%s' main");
-    let lines: Vec<&str> = merges.lines().collect();
+    let landed = sh(&alpha, "git log --format='%H %P|%s' main");
+    let lines: Vec<&str> = landed.lines().collect();
     assert_eq!(
         lines.len(),
         4,
-        "three merges on start, fast-forwarded: {merges}"
+        "three commits on start, fast-forwarded: {landed}"
     );
-    let bases: Vec<&str> = lines[..3]
-        .iter()
-        .map(|l| l.split(' ').nth(1).unwrap())
-        .collect();
-    assert_eq!(bases[2], lines[3].split(' ').next().unwrap(), "{merges}");
+    for (line, below) in lines[..3].iter().zip(&lines[1..]) {
+        let (shas, _) = line.split_once('|').unwrap();
+        let parents: Vec<&str> = shas.split(' ').skip(1).collect();
+        let parent = below.split(' ').next().unwrap();
+        assert_eq!(parents, [parent], "one parent, the head: {landed}");
+    }
     for ((id, branch), subject) in ["T1", "T3", "T4"].iter().zip(&branches).zip([
         "Write its own file",
         "Write its own file",
@@ -1205,22 +1205,12 @@ fn test_two_jobs_and_a_hand_branch_land_as_one_batch_and_close_with_their_merge_
         let line = lines[..3]
             .iter()
             .find(|l| l.starts_with(resolution))
-            .unwrap_or_else(|| panic!("{id} closed as {resolution}, no merge: {merges}"));
-        let brought = line.split(['|', ' ']).nth(2).unwrap();
-        let said = sh(&alpha, &format!("git log -1 --format=%s {brought}"));
+            .unwrap_or_else(|| panic!("{id} closed as {resolution}, no commit: {landed}"));
+        let said = line.split_once('|').unwrap().1;
         assert!(said.starts_with(subject), "{id}: {said}");
         assert_eq!(sh(&alpha, &format!("git branch --list {branch}")), "");
     }
-    let subjects = sh(&alpha, "git log --merges --format=%s main");
-    assert!(subjects.lines().any(|s| s == "Hand four"), "{subjects}");
-    assert!(
-        subjects.lines().any(|s| s == "Write its own file"),
-        "{subjects}"
-    );
-    assert!(
-        !subjects.lines().any(|s| s.starts_with("Merge ")),
-        "{subjects}"
-    );
+    assert_eq!(sh(&alpha, "git log --merges --format=%s main"), "");
     let trees = sh(&alpha, "git worktree list --porcelain");
     let kept = trees
         .lines()
@@ -1234,6 +1224,57 @@ fn test_two_jobs_and_a_hand_branch_land_as_one_batch_and_close_with_their_merge_
     );
     let log = w.lead(&["land", "--log"]);
     assert!(text(&log).contains("gated here"), "{}", text(&log));
+}
+
+#[test]
+fn test_a_build_with_the_work_branch_merged_in_is_refused_until_rebase_carries_it_onto_the_head() {
+    let mut w = World::new();
+    w.does = WRITES_ITS_OWN_FILE.into();
+    let out = w.lead(&["dispatch", "T1", "--on", "beta"]);
+    assert!(out.status.success(), "{}", text(&out));
+    until(&w, "T1", "ended", |s| s["claim_report"] == "DONE");
+    let collected = w.lead(&["collect", "T1"]);
+    assert!(collected.status.success(), "{}", text(&collected));
+    let branch = w.show("T1")["claim_branch"].as_str().unwrap().to_string();
+    let alpha = w.home("alpha").join("src/p");
+    sh(
+        &alpha,
+        "printf 'pollen\\n' > hive.txt && git add hive.txt \
+         && git -c user.name=o -c user.email=o@example.org commit -q -m 'Count the hives'",
+    );
+    let head = sh(&alpha, "git rev-parse main");
+    sh(
+        &alpha,
+        &format!(
+            "git checkout -q {branch} && git -c user.name=o -c user.email=o@example.org \
+             merge -q --no-ff -m 'Catch up' main && git checkout -q main"
+        ),
+    );
+    set_fact(&w, "gate", "true");
+
+    let refused = w.lead(&["land", "T1"]);
+
+    assert!(!refused.status.success(), "{}", text(&refused));
+    assert!(
+        text(&refused).contains("docket rebase T1"),
+        "{}",
+        text(&refused)
+    );
+    assert!(w.show("T1")["claim_land"].is_null());
+
+    let rebased = w.lead(&["rebase", "T1"]);
+
+    assert!(rebased.status.success(), "{}", text(&rebased));
+    assert_eq!(
+        sh(&alpha, &format!("git log -1 --format=%P {branch}")),
+        head
+    );
+    let out = w.lead(&["land", "T1"]);
+    assert!(out.status.success(), "{}", text(&out));
+    until(&w, "T1", "closed", |s| s["state"] == "done");
+    assert_eq!(sh(&alpha, "git rev-parse main^"), head);
+    assert_eq!(sh(&alpha, "git log --merges --format=%s main"), "");
+    assert_eq!(sh(&alpha, "git show main:hive.txt"), "pollen");
 }
 
 #[test]
@@ -1256,9 +1297,9 @@ fn test_land_run_from_a_builds_own_worktree_lands_on_the_work_branch() {
         until(&w, "T4", "closed", |s| s["state"] == "done");
     }
     let after = sh(&alpha, "git rev-parse main");
-    let held = sh(&alpha, "git branch --contains hand/t4 --list main");
+    let held = sh(&alpha, "git show main:four.txt 2>/dev/null || true");
     assert!(
-        (landed && after != before && !held.is_empty())
+        (landed && after != before && held == "four")
             || (!landed && w.show("T4")["state"] != "done"),
         "landed {landed}: main {before} -> {after}\n{}",
         text(&out)
@@ -1276,7 +1317,11 @@ fn test_a_failed_gate_keeps_its_batch_out_and_a_later_build_lands_in_the_next() 
     hand_branch(&w, "T4", "hand/t4", "four.txt", "four");
     hand_branch(&w, "T5", "hand/t5", "five.txt", "five");
     set_fact(&w, "land_bisect", "off");
-    set_fact(&w, "gate", "echo broken here && false");
+    set_fact(
+        &w,
+        "gate",
+        "if [ -e four.txt ]; then echo broken here; exit 1; fi",
+    );
     let out = w.lead(&["land", "T4", "T5"]);
     assert!(out.status.success(), "{}", text(&out));
     for id in ["T4", "T5"] {
@@ -1313,7 +1358,7 @@ fn test_a_failed_gate_keeps_its_batch_out_and_a_later_build_lands_in_the_next() 
     let t4 = w.show("T4");
     assert_eq!(t4["state"], "open");
     assert!(t4["claim_branch"].is_null(), "{t4}");
-    let subjects = sh(&alpha, "git log --merges --format=%s main");
+    let subjects = sh(&alpha, "git log --format=%s main");
     assert!(!subjects.contains("Hand four"), "{subjects}");
     assert!(subjects.contains("Hand five"), "{subjects}");
 }
@@ -1327,7 +1372,8 @@ fn test_a_failed_gate_keeps_every_runs_whole_log_and_sends_back_its_summary() {
     set_fact(
         &w,
         "gate",
-        "echo run $$; i=1; while [ $i -le 500 ]; do echo \"out $i\"; i=$((i+1)); done; \
+        "[ \"$(git rev-parse HEAD)\" = \"$DOCKET_LAND_BASE\" ] && exit 0; \
+         echo run $$; i=1; while [ $i -le 500 ]; do echo \"out $i\"; i=$((i+1)); done; \
          echo 'FAIL the widget block' > \"$DOCKET_LAND_SUMMARY\"; false",
     );
     let out = w.lead(&["land", "T4"]);
@@ -1384,7 +1430,11 @@ fn test_a_failed_batch_is_split_until_the_failing_build_goes_back_and_the_rest_l
     set_fact(
         &w,
         "gate",
-        &format!("echo run >> {} && test ! -e marker", counter.display()),
+        &format!(
+            "if [ \"$(git rev-parse HEAD)\" = \"$DOCKET_LAND_BASE\" ]; then echo head; else echo run; fi >> {} \
+             && test ! -e marker",
+            counter.display()
+        ),
     );
     let out = w.lead(&["land", "T1", "T3", "T4", "T5"]);
     assert!(out.status.success(), "{}", text(&out));
@@ -1395,15 +1445,21 @@ fn test_a_failed_batch_is_split_until_the_failing_build_goes_back_and_the_rest_l
     let t4 = w.show("T4");
     assert_eq!(t4["state"], "open");
     let alpha = w.home("alpha").join("src/p");
-    let subjects = sh(&alpha, "git log --merges --format=%s main");
+    let subjects = sh(&alpha, "git log --format=%s main");
     assert!(!subjects.contains("Hand four"), "{subjects}");
     for kept in ["Hand one", "Hand three", "Hand five"] {
         assert!(subjects.contains(kept), "{subjects}");
     }
-    let runs = fs::read_to_string(&counter).unwrap().lines().count();
+    let gated = fs::read_to_string(&counter).unwrap();
+    let runs = gated.lines().filter(|l| *l == "run").count();
     assert!(
         runs <= 4,
-        "the batch's gate run and at most three more: {runs}"
+        "the batch's gate run and at most three more: {gated}"
+    );
+    assert_eq!(
+        gated.lines().filter(|l| *l == "head").count(),
+        2,
+        "the head gated alone on the batch's paths, then on the lone build's: {gated}"
     );
     let events = text(&w.lead(&["log", "T4"]));
     assert!(events.contains("gating"), "{events}");
@@ -1468,8 +1524,8 @@ fn test_a_commit_the_gate_makes_lands_with_its_batch_and_the_gate_reads_its_base
         "Regenerate over the batch"
     );
     assert_eq!(sh(&alpha, "git show main:generated.txt"), "fixed");
-    let merge = sh(&alpha, "git rev-parse --short main^");
-    assert_eq!(w.show("T4")["resolution"], merge.as_str());
+    let landed = sh(&alpha, "git rev-parse --short main^");
+    assert_eq!(w.show("T4")["resolution"], landed.as_str());
 }
 
 #[test]
@@ -1525,7 +1581,8 @@ fn test_a_conflict_the_resolve_command_settles_lands_in_the_batch() {
     let alpha = w.home("alpha").join("src/p");
     assert_eq!(sh(&alpha, "git show main:notes.txt"), "both");
     assert_eq!(fs::read_to_string(&files).unwrap(), "notes.txt");
-    let subjects = sh(&alpha, "git log --merges --format=%s main");
+    assert_eq!(sh(&alpha, "git log --merges --format=%s main"), "");
+    let subjects = sh(&alpha, "git log --format=%s main");
     assert!(subjects.lines().any(|s| s == "Hand four"), "{subjects}");
     assert!(subjects.lines().any(|s| s == "Hand five"), "{subjects}");
 }
@@ -1589,6 +1646,7 @@ fn test_an_item_citing_a_file_a_claimed_item_cites_is_held_until_forced() {
     cite(&w, "T4", "lib/shared.rs");
     cite(&w, "T5", "lib/shared.rs");
     cite(&w, "T6", "lib/other.rs");
+    set_fact(&w, "dispatch_overlap", "hold");
     let first = w.lead(&["dispatch", "T4", "--on", "beta"]);
     assert!(first.status.success(), "{}", text(&first));
 
@@ -1616,16 +1674,136 @@ fn test_an_item_citing_a_file_a_claimed_item_cites_is_held_until_forced() {
 }
 
 #[test]
-fn test_the_dispatch_overlap_fact_set_to_allow_dispatches_an_overlapping_item() {
+fn test_an_overlapping_item_dispatches_with_the_dispatch_overlap_fact_unset() {
     let mut w = World::new();
     w.does = "sleep 30".into();
     cite(&w, "T4", "lib/shared.rs");
     cite(&w, "T5", "lib/shared.rs");
-    set_fact(&w, "dispatch_overlap", "allow");
     let first = w.lead(&["dispatch", "T4", "--on", "beta"]);
     assert!(first.status.success(), "{}", text(&first));
     let second = w.lead(&["dispatch", "T5", "--on", "alpha"]);
     assert!(second.status.success(), "{}", text(&second));
     kill_job_of(&w, "T4", "beta");
     kill_job_of(&w, "T5", "alpha");
+}
+
+/// Waits for the checkout's gate run to end, or fails after a minute.
+fn gate_run_ended(w: &World) {
+    let exit = || {
+        sh(
+            &w.home("alpha"),
+            "cat .state/docket/jobs/*/.land-*/exit 2>/dev/null || true",
+        )
+    };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while exit().is_empty() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the gate run never ended"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+}
+
+/// The item a `Red:` line names as the fix for the head.
+fn red_item(listed: &str) -> Option<String> {
+    let line = listed.lines().find(|l| l.starts_with("Red: "))?;
+    let after = line.split("--first ").nth(1)?;
+    Some(after.split_whitespace().next()?.to_string())
+}
+
+/// Scenario: the head holds `area/broken`, which a gate scoped to the paths a landing changes only
+/// sees when a landing touches `area/`. A build touching `area/x` fails, then one deleting the
+/// broken file is queued.
+/// Expected behaviour: the head is gated alone, found red, and the first build is queued again
+/// with no send-back and one critical item filed; the deleting build lands, the red state clears
+/// and the first build lands after it.
+#[test]
+fn test_a_build_failing_on_a_red_head_stays_queued_uncounted_until_a_fix_lands() {
+    let w = World::new();
+    let alpha = w.home("alpha").join("src/p");
+    sh(
+        &alpha,
+        "mkdir -p area && echo broken > area/broken && git add area \
+         && git -c user.name=o -c user.email=o@example.org commit -q -m 'Break the area'",
+    );
+    let heads = w.machines.join("head-checks");
+    hand_branch(&w, "T4", "hand/t4", "area/x", "four");
+    set_fact(
+        &w,
+        "gate",
+        &format!(
+            "paths=\"${{DOCKET_LAND_PATHS-$(git diff --name-only \"$DOCKET_LAND_BASE\" HEAD)}}\"; \
+             [ \"$(git rev-parse HEAD)\" = \"$DOCKET_LAND_BASE\" ] && echo \"$paths\" >> {}; \
+             if [ -e area/broken ] && printf '%s\\n' \"$paths\" | grep -q '^area/'; then echo red here; exit 1; fi",
+            heads.display()
+        ),
+    );
+    let out = w.lead(&["land", "T4"]);
+    assert!(out.status.success(), "{}", text(&out));
+    gate_run_ended(&w);
+
+    let t4 = w.show("T4");
+    assert_eq!(stage(&t4), "queued", "{t4}");
+    assert_eq!(t4["claim_branch"], "hand/t4", "{t4}");
+    let events = text(&w.lead(&["log", "T4"]));
+    assert!(!events.contains("released"), "{events}");
+    assert_eq!(
+        fs::read_to_string(&heads).unwrap_or_default(),
+        "area/x\n",
+        "the head gated once, scoped to the build's paths"
+    );
+    let head_log = sh(
+        &w.home("alpha"),
+        "cat .state/docket/jobs/*/.land-*/logs/*-head-*.log 2>/dev/null || true",
+    );
+    assert!(
+        head_log.contains("red here"),
+        "the head's own run keeps its log: {head_log}"
+    );
+    let next = text(&w.lead(&["next"]));
+    let item = red_item(&next).unwrap_or_else(|| panic!("no Red: line: {next}"));
+    let jobs = text(&w.lead(&["jobs"]));
+    assert_eq!(red_item(&jobs).as_deref(), Some(item.as_str()), "{jobs}");
+    let filed = w.show(&item);
+    assert_eq!(filed["priority"], "critical", "{filed}");
+    assert!(
+        filed["body"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("area/x")
+            && filed["body"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("red here"),
+        "{filed}"
+    );
+    let related = text(&w.lead(&["show", "T4"]));
+    assert!(related.contains(&item), "{related}");
+
+    sh(
+        &alpha,
+        "git checkout -q -b hand/t5 main && git rm -q area/broken \
+         && git -c user.name=o -c user.email=o@example.org commit -q -m 'Mend the area' \
+         && git checkout -q main",
+    );
+    let out = w.lead(&["--branch", "hand/t5", "start", "T5"]);
+    assert!(out.status.success(), "{}", text(&out));
+    let out = w.lead(&["land", "--first", "T5"]);
+    assert!(out.status.success(), "{}", text(&out));
+    assert!(text(&out).contains("T5 is first"), "{}", text(&out));
+    for id in ["T5", "T4"] {
+        until(&w, id, "closed", |s| s["state"] == "done");
+    }
+    let subjects = sh(&alpha, "git log --first-parent --format=%s main");
+    let order: Vec<&str> = subjects
+        .lines()
+        .filter(|s| s.starts_with("Hand four") || s.starts_with("Mend the area"))
+        .collect();
+    assert_eq!(order, ["Hand four", "Mend the area"], "{subjects}");
+    let next = text(&w.lead(&["next"]));
+    assert!(red_item(&next).is_none(), "{next}");
+    assert_eq!(w.show(&item)["state"], "dropped", "nobody took it up");
+    let events = text(&w.lead(&["log", "T4"]));
+    assert!(!events.contains("released"), "{events}");
 }

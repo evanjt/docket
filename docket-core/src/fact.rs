@@ -55,15 +55,15 @@ pub const FACTS: [(&str, &str); 32] = [
     ),
     (
         "gate",
-        "the shell command docket land runs in a batch's worktree, whose exit 0 lets the batch land; unset, docket land refuses. The worktree is kept between batches with its ignored files, so build caches stay warm; DOCKET_LAND_BASE names the head the batch merged onto, and a commit the gate makes lands with the batch. DOCKET_LAND_SUMMARY names a file the gate may write its failing blocks to; a failed build carries that file's first 300 lines, else the last land_log_lines lines of the log, and the whole log is kept under the run's directory",
+        "the shell command docket land runs in a batch's worktree, whose exit 0 lets the batch land; unset, docket land refuses. The worktree is kept between batches with its ignored files, so build caches stay warm; DOCKET_LAND_BASE names the head the batch was carried onto and DOCKET_LAND_PATHS the paths it changes, one per line, for a gate that scopes its lanes to them; a commit the gate makes lands with the batch. DOCKET_LAND_SUMMARY names a file the gate may write its failing blocks to; a failed build carries that file's first 300 lines, else the last land_log_lines lines of the log, and the whole log is kept under the run's directory. Before a failing build is sent back, the head is gated alone on its paths, and a head that fails is red",
     ),
     (
         "land_resolve",
-        "a shell command docket land runs in the batch's worktree when a build's merge conflicts, with the merge in progress and DOCKET_LAND_ITEM, DOCKET_LAND_BRANCH, DOCKET_LAND_FILES and DOCKET_LAND_BASE set; exit 0 with nothing left unmerged keeps the build in the batch for the gate to judge; unset, a conflicting build is left out for the lead",
+        "a shell command docket land runs in the batch's worktree when a build's replay onto the head conflicts, with the cherry-pick in progress and DOCKET_LAND_ITEM, DOCKET_LAND_BRANCH, DOCKET_LAND_FILES and DOCKET_LAND_BASE set; exit 0 with nothing left unmerged keeps the build in the batch for the gate to judge; unset, a conflicting build is left out for the lead",
     ),
     (
         "land_batch",
-        "the most finished builds docket land merges and gates in one run",
+        "the most finished builds docket land carries onto the head and gates in one run",
     ),
     (
         "land_log_lines",
@@ -107,7 +107,7 @@ pub const FACTS: [(&str, &str); 32] = [
     ),
     (
         "dispatch_overlap",
-        "hold, the default, keeps a ready item back while an item that is claimed or queued to land cites a file it cites; allow dispatches it anyway, for a project that prefers the throughput",
+        "allow, the default, dispatches a ready item even while an item that is claimed or queued to land cites a file it cites; hold keeps it back until that item lands, for a project that prefers fewer conflicts to throughput",
     ),
     (
         "owner_limit",
@@ -182,7 +182,7 @@ pub const DEFAULTS: [(&str, &str); 15] = [
     ("stale_claim", "120"),
     ("lead_lapse", "10"),
     ("stall_after", "15"),
-    ("dispatch_overlap", "hold"),
+    ("dispatch_overlap", "allow"),
     ("owner_limit", "20"),
     ("failure_limit", "2"),
     ("sendback_limit", "2"),

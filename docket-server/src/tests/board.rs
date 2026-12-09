@@ -709,7 +709,7 @@ async fn test_metrics_of_the_project_serve_areas_and_days() {
 }
 
 const OVERLAP_SEED: &str = "INSERT INTO projects (slug, skills, created_at, updated_at) VALUES \
-     ('o/h', '{}', 'c', 'u'), ('o/a', '{\"dispatch_overlap\":\"allow\"}', 'c', 'u'); \
+     ('o/h', '{\"dispatch_overlap\":\"hold\"}', 'c', 'u'), ('o/a', '{\"dispatch_overlap\":\"allow\"}', 'c', 'u'); \
      INSERT INTO items (rid, project, key, num, title, state, body, type, opened_at, updated_at) VALUES \
        (300, 'o/h', 'T', 1, 'Held', 'open', 'x', 'task', '2026-01-01T00:00:00Z', 'u'), \
        (301, 'o/h', 'T', 2, 'Overlaps', 'open', 'x', 'task', '2026-01-02T00:00:00Z', 'u'), \

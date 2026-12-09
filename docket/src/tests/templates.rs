@@ -469,12 +469,14 @@ fn test_no_skill_or_brief_says_release_for_giving_a_claim_back_or_freeing_a_wait
 }
 
 #[test]
-fn test_no_lead_variant_merges_with_a_message_naming_the_branch() {
+fn test_no_lead_variant_merges_the_work_branch_into_a_build_and_each_names_rebase() {
     let lead = SKILLS.iter().find(|s| s.name == "lead").unwrap();
     for text in [lead.claude, lead.codex] {
         assert!(!text.contains("--no-edit"));
         assert!(!text.contains("-m \"Merge "));
-        assert!(text.contains("merge --no-ff -m \"<the job's commit subject>\""));
+        assert!(!text.contains("merge --no-ff"));
+        assert!(text.contains("Never merge the work"));
+        assert!(text.contains("docket rebase T14 --in ../fix-T14"));
     }
 }
 

@@ -78,9 +78,9 @@ fn test_a_batch_takes_the_oldest_queued_builds_up_to_the_cap_whose_branch_is_her
         ),
     ];
     let here = |branch: &str| branch != "lead/t5";
-    assert_eq!(ids(&batch(&rows, 3, here)), ["T2", "T6", "T4"]);
-    assert_eq!(ids(&batch(&rows, 9, here)), ["T2", "T6", "T4", "T1"]);
-    assert_eq!(ids(&batch(&rows, 3, |_| false)), Vec::<&str>::new());
+    assert_eq!(ids(&batch(&rows, 3, here, &[])), ["T2", "T6", "T4"]);
+    assert_eq!(ids(&batch(&rows, 9, here, &[])), ["T2", "T6", "T4", "T1"]);
+    assert_eq!(ids(&batch(&rows, 3, |_| false, &[])), Vec::<&str>::new());
 }
 
 #[test]
@@ -254,4 +254,439 @@ fn test_a_build_in_one_repository_closes_with_its_sha_alone() {
 fn test_the_repositories_landed_so_far_are_kept_across_each_requeue() {
     let mid = settle(Some("a@1"), "b@2", &["c".to_string()]);
     assert_eq!(mid, Settled::Wait("a@1 b@2".to_string()));
+}
+
+/// `git ARGS` in `dir` under a test identity, its trimmed output; panics when git fails.
+fn git_in(dir: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .args(["-c", "user.name=t", "-c", "user.email=t@example.org"])
+        .args([
+            "-c",
+            "commit.gpgsign=false",
+            "-c",
+            "protocol.file.allow=always",
+        ])
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+/// A repository on `main` with its own identity, so the code under test can commit in it.
+fn repo_at(dir: &Path) -> PathBuf {
+    fs::create_dir_all(dir).unwrap();
+    git_in(dir, &["init", "-q", "-b", "main"]);
+    for (key, value) in [
+        ("user.name", "t"),
+        ("user.email", "t@example.org"),
+        ("commit.gpgsign", "false"),
+        ("protocol.file.allow", "always"),
+    ] {
+        git_in(dir, &["config", key, value]);
+    }
+    dir.to_path_buf()
+}
+
+/// `file` written with `text` in `dir` and committed under `message`; the new commit.
+fn commit_file(dir: &Path, file: &str, text: &str, message: &str) -> String {
+    fs::write(dir.join(file), text).unwrap();
+    git_in(dir, &["add", "-A"]);
+    git_in(dir, &["commit", "-qm", message]);
+    git_in(dir, &["rev-parse", "HEAD"])
+}
+
+/// A build branch `build` cut from `main`'s head with its base recorded, given one commit
+/// writing `file`; the base.
+fn build_on(repo: &Path, file: &str, text: &str) -> String {
+    let base = git_in(repo, &["rev-parse", "main"]);
+    git_in(repo, &["checkout", "-q", "-b", "build"]);
+    commit_file(repo, file, text, "Grow the orchard");
+    git_in(repo, &["checkout", "-q", "main"]);
+    crate::replay::record(repo, "build", &base).unwrap();
+    base
+}
+
+/// The batch's worktree of `repo`, detached at the head of `main`.
+fn batch_tree(repo: &Path, at: &Path) -> PathBuf {
+    let shown = at.display().to_string();
+    git_in(repo, &["worktree", "add", "-q", "--detach", &shown, "main"]);
+    at.to_path_buf()
+}
+
+fn reachable(repo: &Path, from: &str) -> Vec<String> {
+    git_in(repo, &["rev-list", from])
+        .lines()
+        .map(str::to_string)
+        .collect()
+}
+
+#[test]
+fn test_a_build_cut_from_a_rewritten_head_lands_as_one_commit_on_the_head() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = repo_at(&tmp.path().join("orchard"));
+    let first = commit_file(&repo, "apples.txt", "red\n", "Plant apples");
+    commit_file(&repo, "pears.txt", "green\n", "Plant pears");
+    let base = build_on(&repo, "plums.txt", "blue\n");
+    let tree = git_in(&repo, &["rev-parse", "main^{tree}"]);
+    let squashed = git_in(&repo, &["commit-tree", &tree, "-m", "Plant the orchard"]);
+    git_in(&repo, &["update-ref", "refs/heads/main", &squashed]);
+    let batch = batch_tree(&repo, &tmp.path().join("batch"));
+
+    let got = crate::replay::replay(&batch, &repo, "build", &base, "Grow the orchard").unwrap();
+
+    let crate::replay::Replayed::Clean { sha, pins } = got else {
+        panic!("a conflict: {got:?}");
+    };
+    assert!(pins.is_empty());
+    assert_eq!(git_in(&batch, &["rev-parse", "HEAD"]), sha);
+    assert_eq!(git_in(&repo, &["log", "-1", "--format=%P", &sha]), squashed);
+    assert_eq!(
+        git_in(&repo, &["log", "-1", "--format=%s", &sha]),
+        "Grow the orchard"
+    );
+    assert_eq!(
+        git_in(&repo, &["show", &format!("{sha}:plums.txt")]),
+        "blue"
+    );
+    assert_eq!(
+        git_in(&repo, &["show", &format!("{sha}:apples.txt")]),
+        "red"
+    );
+    let tip = git_in(&repo, &["rev-parse", "build"]);
+    let seen = reachable(&repo, &sha);
+    for gone in [&first, &base, &tip] {
+        assert!(!seen.contains(gone), "{gone} is reachable from the landing");
+    }
+}
+
+#[test]
+fn test_a_build_whose_file_changed_on_the_head_gets_the_three_way_result() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = repo_at(&tmp.path().join("orchard"));
+    commit_file(&repo, "rows.txt", "one\ntwo\nthree\nfour\n", "Lay out rows");
+    let base = build_on(&repo, "rows.txt", "one\ntwo\nthree\nFOUR\n");
+    commit_file(
+        &repo,
+        "rows.txt",
+        "ONE\ntwo\nthree\nfour\n",
+        "Rename the first row",
+    );
+    let batch = batch_tree(&repo, &tmp.path().join("batch"));
+
+    let got = crate::replay::replay(&batch, &repo, "build", &base, "Grow the orchard").unwrap();
+
+    let crate::replay::Replayed::Clean { sha, .. } = got else {
+        panic!("a conflict: {got:?}");
+    };
+    assert_eq!(
+        git_in(&repo, &["show", &format!("{sha}:rows.txt")]),
+        "ONE\ntwo\nthree\nFOUR"
+    );
+    let head = git_in(&repo, &["rev-parse", "main"]);
+    assert_eq!(git_in(&repo, &["log", "-1", "--format=%P", &sha]), head);
+}
+
+#[test]
+fn test_a_conflicting_replay_names_its_files_and_leaves_the_markers_in_the_worktree() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = repo_at(&tmp.path().join("orchard"));
+    commit_file(&repo, "rows.txt", "one\n", "Lay out rows");
+    let base = build_on(&repo, "rows.txt", "job\n");
+    commit_file(&repo, "rows.txt", "head\n", "Rename the row");
+    let batch = batch_tree(&repo, &tmp.path().join("batch"));
+
+    let got = crate::replay::replay(&batch, &repo, "build", &base, "Grow the orchard").unwrap();
+
+    let crate::replay::Replayed::Conflict { files, .. } = got else {
+        panic!("no conflict: {got:?}");
+    };
+    assert_eq!(files, ["rows.txt"]);
+    let text = fs::read_to_string(batch.join("rows.txt")).unwrap();
+    assert!(text.contains("<<<<<<<"), "{text}");
+}
+
+#[test]
+fn test_a_build_changing_a_submodule_pins_a_commit_on_the_submodule_branch_head() {
+    let tmp = tempfile::tempdir().unwrap();
+    let hive = repo_at(&tmp.path().join("hive"));
+    commit_file(&hive, "combs.txt", "six\n", "Build combs");
+    let repo = repo_at(&tmp.path().join("orchard"));
+    commit_file(&repo, "apples.txt", "red\n", "Plant apples");
+    let from = hive.display().to_string();
+    git_in(&repo, &["submodule", "add", "-q", &from, "hive"]);
+    git_in(&repo, &["commit", "-qm", "Keep bees"]);
+    let sub = repo.join("hive");
+    for (key, value) in [
+        ("user.name", "t"),
+        ("user.email", "t@example.org"),
+        ("commit.gpgsign", "false"),
+    ] {
+        git_in(&sub, &["config", key, value]);
+    }
+    let base = git_in(&repo, &["rev-parse", "main"]);
+    git_in(&sub, &["checkout", "-q", "-b", "build"]);
+    let job_pin = commit_file(&sub, "honey.txt", "gold\n", "Grow the orchard");
+    git_in(&sub, &["checkout", "-q", "main"]);
+    git_in(&repo, &["checkout", "-q", "-b", "build"]);
+    git_in(
+        &repo,
+        &[
+            "update-index",
+            "--cacheinfo",
+            &format!("160000,{job_pin},hive"),
+        ],
+    );
+    git_in(&repo, &["commit", "-qm", "Grow the orchard"]);
+    git_in(&repo, &["checkout", "-q", "main"]);
+    git_in(&sub, &["checkout", "-q", "main"]);
+    crate::replay::record(&repo, "build", &base).unwrap();
+    let head_pin = commit_file(&sub, "wax.txt", "yellow\n", "Gather wax");
+    git_in(&repo, &["add", "hive"]);
+    git_in(&repo, &["commit", "-qm", "Move the bees"]);
+    let batch = batch_tree(&repo, &tmp.path().join("batch"));
+
+    let got = crate::replay::replay(&batch, &repo, "build", &base, "Grow the orchard").unwrap();
+
+    let crate::replay::Replayed::Clean { sha, pins } = got else {
+        panic!("a conflict: {got:?}");
+    };
+    let pinned = git_in(&repo, &["rev-parse", &format!("{sha}:hive")]);
+    assert_eq!(
+        git_in(&sub, &["log", "-1", "--format=%P", &pinned]),
+        head_pin
+    );
+    assert_eq!(
+        git_in(&sub, &["show", &format!("{pinned}:honey.txt")]),
+        "gold"
+    );
+    assert_eq!(
+        git_in(&sub, &["show", &format!("{pinned}:wax.txt")]),
+        "yellow"
+    );
+    assert_eq!(pins.len(), 1);
+    assert_eq!(pins[0].sha, pinned);
+
+    let kept = crate::replay::advance(&pins, "main");
+
+    assert!(kept.is_empty(), "{kept:?}");
+    assert_eq!(git_in(&sub, &["rev-parse", "main"]), pinned);
+}
+
+#[test]
+fn test_rebase_carries_a_build_onto_the_head_as_one_commit_and_records_the_head_as_its_base() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = repo_at(&tmp.path().join("orchard"));
+    commit_file(&repo, "apples.txt", "red\n", "Plant apples");
+    build_on(&repo, "plums.txt", "blue\n");
+    let head = commit_file(&repo, "pears.txt", "green\n", "Plant pears");
+
+    let conflicts = crate::replay::carry(&repo, "build", "main").unwrap();
+
+    assert!(conflicts.is_empty(), "{conflicts:?}");
+    assert_eq!(git_in(&repo, &["log", "-1", "--format=%P", "build"]), head);
+    assert_eq!(
+        git_in(&repo, &["log", "-1", "--format=%s", "build"]),
+        "Grow the orchard"
+    );
+    assert_eq!(git_in(&repo, &["show", "build:plums.txt"]), "blue");
+    let base = crate::replay::base_of(&repo, "build", &head).unwrap();
+    assert_eq!((base.sha.as_str(), base.recorded), (head.as_str(), true));
+    assert!(!crate::replay::holds_head(&repo, "build", &head));
+    assert_eq!(git_in(&repo, &["worktree", "list"]).lines().count(), 1);
+}
+
+#[test]
+fn test_a_conflicting_rebase_names_its_files_and_leaves_the_build_as_it_was() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = repo_at(&tmp.path().join("orchard"));
+    commit_file(&repo, "rows.txt", "one\n", "Lay out rows");
+    let base = build_on(&repo, "rows.txt", "job\n");
+    let tip = git_in(&repo, &["rev-parse", "build"]);
+    let head = commit_file(&repo, "rows.txt", "head\n", "Rename the row");
+
+    let conflicts = crate::replay::carry(&repo, "build", "main").unwrap();
+
+    assert_eq!(conflicts, ["rows.txt"]);
+    assert_eq!(git_in(&repo, &["rev-parse", "build"]), tip);
+    assert_eq!(
+        crate::replay::base_of(&repo, "build", &head).unwrap().sha,
+        base
+    );
+    assert_eq!(git_in(&repo, &["worktree", "list"]).lines().count(), 1);
+}
+
+#[test]
+fn test_a_build_branch_with_the_work_branch_merged_in_holds_the_head() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = repo_at(&tmp.path().join("orchard"));
+    commit_file(&repo, "apples.txt", "red\n", "Plant apples");
+    build_on(&repo, "plums.txt", "blue\n");
+    let head = commit_file(&repo, "pears.txt", "green\n", "Plant pears");
+    assert!(!crate::replay::holds_head(&repo, "build", &head));
+
+    git_in(&repo, &["checkout", "-q", "build"]);
+    git_in(&repo, &["merge", "-q", "--no-ff", "-m", "Catch up", "main"]);
+    git_in(&repo, &["checkout", "-q", "main"]);
+
+    assert!(crate::replay::holds_head(&repo, "build", &head));
+}
+
+#[test]
+fn test_a_build_with_no_recorded_base_replays_from_where_it_left_the_head() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = repo_at(&tmp.path().join("orchard"));
+    let fork = commit_file(&repo, "apples.txt", "red\n", "Plant apples");
+    build_on(&repo, "plums.txt", "blue\n");
+    crate::replay::forget(&repo, "build");
+    let head = commit_file(&repo, "pears.txt", "green\n", "Plant pears");
+
+    let base = crate::replay::base_of(&repo, "build", &head).unwrap();
+
+    assert_eq!((base.sha.as_str(), base.recorded), (fork.as_str(), false));
+    assert!(!crate::replay::holds_head(&repo, "build", &head));
+}
+
+#[test]
+fn test_a_rebase_in_a_named_worktree_leaves_its_conflict_there_on_the_head() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = repo_at(&tmp.path().join("orchard"));
+    commit_file(&repo, "rows.txt", "one\n", "Lay out rows");
+    build_on(&repo, "rows.txt", "job\n");
+    let tip = git_in(&repo, &["rev-parse", "build"]);
+    let head = commit_file(&repo, "rows.txt", "head\n", "Rename the row");
+    let fix = tmp.path().join("fix");
+    git_in(
+        &repo,
+        &["worktree", "add", "-q", &fix.display().to_string(), "build"],
+    );
+
+    let (files, old) = crate::replay::carry_in(&fix, &repo, "build", "main").unwrap();
+
+    assert_eq!(files, ["rows.txt"]);
+    assert_eq!(old, tip);
+    assert_eq!(git_in(&repo, &["rev-parse", "build"]), head);
+    let base = crate::replay::base_of(&repo, "build", &head).unwrap();
+    assert_eq!((base.sha.as_str(), base.recorded), (head.as_str(), true));
+    fs::write(fix.join("rows.txt"), "both\n").unwrap();
+    git_in(&fix, &["add", "rows.txt"]);
+    git_in(
+        &fix,
+        &["-c", "core.editor=true", "cherry-pick", "--continue"],
+    );
+    assert_eq!(git_in(&repo, &["log", "-1", "--format=%P", "build"]), head);
+    assert_eq!(
+        git_in(&repo, &["log", "-1", "--format=%s", "build"]),
+        "Grow the orchard"
+    );
+    assert!(!crate::replay::holds_head(&repo, "build", &head));
+}
+
+fn queued(id: &str, priority: &str, at: &str) -> Row {
+    Row {
+        priority: priority.into(),
+        ..claim(id, "to land", Some((Stage::Queued, at, None)))
+    }
+}
+
+#[test]
+fn test_a_batch_takes_builds_by_item_priority_then_by_when_they_were_queued() {
+    let rows = [
+        queued("T1", "normal", "2026-01-01T00:00:00Z"),
+        queued("T2", "normal", "2026-01-01T00:00:01Z"),
+        queued("T3", "critical", "2026-01-01T00:00:02Z"),
+        queued("T4", "low", "2026-01-01T00:00:00Z"),
+        queued("T5", "high", "2026-01-01T00:00:03Z"),
+    ];
+    assert_eq!(
+        ids(&batch(&rows, 9, |_| true, &[])),
+        ["T3", "T5", "T1", "T2", "T4"]
+    );
+    assert_eq!(ids(&batch(&rows, 1, |_| true, &[])), ["T3"]);
+}
+
+#[test]
+fn test_a_build_put_first_goes_ahead_of_a_critical_one() {
+    let rows = [
+        queued("T1", "critical", "2026-01-01T00:00:00Z"),
+        queued("T2", "normal", "2026-01-01T00:00:01Z"),
+        queued("T3", "normal", "2026-01-01T00:00:00Z"),
+    ];
+    let first = ["T2".to_string(), "T9".to_string()];
+    assert_eq!(ids(&batch(&rows, 9, |_| true, &first)), ["T2", "T1", "T3"]);
+}
+
+#[test]
+fn test_while_the_head_is_red_one_build_is_gated_at_a_time_and_none_twice_on_one_head() {
+    let rows = [
+        queued("T1", "normal", "2026-01-01T00:00:00Z"),
+        queued("T2", "high", "2026-01-01T00:00:01Z"),
+        queued("T3", "normal", "2026-01-01T00:00:02Z"),
+    ];
+    let mut red = Red {
+        head: "abc".into(),
+        paths: vec!["area/x".into()],
+        item: "B7".into(),
+        tried: vec!["T2".into()],
+    };
+    assert_eq!(ids(&pick(&rows, 6, |_| true, &[], Some(&red))), ["T1"]);
+    red.tried.push("T1".into());
+    assert_eq!(ids(&pick(&rows, 6, |_| true, &[], Some(&red))), ["T3"]);
+    red.tried.push("T3".into());
+    assert_eq!(
+        ids(&pick(&rows, 6, |_| true, &[], Some(&red))),
+        Vec::<&str>::new()
+    );
+    assert_eq!(
+        ids(&pick(&rows, 6, |_| true, &[], None)),
+        ["T2", "T1", "T3"]
+    );
+}
+
+#[test]
+fn test_a_head_verdict_is_cached_by_head_and_path_set_whatever_the_order() {
+    let a = verdict_name("abc", &["b".to_string(), "a".to_string()]);
+    let b = verdict_name("abc", &["a".to_string(), "b".to_string(), "a".to_string()]);
+    assert_eq!(a, b);
+    assert_ne!(a, verdict_name("abd", &["a".to_string(), "b".to_string()]));
+    assert_ne!(a, verdict_name("abc", &["a".to_string()]));
+    assert!(a.starts_with("abc-"), "{a}");
+}
+
+#[test]
+fn test_the_red_line_names_the_head_the_paths_and_the_item_that_fixes_it() {
+    let red = Red {
+        head: "abc1234".into(),
+        paths: vec!["area/x".into(), "area/y".into()],
+        item: "B7".into(),
+        tried: Vec::new(),
+    };
+    let line = red_line(&red);
+    for word in ["abc1234", "area/x", "B7", "docket land --first B7"] {
+        assert!(line.contains(word), "{line}");
+    }
+}
+
+#[test]
+fn test_the_red_lines_are_read_from_each_gate_run_directory_of_the_project() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = run_dir(root.path(), "o/p", Path::new("/src/p"));
+    std::fs::create_dir_all(&dir).unwrap();
+    assert_eq!(red_lines(root.path(), "o/p"), Vec::<String>::new());
+    let red = Red {
+        head: "abc1234".into(),
+        paths: vec!["area/x".into()],
+        item: "B7".into(),
+        tried: Vec::new(),
+    };
+    save_red(&dir, Some(&red));
+    assert_eq!(red_lines(root.path(), "o/p"), [red_line(&red)]);
+    save_red(&dir, None);
+    assert_eq!(red_lines(root.path(), "o/p"), Vec::<String>::new());
 }

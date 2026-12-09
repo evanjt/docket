@@ -726,8 +726,9 @@ pub enum Cmd {
         /// a question
         #[arg(long)]
         discard: bool,
-        /// merge this branch (the work ref's head) into the job's branch after committing; a
-        /// conflict leaves the job's commit, merges nothing and names the files
+        /// carry the job's change onto this branch's head (the work ref's) as one commit after
+        /// committing, as docket rebase does; a conflict leaves the job's commit as it is and
+        /// names the files
         #[arg(long)]
         onto: Option<String>,
         /// commit under this message instead of the one the job proposed; the private check
@@ -736,8 +737,9 @@ pub enum Cmd {
         message: Option<String>,
     },
     /// queue finished builds to land and keep one gate run going in this checkout until the queue is
-    /// empty: each batch merged onto the work branch in a worktree, gated with the gate fact's
-    /// command, fast-forwarded and its items closed; never pushed
+    /// empty: each build carried onto the work branch in a worktree as one commit from its own
+    /// base, each batch gated with the gate fact's command, fast-forwarded and its items closed;
+    /// never pushed
     Land {
         /// the items to queue, an ended job's change collected first; default: every claim reading
         /// to land
@@ -751,6 +753,19 @@ pub enum Cmd {
         /// be the gate run, on this work branch, as docket land starts it
         #[arg(long, hide = true, value_name = "BRANCH")]
         run: Option<String>,
+        /// put this build at the front of the queue, ahead of every priority, queuing it when it
+        /// is not: the fix for a red head
+        #[arg(long, value_name = "ID", conflicts_with_all = ["ids", "back", "log"])]
+        first: Option<String>,
+    },
+    /// carry a build's change onto the work branch's head as one commit on its branch and record
+    /// that head as its base, in place of merging the work branch into it
+    Rebase {
+        id: String,
+        /// the worktree to carry it in, added on the build's branch when it is not there; a
+        /// conflict is left in it to settle, commit and land
+        #[arg(long = "in", value_name = "DIR")]
+        dir: Option<std::path::PathBuf>,
     },
     /// what a public repository must not carry: the owner's private names, read from the server
     #[command(hide = true)]
@@ -969,7 +984,7 @@ const GROUPS: [(&str, &[&str]); 3] = [
             "next", "list", "complex", "show", "log", "new", "add", "start", "unclaim", "close",
             "land", "drop", "reopen", "wait", "dep", "resume", "ask", "decide", "rate", "priority",
             "edit", "label", "link", "parent", "search", "similar", "deps", "files", "check",
-            "stale", "squash",
+            "stale", "squash", "rebase",
         ],
     ),
     ("Lead", &["wip", "machines"]),

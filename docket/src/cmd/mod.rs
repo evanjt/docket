@@ -117,7 +117,8 @@ pub fn run(ctx: &mut Ctx, cmd: Option<&Cmd>) -> Result<i32> {
         | Cmd::Dispatch { .. }
         | Cmd::Jobs { .. }
         | Cmd::Collect { .. }
-        | Cmd::Land { .. } => run_lead(ctx, cmd),
+        | Cmd::Land { .. }
+        | Cmd::Rebase { .. } => run_lead(ctx, cmd),
         Cmd::Private { what } => private::private(ctx, what),
         Cmd::Admin { what } => admin::admin(ctx, what),
         _ => run_write(ctx, cmd),
@@ -186,6 +187,7 @@ fn run_lead(ctx: &mut Ctx, cmd: &Cmd) -> Result<i32> {
             back,
             log,
             run,
+            first,
         } => {
             let back = match back.as_slice() {
                 [id, why] => Some((id.as_str(), write::required_note(why)?)),
@@ -198,9 +200,11 @@ fn run_lead(ctx: &mut Ctx, cmd: &Cmd) -> Result<i32> {
                     back: back.as_ref().map(|(id, why)| (*id, why.as_str())),
                     log: log.as_deref(),
                     run: run.as_deref(),
+                    first: first.as_deref(),
                 },
             )
         }
+        Cmd::Rebase { id, dir } => land::rebase(ctx, id, dir.as_deref()),
         _ => unreachable!("run_lead is given only the machine, lead, dispatch and land commands"),
     }
 }

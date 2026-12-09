@@ -66,6 +66,15 @@ pub fn next(ctx: &mut Ctx, q: &Queue) -> Result<i32> {
         println!("Halt: {why}\n");
     }
     if !ctx.json {
+        let red = crate::cmd::land::red_lines(&crate::job::state_root(), &ctx.project()?);
+        for line in &red {
+            println!("{line}");
+        }
+        if !red.is_empty() {
+            println!();
+        }
+    }
+    if !ctx.json {
         let stalls = ctx.read("/next/stalls", &[])?;
         for line in stalls["stalls"].as_array().into_iter().flatten() {
             if let Some(line) = line.as_str() {

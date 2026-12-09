@@ -434,6 +434,12 @@ fn test_model_without_a_runner_takes_the_entry_on_another() {
 }
 
 #[test]
+fn test_dispatch_overlap_defaults_to_allow() {
+    assert_eq!(default_of("dispatch_overlap"), Some("allow"));
+    assert_eq!(check("dispatch_overlap", "hold"), Ok(()));
+}
+
+#[test]
 fn test_owner_limit_defaults_to_twenty_and_is_a_count() {
     assert_eq!(default_of("owner_limit"), Some("20"));
     assert_eq!(check("owner_limit", "5"), Ok(()));

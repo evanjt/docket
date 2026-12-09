@@ -17,8 +17,8 @@ use docket_core::machine::{Limit, Machine};
 
 use crate::ctx::Ctx;
 use crate::dispatch::{
-    Here, JobClaim as Claim, Via, any_ended, branch_for, catch_up, commit_change, commit_message,
-    ended_in, gate_run_ended, git, gone, job_claims, land_moved, limited_runners, nonce, push_pins,
+    Here, JobClaim as Claim, Via, any_ended, branch_for, commit_change, commit_message, ended_in,
+    gate_run_ended, git, gone, job_claims, land_moved, limited_runners, nonce, push_pins,
     push_to_machine, ranked, read_machines_now, role_for, runner_counts, running_gate_runs,
 };
 use crate::fail::{Fail, Result};
@@ -45,26 +45,7 @@ pub fn dispatch(ctx: &mut Ctx, ask: &Ask) -> Result<i32> {
     let here = ctx.host()?;
     let id = crate::ctx::id(ask.id)?;
     refuse_outside_run(ctx, &slug)?;
-    let item: Value = ctx
-        .api
-        .get(&format!("/show/{id}"), &[("project", slug.clone())])?;
-    if let Some(branch) = item["claim_branch"].as_str() {
-        return Err(Fail::refused(format!(
-            "{id} is held by {branch} on {}: give it back or take another",
-            item["claim_host"].as_str().unwrap_or("?")
-        )));
-    }
-    let ready = ready_row(ctx, &id)?;
-    if let Some(line) = ready
-        .as_ref()
-        .map(crate::row::row_of)
-        .and_then(|r| crate::row::overlap_line(&r))
-        .filter(|_| !ask.force)
-    {
-        return Err(Fail::refused(format!(
-            "{id} {line}: let it land, or --force"
-        )));
-    }
+    let (item, ready) = free_to_dispatch(ctx, &slug, &id, ask.force)?;
     let role = role_for(ready.as_ref(), ask.role, &id).map_err(Fail::refused)?;
     unserved_repos(&item).map_err(Fail::refused)?;
     let named = repos_named(&item);
@@ -119,6 +100,11 @@ pub fn dispatch(ctx: &mut Ctx, ask: &Ask) -> Result<i32> {
             m.name
         )));
     }
+    for p in &pushes {
+        if let Err(why) = crate::replay::record(&p.repo, &branch, &p.base) {
+            eprintln!("dispatch: the base of {branch} was not recorded, {why}");
+        }
+    }
     let base = pushes.first().map(|p| p.base.clone()).unwrap_or_default();
     let from = from_line(&named, &pushes);
     if ctx.json {
@@ -141,6 +127,37 @@ pub fn dispatch(ctx: &mut Ctx, ask: &Ask) -> Result<i32> {
         );
     }
     Ok(0)
+}
+
+/// The item and its ready row, refused when another branch holds it, or when it shares files with
+/// a claimed item and `force` is off.
+fn free_to_dispatch(
+    ctx: &mut Ctx,
+    slug: &str,
+    id: &str,
+    force: bool,
+) -> Result<(Value, Option<Value>)> {
+    let item: Value = ctx
+        .api
+        .get(&format!("/show/{id}"), &[("project", slug.to_string())])?;
+    if let Some(branch) = item["claim_branch"].as_str() {
+        return Err(Fail::refused(format!(
+            "{id} is held by {branch} on {}: give it back or take another",
+            item["claim_host"].as_str().unwrap_or("?")
+        )));
+    }
+    let ready = ready_row(ctx, id)?;
+    if let Some(line) = ready
+        .as_ref()
+        .map(crate::row::row_of)
+        .and_then(|r| crate::row::overlap_line(&r))
+        .filter(|_| !force)
+    {
+        return Err(Fail::refused(format!(
+            "{id} {line}: let it land, or --force"
+        )));
+    }
+    Ok((item, ready))
 }
 
 /// The model a job runs on, the machine it is placed on, and the base of each repository it names,
@@ -367,6 +384,13 @@ pub fn jobs(ctx: &mut Ctx, wait: bool, every: u64, timeout: u64, all: bool) -> R
     }
     let rows = read_all(&machines, &here, slug.as_deref());
     record_limits(ctx, &rows);
+    if !ctx.json
+        && let Some(slug) = slug.as_deref()
+    {
+        for line in crate::cmd::land::red_lines(&job::state_root(), slug) {
+            println!("{line}");
+        }
+    }
     if ctx.json {
         println!("{}", Value::Array(rows));
     } else if rows.is_empty() {
@@ -564,10 +588,10 @@ pub fn job_waits(ctx: &mut Ctx, item: &Value) -> Result<Option<bool>> {
     Ok(row.map(|r| r["state"] != "running"))
 }
 
-/// A job in one repository landed: its change committed here on the job's branch, the job
-/// cleared, and `onto` merged into the branch when given. Returns the short sha, `None` for an
-/// empty change, the commits the branch holds past this repository's HEAD, and the files `onto`
-/// conflicts in, which leave the branch unmerged.
+/// A job in one repository landed: its change committed here on the job's branch, its base
+/// recorded, the job cleared, and the change carried onto `onto`'s head when given. Returns the
+/// short sha, `None` for an empty change, the commits the branch holds past this repository's
+/// HEAD, and the files the change conflicts in on `onto`, which leave the branch as it was.
 fn land_one(
     ctx: &mut Ctx,
     ran: &Ran,
@@ -596,7 +620,9 @@ fn land_one(
         remove(via, slug, name, same)?;
         kept
     } else if let Some(base) = row["base"].as_str() {
-        take(ctx, ran, &repo, same, row, base)?
+        let made = take(ctx, ran, &repo, same, row, base)?;
+        crate::replay::record(&repo, branch, base).map_err(Fail::refused)?;
+        made
     } else {
         if !same {
             git(
@@ -681,18 +707,19 @@ fn keep_discarded_several(ran: &Ran, sides: &[Side]) -> Result<Option<String>> {
 }
 
 /// What a landing returns: the short sha(s) committed, the commits the branch holds past HEAD, and
-/// the files a catch-up merge conflicts in.
+/// the files carrying the change onto `onto` conflicts in.
 type Landed = (Option<String>, String, Vec<String>);
 
-/// `onto` merged into `branch` when the branch exists here; the conflicting files otherwise.
+/// `branch`'s change carried onto `onto`'s head as one commit when the branch exists here; the
+/// conflicting files otherwise, which leave the branch as it was.
 fn catch_up_branch(repo: &Path, branch: &str, onto: &str) -> Result<Vec<String>> {
     let reference = format!("refs/heads/{branch}");
     if git(repo, &["rev-parse", "--verify", "--quiet", &reference]).is_err() {
         return Ok(Vec::new());
     }
-    catch_up(repo, branch, onto).map_err(|why| {
+    crate::replay::carry(repo, branch, onto).map_err(|why| {
         Fail::refused(format!(
-            "the job is collected, but {onto} was not merged into {branch}: {why}"
+            "the job is collected, but its change was not carried onto {onto}: {why}"
         ))
     })
 }
@@ -755,6 +782,9 @@ fn land_several(
     }
     let landings = commit_all(ctx, ran, &sides, row)?;
     move_all(ran, &landings)?;
+    for l in &landings {
+        crate::replay::record(&l.side.local, branch, &l.base).map_err(Fail::refused)?;
+    }
     remove(via, slug, name, same)?;
     // A branch checked out in the job's own worktree moves once that worktree is gone.
     for l in landings.iter().filter(|l| l.side.same) {
@@ -1152,10 +1182,10 @@ impl Collected<'_> {
         }
         if let Some(onto) = self.onto.filter(|_| !self.discard) {
             if self.conflicts.is_empty() {
-                println!("{onto} merged into {branch}");
+                println!("{branch} carried onto {onto} as one commit");
             } else {
                 println!(
-                    "{onto} conflicts with {branch}, which is left unmerged, in:\n{}",
+                    "{branch}'s change conflicts with {onto}, and the branch is left as it was, in:\n{}",
                     self.conflicts.join("\n")
                 );
             }

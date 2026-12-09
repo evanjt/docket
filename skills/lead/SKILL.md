@@ -86,7 +86,14 @@ nothing, see the running jobs through, then stop. run: carry on.
 Each row carries the role it is taken in. A `Halt:` line above the rows means the
 last three ended attempts all failed: dispatch nothing more and stop after the
 running jobs. A `Stall:` line means a slot is free and an item is ready, or a build waits
-to land with no gate run: dispatch or `docket land` it in this pass.
+to land with no gate run: dispatch or `docket land` it in this pass. A `Red:` line
+means the work branch's head fails the gate on its own on the paths it names, so
+every build touching them fails until it is fixed: `land` queues those builds
+again without sending them back and gates one at a time. Dispatch the item it
+names at once, ahead of everything, and land it first:
+
+    docket dispatch B12
+    docket land --first B12
 
 `docket jobs` shows every machine's jobs; `docket machines` their slots.
 
@@ -95,7 +102,7 @@ to land with no gate run: dispatch or `docket land` it in this pass.
 A slot never waits for a landing. Every job that reported DONE goes to
 `docket land` at once (step 4) and dispatching goes on while the gate runs. No
 finished build waits longer than the gate run in progress: it goes into the
-next batch, merged onto the head the previous batch left, so it does not go
+next batch, carried onto the head the previous batch left, so it does not go
 stale as the branch moves.
 
 An item whose Evidence or Fix needs the change of another claimed or collected
@@ -127,11 +134,11 @@ Read each answer:
   rest of G until that job is collected, then dispatch the next member, whose
   worktree starts from the first member's landed change. `--force` only when
   the members touch nothing in common.
-- `is waiting on T, which cites FILE`: that item is claimed or queued to land
+- `is waiting on T, which cites FILE`: with `dispatch_overlap` set to `hold`, that item is claimed or queued to land
   and cites a file this one cites, so `next` lists this one as waiting and
   `dispatch` refuses it. Take another item and dispatch it after T lands.
   `--force` only when the two change different parts of the file; the
-  `dispatch_overlap` fact set to `allow` turns the hold off for the project.
+  hold is off unless the project sets the `dispatch_overlap` fact to `hold`.
 - `no machine has ... a free slot`: stop dispatching until a job ends.
 - `reported a usage limit` or `every runner ... reported a usage limit`: the
   runner is out until the reset the line names, and dispatch already uses the
@@ -159,9 +166,11 @@ meanwhile:
 `land` collects the job's change (the commit on the job's branch with the
 message the job proposed, its `OBSERVE` lines added to the item), queues the
 build, and starts the one background gate run for the checkout if none is
-going. That run merges the queued builds onto the head of the work branch in a
-worktree, runs the `gate` fact's command, fast-forwards the branch and closes
-each item with its sha; a build that finishes while it gates goes into its next
+going. That run carries each queued build onto the head of the work branch in a
+worktree as one commit, its change replayed from the base it was dispatched
+from, so nothing of the build branch's history reaches the work branch, runs
+the `gate` fact's command, fast-forwards the branch and closes each item with
+its sha; a build that finishes while it gates goes into its next
 batch. `docket land` with no id queues every finished build. A collect that
 cannot commit keeps the job, so fix what it names and land again. A report of
 DONE with no commit on the job's branch is a lost change, sent back as FAILED.
@@ -172,24 +181,29 @@ worktree for a batch, no fast-forward, no background command of its own.
 batch, and `docket jobs --wait` returns when it exits.
 
 - **A conflict.** When the `land_resolve` fact is set, `land` hands each
-  conflicting merge to that command in the batch's worktree and the gate judges
-  the result, so a conflict never reaches you or a new job. A conflict `land`
-  still names is one the command could not settle. Merge the work branch into
-  the job's branch in a worktree, read both sides and the items behind them,
-  keep what each change meant, commit, and queue it again with
-  `docket land T14`:
+  conflicting replay to that command in the batch's worktree and the gate
+  judges the result, so a conflict never reaches you or a new job. A conflict
+  `land` still names is one the command could not settle. Never merge the work
+  branch into a job's branch: `land` refuses a build branch that holds the work
+  branch's commits. Carry the build onto the head with `docket rebase`, which
+  leaves the conflict in a worktree you name, read both sides and the items
+  behind them, keep what each change meant, commit, and queue it again:
 
-      git worktree add ../merge-T14 <the job's branch>
-      git -C ../merge-T14 merge --no-ff -m "<the job's commit subject>" <your branch>
-      git worktree remove ../merge-T14
+      docket rebase T14 --in ../fix-T14
+      # settle the files it names in ../fix-T14, then
+      git -C ../fix-T14 add -A && git -C ../fix-T14 cherry-pick --continue
+      git worktree remove ../fix-T14
+      docket land T14
 
   Never leave a finished build waiting for a job to rebase it, and never hold
   builds back to land them one at a time: every finished build goes to `land`
   at once, and the batch is what keeps them from going stale.
 - **A failed gate.** Read it with `docket land --log`. Where the failure is
-  the batch's merge or something mechanical (formatting, a count or baseline a
+  the batch's replay or something mechanical (formatting, a count or baseline a
   guard records with a write form, a generated file the gate did not
-  regenerate), fix it on the job's branch and queue it again: a send-back costs
+  regenerate), fix it on the job's branch and queue it again, carrying the
+  build onto the head first with `docket rebase T14 --in ../fix-T14` when the
+  fix needs what landed since: a send-back costs
   a whole new job for a one-line fix. The gate may commit over the batch, so a
   generated file it regenerates lands with the batch and never fails it. Where the batch split finds a
   build's own behaviour failing, send that build back with the failing lines

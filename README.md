@@ -157,22 +157,45 @@ its outcome goes to `clean.log` beside the project's jobs.
 docket land [T14 ...]                # queue finished builds; default: every claim reading to land
 docket land --back T14 "why"         # give one build of a failed gate run back, requeue the rest
 docket land --log [T14]              # a gate run's whole log: the build's last run, or the newest
+docket land --first T14              # put one build at the front of the queue, queuing it if need be
+docket rebase T14 [--in ../fix-T14]  # carry a build onto the work branch's head as one commit
 ```
 
 `land` runs in the project checkout on the branch the work lands on. It collects an ended job's
 change first, records `land queue` on each item, and starts one gate run for the checkout in the
 background unless one holds its lock, then returns. The gate run takes up to `land_batch` queued
-builds at a time (6 by default), oldest first, merges each `--no-ff` under its commit's subject in a
-worktree off the work branch's head, and leaves out one that conflicts, naming its files. It runs
-the `gate` fact's command there; on exit 0 it fast-forwards the work branch, closes each item with
-the sha of the merge that brought it in, and removes the branches and the worktree. A failed gate
+builds at a time (6 by default), by item priority then oldest first, any put `--first` ahead of
+them, and carries each onto the work branch's head in a
+worktree as one commit under its commit's subject: the build's change from its base, replayed as a
+three-way merge with that base, with the head as the commit's only parent, so nothing of the build
+branch's history reaches the work branch and a base a squash rewrote still lands. The base is
+recorded at dispatch and at collect under `refs/docket/base/<branch>`; a build with none is taken
+from where it left the head. A submodule the build moved is replayed the same way in its own
+repository onto the commit the head pins, the parent's commit pins the result, and the
+submodule's branch moves to it once the batch lands. A build that conflicts is handed to
+`land_resolve`, with the cherry-pick in progress, or left out with its files named. It runs the
+`gate` fact's command there, with `DOCKET_LAND_BASE` naming the head and `DOCKET_LAND_PATHS` the
+paths the batch changes, one per line; on exit 0 it fast-forwards the work branch, closes each item with the
+sha of the commit that brought it in, and removes the branches and the worktree. A failed gate
 of more than one build splits the batch in two halves, each gated in turn on the work branch's head
 under a batch named from the one it came from (`land gating` events): a passing half lands, a
 failing half is split again, until one build fails alone, which is sent back as `land --back` does,
 with the gate's summary or the log's last lines on its item; the other builds land. A batch of one goes back at once. With
 `land_bisect` off, a failed gate keeps its builds out with the gate's summary or the log's last lines on each and the rest of
-the queue goes on. It never pushes. With no `gate` fact, `land` refuses. The gate run's directory sits beside the project's
-jobs, as `.land-` and the checkout's path: its lock, pid, exit code, stderr and `logs/<batch>.log`, the whole log of every gate run (the last 50 runs or 14 days, whichever keeps more). The gate gets `DOCKET_LAND_SUMMARY`, a file path; a gate that writes its failing blocks there has the first 300 lines carried on a failed item in place of the log's last `land_log_lines` lines (80 by default), and the item names the whole log as `MACHINE:PATH`.
+the queue goes on. Before a failing batch is split or kept out, and before a lone failing build is sent back,
+the head is gated alone on the paths those builds change, its verdict kept per head and path set.
+A head that fails is red: its builds go back in the queue with no send-back, so nothing counts
+toward `sendback_limit`, and one critical item is filed for it, linked to them, which `docket next`
+and `docket jobs` name on a `Red:` line. While the head is red, builds are gated one at a time and
+none twice on one head; when a head passes on the red paths, the red state clears, the item is
+dropped if nobody holds it, and batching resumes. It never pushes. With no `gate` fact, `land` refuses. The gate run's directory sits beside the project's
+jobs, as `.land-` and the checkout's path: its lock, pid, exit code, stderr and `logs/<batch>.log`, the whole log of every gate run, the head's own runs among them (the last 50 runs or 14 days, whichever keeps more). The gate gets `DOCKET_LAND_SUMMARY`, a file path; a gate that writes its failing blocks there has the first 300 lines carried on a failed item in place of the log's last `land_log_lines` lines (80 by default), and the item names the whole log as `MACHINE:PATH`.
+
+A build branch that holds the work branch's commits after its base, as a merge of the work branch
+into it leaves, is refused at `land`. `docket rebase T14` carries the build's change onto the work
+branch's head as one commit on its branch and records that head as its base; a conflict leaves the
+branch as it was, and with `--in DIR` it is left in that worktree to settle, `git cherry-pick
+--continue` and land. `collect --onto` does the same after committing.
 
 ## Private names
 

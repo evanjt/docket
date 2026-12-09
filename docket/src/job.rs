@@ -783,6 +783,8 @@ pub struct Row {
     pub limit: Option<String>,
     /// The head its change passed the gate on, once the settle step gated it.
     pub gated: Option<String>,
+    /// The tree of that head with its change, the tree the gate passed on.
+    pub gated_tree: Option<String>,
     /// Whether its session has ended and its change is being gated before the report stands.
     pub settling: bool,
     pub worktree: String,
@@ -854,7 +856,8 @@ pub fn row(dir: &Path, at: u64) -> Option<Row> {
         repos: meta.parts.iter().map(|p| p.repo.clone()).collect(),
         last,
         limit,
-        gated: settled.and_then(|s| s.gated),
+        gated: settled.as_ref().and_then(|s| s.gated.clone()),
+        gated_tree: settled.and_then(|s| s.tree),
         settling: st == State::Running && dir.join(crate::settle::SETTLING).exists(),
         worktree: meta.worktree,
         dir: dir.display().to_string(),

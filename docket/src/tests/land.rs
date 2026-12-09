@@ -44,6 +44,34 @@ fn test_with_none_named_only_a_build_to_land_and_not_yet_queued_is_queued() {
 }
 
 #[test]
+fn test_a_round_queues_a_build_to_land_whose_branch_is_here_or_job_ended_and_not_one_already_in_the_queue()
+ {
+    let rows = [
+        claim("T1", "to land", None),
+        claim(
+            "T2",
+            "to land",
+            Some((Stage::Queued, "2026-01-01T00:00:00Z", None)),
+        ),
+        claim(
+            "T3",
+            "to land",
+            Some((Stage::Gating, "2026-01-01T00:00:00Z", Some("b"))),
+        ),
+        claim(
+            "T4",
+            "to land",
+            Some((Stage::GateFailed, "2026-01-01T00:00:00Z", Some("b"))),
+        ),
+        claim("T5", "in progress", None),
+        claim("T6", "to land", None),
+    ];
+    let ready = |r: &Row| r.id != "T6";
+    assert_eq!(round_queues(&rows, ready), ["T1"]);
+    assert_eq!(round_queues(&rows, |r| r.id == "T5"), Vec::<&str>::new());
+}
+
+#[test]
 fn test_a_batch_takes_the_oldest_queued_builds_up_to_the_cap_whose_branch_is_here() {
     let rows = [
         claim(
@@ -661,6 +689,30 @@ fn test_a_head_verdict_is_cached_by_head_and_path_set_whatever_the_order() {
 }
 
 #[test]
+fn test_a_kept_pass_covers_a_subset_of_its_paths_and_a_canary_pass_covers_any() {
+    let p = |v: &[&str]| v.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
+    let kept = vec![
+        (
+            verdict_name("abc", &p(&["a", "b"])),
+            pass_record(&p(&["a", "b"])),
+        ),
+        (verdict_name("abd", &p(&["a"])), "fail\nlog".to_string()),
+    ];
+    assert_eq!(kept_verdict("abc", &p(&["a"]), &kept), Kept::Pass);
+    assert_eq!(kept_verdict("abc", &p(&["b", "a"]), &kept), Kept::Pass);
+    assert_eq!(kept_verdict("abc", &p(&["a", "c"]), &kept), Kept::Nothing);
+    assert_eq!(kept_verdict("abe", &p(&["a"]), &kept), Kept::Nothing);
+    assert_eq!(
+        kept_verdict("abd", &p(&["a"]), &kept),
+        Kept::Fail("log".to_string())
+    );
+    assert_eq!(kept_verdict("abd", &p(&["a", "b"]), &kept), Kept::Nothing);
+    let kept = vec![(canary_verdict_name("abc"), CANARY_PASS.to_string())];
+    assert_eq!(kept_verdict("abc", &p(&["z"]), &kept), Kept::Pass);
+    assert_eq!(kept_verdict("abd", &p(&["z"]), &kept), Kept::Nothing);
+}
+
+#[test]
 fn test_the_red_line_names_the_head_the_paths_and_the_item_that_fixes_it() {
     let red = Red {
         head: "abc1234".into(),
@@ -820,4 +872,12 @@ fn test_a_canary_red_state_is_read_back_from_the_gate_run_directory() {
     )
     .unwrap();
     assert!(!load_red(tmp.path()).unwrap().canary);
+}
+
+#[test]
+fn test_one_build_whose_replayed_tree_is_the_gated_tree_takes_the_jobs_verdict() {
+    assert!(takes_jobs_verdict(1, "aaa", Some("aaa")));
+    assert!(!takes_jobs_verdict(1, "aaa", Some("bbb")));
+    assert!(!takes_jobs_verdict(1, "aaa", None));
+    assert!(!takes_jobs_verdict(2, "aaa", Some("aaa")));
 }

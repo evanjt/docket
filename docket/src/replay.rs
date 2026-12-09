@@ -34,6 +34,40 @@ pub fn record(repo: &Path, branch: &str, base: &str) -> Result<(), String> {
 /// The record of `branch`'s base removed, as when the branch itself is.
 pub fn forget(repo: &Path, branch: &str) {
     let _ = git(repo, &["update-ref", "-d", &base_ref(branch)]);
+    let _ = git(repo, &["update-ref", "-d", &gated_ref(branch)]);
+}
+
+/// The hidden ref the tree a build's job gated is recorded under, beside its base.
+#[must_use]
+pub fn gated_ref(branch: &str) -> String {
+    format!("refs/docket/gated/{branch}")
+}
+
+/// `tree` recorded as the tree `branch`'s job passed the gate on, when it is the tree of the
+/// branch's tip; any other record is dropped.
+///
+/// # Errors
+/// git refuses the ref or `tree` is no tree.
+pub fn record_gated(repo: &Path, branch: &str, tree: &str) -> Result<(), String> {
+    let tip = git(
+        repo,
+        &["rev-parse", &format!("refs/heads/{branch}^{{tree}}")],
+    )?;
+    if tip != tree {
+        let _ = git(repo, &["update-ref", "-d", &gated_ref(branch)]);
+        return Ok(());
+    }
+    git(repo, &["update-ref", &gated_ref(branch), tree]).map(|_| ())
+}
+
+/// The tree `branch`'s job passed the gate on, when one is recorded.
+#[must_use]
+pub fn gated_of(repo: &Path, branch: &str) -> Option<String> {
+    git(
+        repo,
+        &["rev-parse", "--verify", "--quiet", &gated_ref(branch)],
+    )
+    .ok()
 }
 
 /// The commit a build's change is taken from.

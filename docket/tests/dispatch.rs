@@ -1420,6 +1420,22 @@ fn test_a_failed_gate_keeps_its_batch_out_and_a_later_build_lands_in_the_next() 
 }
 
 #[test]
+fn test_a_build_finished_while_a_gate_run_is_going_is_gated_in_the_same_run() {
+    let mut w = World::new();
+    w.does = WRITES_ITS_OWN_FILE.into();
+    hand_branch(&w, "T4", "hand/t4", "four.txt", "four");
+    set_fact(&w, "gate", "if [ -e four.txt ]; then sleep 6; fi");
+    let out = w.lead(&["land", "T4"]);
+    assert!(out.status.success(), "{}", text(&out));
+    until(&w, "T4", "gating", |s| stage(s) == "gating");
+    let out = w.lead(&["dispatch", "T1", "--on", "beta"]);
+    assert!(out.status.success(), "{}", text(&out));
+    until(&w, "T1", "ended", |s| s["claim_report"] == "DONE");
+    until(&w, "T4", "closed", |s| s["state"] == "done");
+    until(&w, "T1", "closed", |s| s["state"] == "done");
+}
+
+#[test]
 fn test_a_failed_gate_keeps_every_runs_whole_log_and_sends_back_its_summary() {
     let w = World::new();
     hand_branch(&w, "T4", "hand/t4", "four.txt", "four");
@@ -1912,4 +1928,31 @@ fn test_a_jobs_done_is_gated_on_the_head_landed_meanwhile_and_a_failure_resumes_
     );
     let files = sh(&alpha, &format!("git show --name-only --format= {branch}"));
     assert_eq!(files, "made-by-job\nmended", "{files}");
+}
+
+#[test]
+fn test_a_build_gated_by_its_job_on_the_tree_it_lands_as_lands_without_another_gate_run() {
+    let mut w = World::new();
+    w.does = WAITS_THEN_MENDS.into();
+    let out = w.lead(&["dispatch", "T1", "--on", "beta"]);
+    assert!(out.status.success(), "{}", text(&out));
+    let counter = w.machines.join("gate-runs");
+    set_fact(
+        &w,
+        "gate",
+        &format!(
+            "test -n \"$DOCKET_JOB_GATE\" || echo run >> {}; test ! -e made-by-job || test -e mended",
+            counter.display()
+        ),
+    );
+    fs::write(w.machines.join("go"), "").unwrap();
+    until(&w, "T1", "ended", |s| s["claim_report"] == "DONE");
+    let collected = w.lead(&["collect", "T1"]);
+    assert!(collected.status.success(), "{}", text(&collected));
+
+    let out = w.lead(&["land", "T1"]);
+    assert!(out.status.success(), "{}", text(&out));
+    until(&w, "T1", "closed", |s| s["state"] == "done");
+    let runs = fs::read_to_string(&counter).unwrap_or_default();
+    assert_eq!(runs, "", "the landing took the job's verdict: {runs}");
 }

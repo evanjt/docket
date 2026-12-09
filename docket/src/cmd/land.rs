@@ -724,8 +724,9 @@ fn lander(ctx: &mut Ctx, slug: &str, here: &Here, work: &str) -> Result<i32> {
             clean: job::Clean::of(&skills),
         };
         let red = run.recheck_red(ctx)?;
-        let rows = rows_of(&ctx.read("/wip", &[])?);
         let here_ = |b: &str| has_branch(&here.repo, b);
+        queue_finished(ctx, slug, here);
+        let rows = rows_of(&ctx.read("/wip", &[])?);
         let picked = pick(&rows, n, here_, &firsts(&here.dir), red.as_ref());
         if picked.is_empty() {
             drop(held);
@@ -747,6 +748,32 @@ fn lander(ctx: &mut Ctx, slug: &str, here: &Here, work: &str) -> Result<i32> {
         if let Err(e) = ran {
             run.requeue(ctx, &picked);
             return Err(e);
+        }
+    }
+}
+
+/// The finished builds nobody has queued, queued at the top of a gate round through `queue_one`,
+/// so collect and its checks stay the one way a DONE becomes a queued build. A build refused is
+/// left for the next round, its reason printed; a failure of the read or the collect leaves the
+/// build `to land` for the lead.
+fn queue_finished(ctx: &mut Ctx, slug: &str, here: &Here) {
+    let Ok(wip) = ctx.read("/wip", &[]) else {
+        return;
+    };
+    let rows = rows_of(&wip);
+    let ids: Vec<String> = round_queues(&rows, |r| {
+        r.claim_report.is_some()
+            || r.claim_branch
+                .as_deref()
+                .is_some_and(|b| has_branch(&here.repo, b))
+    })
+    .into_iter()
+    .map(str::to_string)
+    .collect();
+    for id in ids {
+        match queue_one(ctx, slug, here, &id) {
+            Ok(()) => {}
+            Err(Fail::Refused(why)) => eprintln!("{why}"),
         }
     }
 }
@@ -1027,8 +1054,20 @@ impl Run<'_> {
     fn head_fails(&self, head: &str, paths: &[String]) -> Result<Option<String>> {
         let dir = self.here.dir.join("verdicts");
         let file = dir.join(verdict_name(head, paths));
-        if let Ok(kept) = fs::read_to_string(&file) {
-            return Ok(kept.strip_prefix("fail\n").map(str::to_string));
+        let kept: Vec<(String, String)> = fs::read_dir(&dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|f| {
+                let name = f.file_name().to_string_lossy().into_owned();
+                let text = fs::read_to_string(f.path()).ok()?;
+                Some((name, text))
+            })
+            .collect();
+        match kept_verdict(head, paths, &kept) {
+            Kept::Pass => return Ok(None),
+            Kept::Fail(log) => return Ok(Some(log)),
+            Kept::Nothing => {}
         }
         self.ready(head)?;
         eprintln!(
@@ -1058,7 +1097,7 @@ impl Run<'_> {
         }
         let kept = verdict
             .as_ref()
-            .map_or_else(|| "pass".to_string(), |log| format!("fail\n{log}"));
+            .map_or_else(|| pass_record(paths), |log| format!("fail\n{log}"));
         let _ = fs::write(&file, kept);
         Ok(verdict)
     }
@@ -1301,7 +1340,22 @@ impl Run<'_> {
                 .lines()
                 .map(str::to_string)
                 .collect();
-            if let Err(log) = self.gate(&base, name, &paths) {
+            let taken = match merged.as_slice() {
+                [only] if picked.len() == 1 => {
+                    let branch = only.row.claim_branch.as_deref().unwrap_or_default();
+                    let replayed = git(&tree, &["rev-parse", &format!("{}^{{tree}}", only.sha)])
+                        .map_err(Fail::refused)?;
+                    let gated = replay::gated_of(&self.here.repo, branch);
+                    takes_jobs_verdict(merged.len(), &replayed, gated.as_deref())
+                }
+                _ => false,
+            };
+            if taken {
+                eprintln!(
+                    "{} lands on {short} as the tree its job gated: the job's verdict is taken, no gate run",
+                    members.join(", ")
+                );
+            } else if let Err(log) = self.gate(&base, name, &paths) {
                 eprintln!("the gate failed for {}", members.join(", "));
                 return Ok(Gated::Failed { merged, base, log });
             }
@@ -1718,6 +1772,11 @@ impl Run<'_> {
         prune_logs(&logs);
         let verdict = run_canary(command, &tree, head, &logs.join(format!("{name}.log")));
         clear_tree(&tree);
+        if verdict.is_ok() {
+            let dir = self.here.dir.join("verdicts");
+            let _ = fs::create_dir_all(&dir);
+            let _ = fs::write(dir.join(canary_verdict_name(head)), CANARY_PASS);
+        }
         eprintln!(
             "the canary on {} {}",
             short(head),
@@ -1822,6 +1881,12 @@ fn unmerged(tree: &Path) -> Vec<String> {
         .collect()
 }
 
+/// Whether a batch of `batch` builds lands on its job's verdict: one build whose replayed tree is
+/// the tree its job gated. A batch of two or more, another tree or no record is gated.
+fn takes_jobs_verdict(batch: usize, replayed: &str, gated: Option<&str>) -> bool {
+    batch == 1 && gated == Some(replayed)
+}
+
 /// Whether `tip` is `sha` or has it as an ancestor.
 fn descends(tree: &Path, sha: &str, tip: &str) -> bool {
     !sha.is_empty() && git(tree, &["merge-base", "--is-ancestor", sha, tip]).is_ok()
@@ -1871,6 +1936,16 @@ fn has_branch(repo: &Path, branch: &str) -> bool {
 pub fn unqueued(rows: &[Row]) -> Vec<&str> {
     rows.iter()
         .filter(|r| r.word == "to land" && r.claim_land.is_none())
+        .map(|r| r.id.as_str())
+        .collect()
+}
+
+/// The claims a gate run queues at the top of a round: each `unqueued` one that `ready` accepts,
+/// a branch in this checkout or a job that has ended.
+#[must_use]
+pub fn round_queues(rows: &[Row], ready: impl Fn(&Row) -> bool) -> Vec<&str> {
+    rows.iter()
+        .filter(|r| r.word == "to land" && r.claim_land.is_none() && ready(r))
         .map(|r| r.id.as_str())
         .collect()
 }
@@ -2116,6 +2191,54 @@ pub fn verdict_name(head: &str, paths: &[String]) -> String {
     let mut hash = std::hash::DefaultHasher::new();
     sorted.hash(&mut hash);
     format!("{head}-{:016x}", hash.finish())
+}
+
+/// What a kept pass holds: the word, then the path set it was gated on, one path a line.
+#[must_use]
+pub fn pass_record(paths: &[String]) -> String {
+    format!("pass\n{}", paths.join("\n"))
+}
+
+/// What a canary's pass holds: it ran the whole suite, so it covers every path set.
+pub const CANARY_PASS: &str = "pass-all";
+
+/// The file a canary's pass on a head is kept in, beside the head's other verdicts.
+#[must_use]
+pub fn canary_verdict_name(head: &str) -> String {
+    format!("{head}-canary")
+}
+
+/// What a kept verdict answers for a head on a path set.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Kept {
+    Pass,
+    Fail(String),
+    Nothing,
+}
+
+/// The kept verdict for `head` on `paths` among `kept` (file name, content). A fail answers only its exact path
+/// set. A pass answers that set or any subset of it, since a gate that scopes lanes by path runs
+/// no lane for a subset it skipped for the whole, and a canary's pass answers any set.
+#[must_use]
+pub fn kept_verdict(head: &str, paths: &[String], kept: &[(String, String)]) -> Kept {
+    let exact = verdict_name(head, paths);
+    let mut passed = false;
+    for (name, text) in kept {
+        if *name == exact {
+            if let Some(log) = text.strip_prefix("fail\n") {
+                return Kept::Fail(log.to_string());
+            }
+            passed |= text.starts_with("pass");
+        } else if name.starts_with(head) && name[head.len()..].starts_with('-') {
+            if text == CANARY_PASS {
+                passed = true;
+            } else if let Some(list) = text.strip_prefix("pass\n") {
+                let gated: Vec<&str> = list.lines().collect();
+                passed |= !paths.is_empty() && paths.iter().all(|p| gated.contains(&p.as_str()));
+            }
+        }
+    }
+    if passed { Kept::Pass } else { Kept::Nothing }
 }
 
 /// The `Red:` line `docket next` and `docket jobs` print for a red head.

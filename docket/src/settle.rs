@@ -49,6 +49,9 @@ pub struct Settled {
     /// The head the change passed the gate on.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gated: Option<String>,
+    /// The tree of that head with the change, the tree the gate passed on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tree: Option<String>,
     /// The times the session was resumed.
     #[serde(default)]
     pub resumes: u32,
@@ -195,9 +198,10 @@ impl Step<'_> {
             }
             let paths = changed(&self.tree, &base)?;
             let Err(failure) = self.gate(&base, &paths) else {
-                return Ok(Some(
-                    self.decided(format!("DONE gated {}", short(&base)), Some(base)),
-                ));
+                let tree = tree_of(&self.tree, &snapshot(&self.tree, &base)?)?;
+                let mut settled = self.decided(format!("DONE gated {}", short(&base)), Some(base));
+                settled.tree = Some(tree);
+                return Ok(Some(settled));
             };
             if self.head_checked.as_deref() != Some(base.as_str()) {
                 self.head_checked = Some(base.clone());
@@ -229,6 +233,7 @@ impl Step<'_> {
         Settled {
             report,
             gated,
+            tree: None,
             resumes: self.resumes,
         }
     }

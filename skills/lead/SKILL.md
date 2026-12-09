@@ -172,8 +172,9 @@ going. That run carries each queued build onto the head of the work branch in a
 worktree as one commit, its change replayed from the base it was dispatched
 from, so nothing of the build branch's history reaches the work branch, runs
 the `gate` fact's command, fast-forwards the branch and closes each item with
-its sha; a build that finishes while it gates goes into its next
-batch. `docket land` with no id queues every finished build. A collect that
+its sha; a build that finishes while it gates is collected and queued by the
+run itself at the top of its next round, so the lead queues only when no run is
+going. `docket land` with no id queues every finished build. A collect that
 cannot commit keeps the job, so fix what it names and land again. A report of
 DONE with no commit on the job's branch is a lost change, sent back as FAILED.
 

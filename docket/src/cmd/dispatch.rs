@@ -631,6 +631,9 @@ fn land_one(
     } else if let Some(base) = row["base"].as_str() {
         let made = take(ctx, ran, &repo, same, row, base)?;
         crate::replay::record(&repo, branch, base).map_err(Fail::refused)?;
+        if let (Some(tree), true) = (row["gated_tree"].as_str(), made.is_some()) {
+            crate::replay::record_gated(&repo, branch, tree).map_err(Fail::refused)?;
+        }
         made
     } else {
         if !same {

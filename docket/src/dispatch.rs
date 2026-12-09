@@ -292,6 +292,17 @@ pub fn free(m: &Machine, running: &BTreeMap<String, usize>) -> usize {
     slots.saturating_sub(running.get(&m.name).copied().unwrap_or(0))
 }
 
+/// Each running canary row added to the jobs running on its machine: it holds a slot as a job does.
+pub fn count_canaries(counts: &mut BTreeMap<String, usize>, rows: &[serde_json::Value]) {
+    for r in rows {
+        if r["role"] == "canary" && r["state"] == "running" {
+            if let Some(m) = r["machine"].as_str() {
+                *counts.entry(m.to_string()).or_insert(0) += 1;
+            }
+        }
+    }
+}
+
 /// A word for a POSIX shell, quoted so it reaches the program as it is.
 #[must_use]
 pub fn quote(word: &str) -> String {

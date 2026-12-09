@@ -188,8 +188,27 @@ A head that fails is red: its builds go back in the queue with no send-back, so 
 toward `sendback_limit`, and one critical item is filed for it, linked to them, which `docket next`
 and `docket jobs` name on a `Red:` line. While the head is red, builds are gated one at a time and
 none twice on one head; when a head passes on the red paths, the red state clears, the item is
-dropped if nobody holds it, and batching resumes. It never pushes. With no `gate` fact, `land` refuses. The gate run's directory sits beside the project's
+dropped if nobody holds it, and batching resumes. With a `canary` fact, a command run on the work
+branch's head after each landed batch in a worktree of its own, not the gate's: at most one runs, a
+newer head replaces a queued one, it shows in `docket jobs` as `canary` with its head, and its whole
+log is kept with the gate runs'. A failing canary marks the head red as above, with one critical item
+and the same `Red:` line, and only a passing canary on a later head clears it. It never pushes. With no `gate` fact, `land` refuses. The gate run's directory sits beside the project's
 jobs, as `.land-` and the checkout's path: its lock, pid, exit code, stderr and `logs/<batch>.log`, the whole log of every gate run, the head's own runs among them (the last 50 runs or 14 days, whichever keeps more). The gate gets `DOCKET_LAND_SUMMARY`, a file path; a gate that writes its failing blocks there has the first 300 lines carried on a failed item in place of the log's last `land_log_lines` lines (80 by default), and the item names the whole log as `MACHINE:PATH`.
+
+Each landed batch's head is pushed to every machine's checkout as `refs/docket/head/<work>`, forced
+since a squash rewrites it, with the commits it pins in each submodule. A build's DONE stands only
+once its change passes the gate on that head: when its session ends, the job's wrapper runs `docket
+job settle` before it records the exit, and `docket jobs` shows the job as `settling`. A DONE with a
+change is carried onto the newest head the machine holds, as a three-way merge from the job's base
+that leaves the change uncommitted on that head and records the head as the job's base, so collect
+commits onto it. The `gate` fact runs in the job's worktree with `DOCKET_LAND_BASE`,
+`DOCKET_LAND_PATHS`, `DOCKET_LAND_SUMMARY` and `DOCKET_JOB_GATE=1`, so a gate that scopes its lanes
+at landing may run its whole suites there. A pass reports `DONE gated <sha>`. A failed gate, a
+conflict with the head, or a DONE with a change and no MESSAGE line resumes the same session with
+what failed, at most `job_gate_tries` times (2 by default) inside `job_timeout`; a head that fails
+the gate alone on the change's paths spends no resume and the report stays DONE with that note.
+When the tries run out, the report is `FAILED the gate fails on <sha>: <first failing line>`, and
+the change stays in the slot. A project with no `gate` fact settles nothing.
 
 A build branch that holds the work branch's commits after its base, as a merge of the work branch
 into it leaves, is refused at `land`. `docket rebase T14` carries the build's change onto the work

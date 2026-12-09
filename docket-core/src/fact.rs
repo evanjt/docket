@@ -6,7 +6,7 @@ use crate::item::Refused;
 use crate::text::quoted;
 
 /// Every fact a project carries, in the order `docket skills` prints them, with its one-line meaning.
-pub const FACTS: [(&str, &str); 32] = [
+pub const FACTS: [(&str, &str); 34] = [
     ("owner", "the owner's name, as the skills address them"),
     (
         "worktree",
@@ -15,11 +15,11 @@ pub const FACTS: [(&str, &str); 32] = [
     ("merge", "the command that merges audit/b14-$n back"),
     (
         "publish",
-        "the local ref a squash writes the published history to and the remote ref the owner pushes it to, as \"main origin/main\", with the landing branch as work; a squash starts on the remote ref when the local one equals it; unset, the project does not squash",
+        "the remote ref the work branch is pushed to, as \"origin/main\": a squash rewrites the work branch's landings above it into grouped commits in place, and the owner pushes the work branch there; an old \"main origin/main\" reads as its second word; unset, the project does not squash",
     ),
     (
         "work",
-        "the branch a squash reads the work history from, held on the project and set by the owner only; unset, a squash is refused",
+        "the branch builds land on, which a squash rewrites in place and the owner pushes; held on the project and set by the owner only; unset, a squash is refused",
     ),
     (
         "provision",
@@ -55,7 +55,7 @@ pub const FACTS: [(&str, &str); 32] = [
     ),
     (
         "gate",
-        "the shell command docket land runs in a batch's worktree, whose exit 0 lets the batch land; unset, docket land refuses. The worktree is kept between batches with its ignored files, so build caches stay warm; DOCKET_LAND_BASE names the head the batch was carried onto and DOCKET_LAND_PATHS the paths it changes, one per line, for a gate that scopes its lanes to them; a commit the gate makes lands with the batch. DOCKET_LAND_SUMMARY names a file the gate may write its failing blocks to; a failed build carries that file's first 300 lines, else the last land_log_lines lines of the log, and the whole log is kept under the run's directory. Before a failing build is sent back, the head is gated alone on its paths, and a head that fails is red",
+        "the shell command docket land runs in a batch's worktree, whose exit 0 lets the batch land; unset, docket land refuses. The worktree is kept between batches with its ignored files, so build caches stay warm; DOCKET_LAND_BASE names the head the batch was carried onto and DOCKET_LAND_PATHS the paths it changes, one per line, for a gate that scopes its lanes to them; a commit the gate makes lands with the batch. DOCKET_LAND_SUMMARY names a file the gate may write its failing blocks to; a failed build carries that file's first 300 lines, else the last land_log_lines lines of the log, and the whole log is kept under the run's directory. Before a failing build is sent back, the head is gated alone on its paths, and a head that fails is red. A build's settle step runs it in the job's worktree as well, with DOCKET_JOB_GATE=1, before the job's DONE stands",
     ),
     (
         "land_resolve",
@@ -72,6 +72,10 @@ pub const FACTS: [(&str, &str); 32] = [
     (
         "land_bisect",
         "on splits a failed batch of builds in halves and gates them again until the build that fails is found, off sends the whole batch back for the lead to read",
+    ),
+    (
+        "canary",
+        "a shell command run on the work branch's head after each landed batch, in a worktree of its own so the gate is not slowed, with DOCKET_LAND_BASE naming the head; at most one runs and a newer head replaces a queued one. It shows in docket jobs as canary, its whole log is kept with the gate runs', and a failure marks the head red: one critical item, a Red line, and builds gated one at a time until a later head passes it; unset, no canary runs",
     ),
     (
         "mode",
@@ -92,6 +96,10 @@ pub const FACTS: [(&str, &str); 32] = [
     (
         "job_timeout",
         "minutes a job may run before the lead stops it and gives its ticket back",
+    ),
+    (
+        "job_gate_tries",
+        "the times a build's session is resumed when its change fails the gate on the newest head after it reports DONE, inside job_timeout; default 2",
     ),
     (
         "stale_claim",
@@ -173,12 +181,13 @@ pub const AGENT_SETTINGS: [&str; 5] =
     ["models", "job_timeout", "stale_claim", "lead_lapse", "mode"];
 
 /// The value a fact takes when neither the project nor the owner sets one.
-pub const DEFAULTS: [(&str, &str); 15] = [
+pub const DEFAULTS: [(&str, &str); 16] = [
     ("models", DEFAULT_MODELS),
     ("owner", "the owner"),
     ("checkout", "."),
     ("mode", "run"),
     ("job_timeout", "120"),
+    ("job_gate_tries", "2"),
     ("stale_claim", "120"),
     ("lead_lapse", "10"),
     ("stall_after", "15"),
@@ -350,6 +359,15 @@ pub fn land_log_lines(skills: &BTreeMap<String, String>) -> usize {
         .unwrap_or(80)
 }
 
+/// The times a build's session is resumed after its change fails the gate: the `job_gate_tries`
+/// fact, or its default.
+#[must_use]
+pub fn job_gate_tries(skills: &BTreeMap<String, String>) -> u32 {
+    effective(skills, "job_gate_tries")
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(2)
+}
+
 /// Whether a failed batch is split and gated again to find its failing build: the `land_bisect`
 /// fact, on by default.
 #[must_use]
@@ -383,9 +401,10 @@ pub const CHOICES: [(&str, &[&str]); 3] = [
 ];
 
 /// Facts that hold a whole number above 0.
-pub const COUNTS: [&str; 10] = [
+pub const COUNTS: [&str; 11] = [
     "stale_claim",
     "job_timeout",
+    "job_gate_tries",
     "lead_lapse",
     "stall_after",
     "owner_limit",
@@ -481,13 +500,25 @@ fn check_shape(key: &str, value: &str) -> Result<(), Refused> {
     Ok(())
 }
 
-/// Where a squash writes and where its result is pushed: the `publish` fact read.
+/// Where a squash's result is pushed: the `publish` fact read.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Publish {
-    /// The local ref a squash writes, such as `published`.
-    pub local: String,
-    /// The remote ref the owner pushes it to, as `REMOTE/BRANCH`, such as `origin/main`.
+    /// The remote ref the work branch is pushed to, as `REMOTE/BRANCH`, such as `origin/main`.
     pub remote: String,
+}
+
+impl Publish {
+    /// The remote's name, `origin` of `origin/main`.
+    #[must_use]
+    pub fn name(&self) -> &str {
+        self.remote.split_once('/').map_or("", |(n, _)| n)
+    }
+
+    /// The branch on the remote, `main` of `origin/main`.
+    #[must_use]
+    pub fn branch(&self) -> &str {
+        self.remote.split_once('/').map_or("", |(_, b)| b)
+    }
 }
 
 /// The project's `publish` fact read, `None` when it is unset or does not read: the project does
@@ -500,31 +531,24 @@ pub fn publish(skills: &BTreeMap<String, String>) -> Option<Publish> {
         .and_then(|v| publish_of(v).ok())
 }
 
-/// The two refs of a `publish` value, or why it does not read.
+/// The remote ref of a `publish` value, or why it does not read. The old form named a local ref
+/// first; its first word is ignored.
 ///
 /// # Errors
-/// It is not a local ref and a `REMOTE/BRANCH` ref, or either is no ref git takes.
+/// It is not one `REMOTE/BRANCH` ref, after an optional ignored word, or that is no ref git takes.
 pub fn publish_of(value: &str) -> Result<Publish, String> {
-    let shape = || {
-        format!(
-            "{} is not a local ref and a remote ref, as 'published origin/main'",
-            quoted(value)
-        )
-    };
+    let shape = || format!("{} is not a remote ref, as 'origin/main'", quoted(value));
     let words: Vec<&str> = value.split_whitespace().collect();
-    let [local, remote] = words[..] else {
+    let ([remote] | [_, remote]) = words[..] else {
         return Err(shape());
     };
-    for name in [local, remote] {
-        if !is_ref_name(name) {
-            return Err(format!("{} is no ref git takes", quoted(name)));
-        }
+    if !is_ref_name(remote) {
+        return Err(format!("{} is no ref git takes", quoted(remote)));
     }
     if !remote.contains('/') {
         return Err(shape());
     }
     Ok(Publish {
-        local: local.to_string(),
         remote: remote.to_string(),
     })
 }

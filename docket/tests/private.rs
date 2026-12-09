@@ -204,6 +204,11 @@ fn test_hook_installs_the_three_hooks_and_keeps_anothers() {
         let body = fs::read_to_string(c.repo.join(".git/hooks").join(h)).unwrap();
         assert!(body.contains("docket private check"), "{h}: {body}");
     }
+    let push = fs::read_to_string(c.repo.join(".git/hooks/pre-push")).unwrap();
+    assert!(
+        push.contains("docket squash --pushed \"$local_ref\" --range \"$range\" || exit 1"),
+        "{push}"
+    );
     fs::write(c.repo.join(".git/hooks/pre-push"), "#!/bin/sh\nmine\n").unwrap();
     let again = c.docket("key-owner", &["private", "hook"]);
     assert!(!again.status.success());

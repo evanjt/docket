@@ -256,6 +256,7 @@ fn test_a_publication_round_trips_and_a_second_with_its_sha_is_refused() {
         published: "a".repeat(40),
         work: "b".repeat(40),
         plans: vec!["PK1".into()],
+        replaces: Vec::new(),
     };
     let recorded = api.record_publication(&req).unwrap();
     assert_eq!(recorded.publications[0].plans, ["PK1"]);

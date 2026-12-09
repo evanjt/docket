@@ -17,9 +17,10 @@ use docket_core::machine::{Limit, Machine};
 
 use crate::ctx::Ctx;
 use crate::dispatch::{
-    Here, JobClaim as Claim, Via, any_ended, branch_for, commit_change, commit_message, ended_in,
-    gate_run_ended, git, gone, job_claims, land_moved, limited_runners, nonce, push_pins,
-    push_to_machine, ranked, read_machines_now, role_for, runner_counts, running_gate_runs,
+    Here, JobClaim as Claim, Via, any_ended, branch_for, commit_change, commit_message,
+    count_canaries, ended_in, gate_run_ended, git, gone, job_claims, land_moved, limited_runners,
+    nonce, push_pins, push_to_machine, ranked, read_machines_now, role_for, runner_counts,
+    running_gate_runs,
 };
 use crate::fail::{Fail, Result};
 use crate::job::{self, Change};
@@ -318,7 +319,15 @@ fn place(
         &limited_runners(&machines, &now),
     )?;
     refuse_a_running_group(ctx, item, ask.force)?;
-    let running = running(&live_claims(ctx, true)?);
+    let mut running = running(&live_claims(ctx, true)?);
+    let canaries: Vec<Value> = job::gate_runs(&job::state_root(), &slug, job::now())
+        .into_iter()
+        .map(|mut r| {
+            r["machine"] = Value::String(here.to_string());
+            r
+        })
+        .collect();
+    count_canaries(&mut running, &canaries);
     let picked = pick(
         &machines,
         &Pick {
@@ -1292,7 +1301,7 @@ fn budget(facts: &Facts) -> u64 {
 
 /// `docket job where` for the repository an item names, or the `checkout` fact's when it names
 /// none, which a machine whose docket predates `--repo` still answers.
-fn where_args(slug: &str, repo: Option<&str>) -> Vec<String> {
+pub(crate) fn where_args(slug: &str, repo: Option<&str>) -> Vec<String> {
     let mut args = strings(&["-p", slug, "job", "where"]);
     if let Some(r) = repo {
         args.extend(strings(&["--repo", r]));
@@ -1362,7 +1371,7 @@ fn model(
     Ok(m)
 }
 
-fn machines(ctx: &mut Ctx) -> Result<Vec<Machine>> {
+pub(crate) fn machines(ctx: &mut Ctx) -> Result<Vec<Machine>> {
     let listed: docket_core::api::Machines = serde_json::from_value(ctx.api.get("/machines", &[])?)
         .map_err(|e| Fail::refused(format!("/machines: {e}")))?;
     let machines = listed.machines;
@@ -1555,7 +1564,11 @@ pub fn line(r: &Value) -> String {
         "{:<12} {:<24} {:<8} {:<6} {:<6} {:<6} {:<22} {:>4}m  {}",
         s("machine"),
         s("name"),
-        s("state"),
+        if r["settling"] == true {
+            "settling".to_string()
+        } else {
+            s("state")
+        },
         s("id"),
         s("role"),
         s("runner"),

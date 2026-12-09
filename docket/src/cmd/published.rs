@@ -1,5 +1,5 @@
-//! What the published ref adds to the other verbs: the publication holding an item, a squash
-//! offered when one is due, and the owner's ask to push a recorded publication. Each is read from
+//! What squashing adds to the other verbs: the publication holding an item, a squash offered when
+//! one is due, and the owner's ask to push the squashed work branch. Each is read from
 //! the checkout the verb runs in and stays out of the way where there is none.
 
 use std::path::{Path, PathBuf};
@@ -138,21 +138,27 @@ fn open_ask(ctx: &mut Ctx, title: &str) -> Result<Option<String>> {
         .and_then(|r| r["id"].as_str().map(str::to_string)))
 }
 
-/// Asks the owner to push the published ref, unless that ask is open already. It is filed in the
+/// Asks the owner to push the work branch, unless that ask is open already. It is filed in the
 /// area of the first of `plans` that has one, else the project's first area that takes open items. The ask carries every push command, each
 /// submodule's before the parent's.
-pub fn ask_push(ctx: &mut Ctx, target: &Publish, groups: &[Group], pushes: &[String]) {
-    if let Err(why) = file_push(ctx, target, groups, pushes) {
+pub fn ask_push(ctx: &mut Ctx, target: &Publish, work: &str, groups: &[Group], pushes: &[String]) {
+    if let Err(why) = file_push(ctx, target, work, groups, pushes) {
         eprintln!("the push ask was not filed: {why}");
     }
 }
 
-fn file_push(ctx: &mut Ctx, target: &Publish, groups: &[Group], pushes: &[String]) -> Result<()> {
+fn file_push(
+    ctx: &mut Ctx,
+    target: &Publish,
+    work: &str,
+    groups: &[Group],
+    pushes: &[String],
+) -> Result<()> {
     let plans: Vec<&String> = groups
         .iter()
         .flat_map(|g| g.finished.iter().chain(&g.partial))
         .collect();
-    let title = push_title(&target.local, &target.remote);
+    let title = push_title(work, &target.remote);
     if open_ask(ctx, &title)?.is_some() {
         return Ok(());
     }
@@ -198,23 +204,22 @@ fn file_push(ctx: &mut Ctx, target: &Publish, groups: &[Group], pushes: &[String
     Ok(())
 }
 
-/// Whether each submodule the published tip pins has its published ref on its remote ref. A
-/// submodule with no published ref of its own is public as it stands.
+/// Whether each submodule commit the squashed tip pins is on that submodule's remote ref. A
+/// submodule that is not checked out here, or has no such remote ref, cannot be told and passes.
 fn submodules_pushed(p: &Published, tip: &str) -> bool {
     let Ok(tree) = git(&p.repo, &["ls-tree", "-r", tip]) else {
         return true;
     };
-    let local = format!("refs/heads/{}", p.target.local);
     let remote = format!("refs/remotes/{}", p.target.remote);
     tree.lines()
         .filter(|l| l.starts_with("160000 "))
-        .filter_map(|l| l.split_once('\t').map(|(_, path)| path))
-        .all(|path| {
+        .filter_map(|l| {
+            let (meta, path) = l.split_once('\t')?;
+            Some((meta.split_whitespace().nth(2)?.to_string(), path))
+        })
+        .all(|(pin, path)| {
             let dir = p.repo.join(path);
-            let Some(inner) = rev(&dir, &local) else {
-                return true;
-            };
-            rev(&dir, &remote).is_some() && contains(&dir, &inner, &remote)
+            rev(&dir, &remote).is_none() || contains(&dir, &pin, &remote)
         })
 }
 
@@ -231,7 +236,7 @@ pub fn settle_push(ctx: &mut Ctx) {
     if !submodules_pushed(&p, &last.published) {
         return;
     }
-    let title = push_title(&p.target.local, &p.target.remote);
+    let title = push_title(&p.work_ref, &p.target.remote);
     let Ok(Some(id)) = open_ask(ctx, &title) else {
         return;
     };

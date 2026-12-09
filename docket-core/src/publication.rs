@@ -1,4 +1,4 @@
-//! A publication: one commit a squash wrote to a project's published ref, the work snapshot whose
+//! A publication: one commit a squash wrote on a project's work branch, the work snapshot whose
 //! tree it carries, and the plans it covers. The server keeps them as rows; nothing about them is
 //! written into a commit.
 
@@ -10,9 +10,10 @@ use crate::text::quoted;
 /// One publication as `GET /publications` lists it.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Publication {
-    /// The commit on the published ref.
+    /// The commit the squash wrote.
     pub published: String,
-    /// The first-parent snapshot of the work ref whose tree the published commit carries.
+    /// The first-parent snapshot of the work branch whose tree the published commit carries: the
+    /// published commit itself since a squash rewrites the work branch in place.
     pub work: String,
     /// The plans whose landings it covers, by id.
     pub plans: Vec<String>,
@@ -70,56 +71,78 @@ pub fn squash_due(unpublished: &[String], oldest: Option<i64>, now: i64) -> Opti
     })
 }
 
-/// Where the next squash builds from.
+/// Where an in-place squash starts: the commit its first group is parented on, and the work
+/// commit whose landings that commit already carries.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum StartOn {
-    /// The local published ref, which the last publication names; the work commit it covers.
-    Local { work: String },
-    /// The remote published ref.
-    Remote,
+pub struct Start {
+    pub parent: String,
+    pub work: String,
 }
 
-/// Where a squash starts. A local published ref the last publication names starts on it. One that
-/// no publication names starts on the remote ref when the remote holds it (`remote_holds_local`),
-/// since nothing on it is unpublished; one with commits the remote lacks is refused. With no local
-/// ref the squash starts on the remote ref.
+/// Where a squash of the work branch at `tip` starts, given the remote ref's tip and the
+/// publications newest first; `ancestor(a, b)` is whether `b` holds `a`.
+///
+/// A work branch that holds the remote starts on the later of the remote and the newest
+/// publication it holds: what is above it is unsquashed. One that does not (the old setup, where
+/// publications were written to a second ref) starts on the remote, with the landings after the
+/// snapshot of the newest publication the remote holds, else after `merge_base`.
 ///
 /// # Errors
-/// The local ref holds commits no publication names and the remote lacks, or neither ref exists.
-pub fn start_on(
-    local: Option<&str>,
-    remote: Option<&str>,
-    remote_holds_local: bool,
-    last: Option<&Publication>,
-    names: (&str, &str),
-) -> Result<StartOn, Refused> {
-    let (local_name, remote_name) = names;
-    match (local, remote) {
-        (Some(l), _) if last.is_some_and(|p| p.published == l) => Ok(StartOn::Local {
-            work: last.map(|p| p.work.clone()).unwrap_or_default(),
-        }),
-        (Some(_), Some(r)) if remote_holds_local || local == Some(r) => Ok(StartOn::Remote),
-        (Some(l), _) => Err(Refused(format!(
-            "{local_name} is at {l}, which no recorded publication names and {remote_name} does not hold: nothing written"
-        ))),
-        (None, Some(_)) => Ok(StartOn::Remote),
-        (None, None) => Err(Refused(format!(
-            "neither {local_name} nor {remote_name} exists here to build on: fetch the remote first"
-        ))),
+/// The work branch is apart from the remote and shares no history with it.
+pub fn start_at(
+    tip: &str,
+    remote: &str,
+    publications: &[Publication],
+    merge_base: Option<&str>,
+    ancestor: impl Fn(&str, &str) -> bool,
+) -> Result<Start, Refused> {
+    let at = |sha: &str| Start {
+        parent: sha.to_string(),
+        work: sha.to_string(),
+    };
+    if ancestor(remote, tip) {
+        return Ok(publications
+            .iter()
+            .find(|p| ancestor(&p.published, tip))
+            .filter(|p| ancestor(remote, &p.published))
+            .map_or_else(|| at(remote), |p| at(&p.published)));
     }
+    let work = publications
+        .iter()
+        .find(|p| ancestor(&p.work, tip) && ancestor(&p.published, remote))
+        .map(|p| p.work.as_str())
+        .or(merge_base)
+        .ok_or_else(|| {
+            Refused(format!(
+                "the work branch shares no history with the remote ref at {remote}: nothing written"
+            ))
+        })?;
+    Ok(Start {
+        parent: remote.to_string(),
+        work: work.to_string(),
+    })
 }
 
-/// The title of the owner ask to push a published ref.
+/// The commits of a push to the work branch that no publication wrote, in the order given.
 #[must_use]
-pub fn push_title(local: &str, remote: &str) -> String {
-    format!("Push {local} to {remote}")
+pub fn unpublished(adds: &[String], publications: &[Publication]) -> Vec<String> {
+    adds.iter()
+        .filter(|c| !publications.iter().any(|p| &p.published == *c))
+        .cloned()
+        .collect()
 }
 
-/// The command that pushes the published ref to its remote ref.
+/// The title of the owner ask to push the work branch.
 #[must_use]
-pub fn push_command(local: &str, remote: &str) -> String {
+pub fn push_title(work: &str, remote: &str) -> String {
+    format!("Push {work} to {remote}")
+}
+
+/// The command that pushes the work branch to its remote ref.
+#[must_use]
+pub fn push_command(work: &str, remote: &str) -> String {
     let (name, branch) = remote.split_once('/').unwrap_or((remote, ""));
-    format!("git push {name} {local}:{branch}")
+    format!("git push {name} {work}:{branch}")
 }
 
 #[cfg(test)]

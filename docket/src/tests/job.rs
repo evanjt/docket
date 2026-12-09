@@ -830,6 +830,7 @@ fn test_removing_a_lead_job_leaves_the_checkout_and_its_branch() {
         worktree: m.checkout().display().to_string(),
         started: now(),
         base: None,
+        minutes: None,
         repo: None,
         parts: Vec::new(),
     };
@@ -1063,6 +1064,64 @@ fn test_a_job_that_ends_writes_its_exit_then_calls_the_reporter_with_its_directo
     );
 }
 
+/// A reporter that logs each call; asked to settle, it notes an exit already written and records
+/// the exit a resumed session would have left.
+const SETTLER: &str = r#"#!/bin/sh
+echo "$1 $2 $3" >> "$(dirname "$3")/calls"
+if [ "$2" = settle ]; then
+  [ -f "$3/exit" ] && echo seen > "$(dirname "$3")/exit-before-settle"
+  echo 0 > "$3/exit.session"
+fi
+"#;
+
+#[test]
+fn test_a_job_is_settled_before_its_exit_is_written_and_the_last_sessions_exit_stands() {
+    let m = Machine::new();
+    let path = m.tmp.path().join("settler");
+    fs::write(&path, SETTLER).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    let mut spec = Machine::spec("lead/t14-1");
+    spec.launch.reporter = Some(path);
+    let mut started = run(&spec, &m.checkout(), &m.state(), &[], &m.runner("exit 3")).unwrap();
+    assert!(started.child.wait().unwrap().success());
+    let parent = started.dir.parent().unwrap();
+    let shown = started.dir.display();
+    assert_eq!(
+        fs::read_to_string(parent.join("calls")).unwrap(),
+        format!("job settle {shown}\njob report {shown}\n")
+    );
+    assert!(!parent.join("exit-before-settle").exists());
+    assert_eq!(
+        fs::read_to_string(started.dir.join("exit")).unwrap().trim(),
+        "0",
+        "the resumed session's exit is the job's"
+    );
+}
+
+#[test]
+fn test_a_settling_job_reads_as_running_and_says_so() {
+    let m = Machine::new();
+    let mut started = run(
+        &Machine::spec("lead/t14-1"),
+        &m.checkout(),
+        &m.state(),
+        &[],
+        &m.runner("sleep 5"),
+    )
+    .unwrap();
+    fs::write(started.dir.join(crate::settle::SETTLING), "1").unwrap();
+    let r = row(&started.dir, now()).unwrap();
+    assert_eq!(r.state, State::Running);
+    assert!(r.settling);
+    assert!(
+        crate::cmd::job::line(&r).contains(" settling "),
+        "{}",
+        crate::cmd::job::line(&r)
+    );
+    let _ = kill(&started.dir);
+    let _ = started.child.wait();
+}
+
 #[test]
 fn test_a_reporter_that_fails_changes_nothing_about_the_job() {
     let m = Machine::new();
@@ -1225,6 +1284,21 @@ fn test_a_gate_run_directory_reads_as_a_row_with_its_members() {
     assert_eq!(rows[0]["role"], "gate");
     assert_eq!(rows[0]["state"], "done");
     assert_eq!(rows[0]["report"], "T1 T2");
+}
+
+#[test]
+fn test_a_canary_directory_reads_as_a_canary_row_with_its_head() {
+    let root = std::env::temp_dir().join(format!("canary-rows-{}", std::process::id()));
+    let dir = root.join("proj").join(".canary-checkout");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("members"), "head abc1234").unwrap();
+    fs::write(dir.join("exit"), "0").unwrap();
+    let rows = gate_runs(&root, "proj", now());
+    fs::remove_dir_all(&root).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["role"], "canary");
+    assert_eq!(rows[0]["state"], "done");
+    assert_eq!(rows[0]["report"], "head abc1234");
 }
 
 #[test]

@@ -634,6 +634,7 @@ fn test_while_the_head_is_red_one_build_is_gated_at_a_time_and_none_twice_on_one
         paths: vec!["area/x".into()],
         item: "B7".into(),
         tried: vec!["T2".into()],
+        canary: false,
     };
     assert_eq!(ids(&pick(&rows, 6, |_| true, &[], Some(&red))), ["T1"]);
     red.tried.push("T1".into());
@@ -666,6 +667,7 @@ fn test_the_red_line_names_the_head_the_paths_and_the_item_that_fixes_it() {
         paths: vec!["area/x".into(), "area/y".into()],
         item: "B7".into(),
         tried: Vec::new(),
+        canary: false,
     };
     let line = red_line(&red);
     for word in ["abc1234", "area/x", "B7", "docket land --first B7"] {
@@ -684,9 +686,138 @@ fn test_the_red_lines_are_read_from_each_gate_run_directory_of_the_project() {
         paths: vec!["area/x".into()],
         item: "B7".into(),
         tried: Vec::new(),
+        canary: false,
     };
     save_red(&dir, Some(&red));
     assert_eq!(red_lines(root.path(), "o/p"), [red_line(&red)]);
     save_red(&dir, None);
     assert_eq!(red_lines(root.path(), "o/p"), Vec::<String>::new());
+}
+
+#[test]
+fn test_a_canary_run_has_its_own_directory_beside_the_gate_runs() {
+    let gate = run_dir(Path::new("/s"), "o/p", Path::new("/home/x/src/p"));
+    let canary = sibling_canary(&gate);
+    assert_ne!(gate, canary);
+    assert_eq!(gate.parent(), canary.parent());
+    assert!(
+        canary
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .starts_with(".canary-")
+    );
+}
+
+#[test]
+fn test_two_heads_landing_during_one_canary_leave_one_more_queued_on_the_newest() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("canary");
+    assert_eq!(take_canary(&dir), None);
+    queue_canary(&dir, "aaa").unwrap();
+    queue_canary(&dir, "bbb").unwrap();
+    queue_canary(&dir, "ccc").unwrap();
+    assert_eq!(take_canary(&dir).as_deref(), Some("ccc"));
+    assert_eq!(take_canary(&dir), None);
+}
+
+#[test]
+fn test_a_canary_runs_the_fact_in_the_worktree_and_keeps_its_whole_log() {
+    let tmp = tempfile::tempdir().unwrap();
+    let tree = tmp.path().join("tree");
+    fs::create_dir_all(&tree).unwrap();
+    let log = tmp.path().join("logs").join("canary.log");
+    let command = "echo \"head $DOCKET_LAND_BASE\"; test ! -e broken || { echo 'broken is here' >&2; exit 3; }";
+    assert_eq!(run_canary(command, &tree, "abc", &log), Ok(()));
+    fs::write(tree.join("broken"), "").unwrap();
+    let why = run_canary(command, &tree, "def", &log).unwrap_err();
+    assert!(why.contains("broken is here"), "{why}");
+    assert!(why.contains(&log.display().to_string()), "{why}");
+    assert!(fs::read_to_string(&log).unwrap().contains("head def"));
+}
+
+fn red_at(head: &str, canary: bool) -> Red {
+    Red {
+        head: head.into(),
+        paths: Vec::new(),
+        item: "B7".into(),
+        tried: vec!["T1".into()],
+        canary,
+    }
+}
+
+#[test]
+fn test_a_failing_canary_files_one_item_while_the_head_stays_red_and_a_pass_on_a_later_head_clears_it()
+ {
+    assert_eq!(canary_step(None, "abc", false), CanaryStep::File);
+    let held = canary_step(Some(red_at("abc", true)), "def", false);
+    assert_eq!(
+        held,
+        CanaryStep::Keep(Red {
+            tried: Vec::new(),
+            ..red_at("def", true)
+        }),
+        "the same item stays for the next red head"
+    );
+    assert_eq!(
+        canary_step(Some(red_at("abc", true)), "def", true),
+        CanaryStep::Clear
+    );
+    assert_eq!(canary_step(None, "def", true), CanaryStep::Nothing);
+}
+
+#[test]
+fn test_a_passing_canary_leaves_a_red_state_a_build_made_alone() {
+    let red = red_at("abc", false);
+    assert_eq!(
+        canary_step(Some(red.clone()), "def", true),
+        CanaryStep::Keep(red)
+    );
+}
+
+#[test]
+fn test_a_failing_canary_over_a_build_red_state_makes_it_the_canary_s() {
+    let held = canary_step(Some(red_at("abc", false)), "def", false);
+    assert_eq!(
+        held,
+        CanaryStep::Keep(Red {
+            tried: Vec::new(),
+            ..red_at("def", true)
+        })
+    );
+}
+
+#[test]
+fn test_while_a_canary_has_the_head_red_one_build_is_gated_at_a_time() {
+    let rows = [
+        queued("T1", "normal", "2026-01-01T00:00:00Z"),
+        queued("T2", "normal", "2026-01-01T00:00:01Z"),
+    ];
+    let red = Red {
+        tried: Vec::new(),
+        ..red_at("abc", true)
+    };
+    assert_eq!(ids(&pick(&rows, 6, |_| true, &[], Some(&red))), ["T1"]);
+}
+
+#[test]
+fn test_the_red_line_of_a_canary_names_the_canary_and_the_item_that_fixes_it() {
+    let line = red_line(&red_at("abc1234", true));
+    for word in ["abc1234", "canary", "B7", "docket land --first B7"] {
+        assert!(line.contains(word), "{line}");
+    }
+    assert!(!line.contains("on its own on"), "{line}");
+}
+
+#[test]
+fn test_a_canary_red_state_is_read_back_from_the_gate_run_directory() {
+    let tmp = tempfile::tempdir().unwrap();
+    save_red(tmp.path(), Some(&red_at("abc", true)));
+    assert_eq!(load_red(tmp.path()), Some(red_at("abc", true)));
+    fs::write(
+        tmp.path().join("red.json"),
+        r#"{"head":"abc","paths":["a"],"item":"B7"}"#,
+    )
+    .unwrap();
+    assert!(!load_red(tmp.path()).unwrap().canary);
 }

@@ -10,14 +10,14 @@ use docket_core::item::Field;
 use docket_core::remap::Map;
 
 use crate::auth::Caller;
-use crate::store::items;
+use crate::store::{Tx, items};
 use crate::verbs::{Call, Failure, require_owner};
 
 const CLOSED: &str = "SELECT * FROM items WHERE project=? AND state IN ('done', 'dropped') \
                       AND resolution IS NOT NULL ORDER BY rid";
 
-/// Each closed item whose resolution leads with an old sha in the map takes the new one, with one
-/// `remapped` event. State, turn, waits and parents stay as they are.
+/// Each closed item whose resolution leads with an old sha in the map takes the new one, through
+/// [`apply`].
 ///
 /// # Errors
 /// 403 on an agent's key.
@@ -29,27 +29,45 @@ pub async fn remap(
     require_owner(&caller, "admin remap")?;
     let mut call = Call::begin(&db, &caller, &req.common).await?;
     let map = Map::from_pairs(&req.map);
+    let rows = apply(&mut call.tx, &call.slug.clone(), &map, req.dry_run).await?;
+    call.tx.commit().await?;
+    Ok(Json(Remapped {
+        dry_run: req.dry_run,
+        rows,
+    }))
+}
+
+/// Each closed item of `slug` whose resolution leads with an old sha in the map takes the new one,
+/// with one `remapped` event; with `dry_run` nothing is written. State, turn, waits and parents
+/// stay as they are.
+///
+/// # Errors
+/// The database refuses a read or a write.
+pub async fn apply(
+    tx: &mut Tx,
+    slug: &str,
+    map: &Map,
+    dry_run: bool,
+) -> Result<Vec<RemapRow>, Failure> {
     let mut rows = Vec::new();
-    for item in items(&call.tx.conn, CLOSED, vec![call.slug.clone().into()]).await? {
+    for item in items(&tx.conn, CLOSED, vec![slug.to_string().into()]).await? {
         let Some(r) = item.resolution.as_deref().and_then(|r| map.remap(r)) else {
             continue;
         };
-        if !req.dry_run {
-            call.tx
-                .update(item.rid, &[Field::Resolution(Some(r.resolution.clone()))])
+        if !dry_run {
+            tx.update(item.rid, &[Field::Resolution(Some(r.resolution.clone()))])
                 .await?;
             let data = json!({ "old": r.old, "new": r.new });
             let note = format!("{} -> {}", r.old, r.new);
-            call.tx
-                .event(
-                    &call.slug,
-                    Some(item.rid),
-                    "remapped",
-                    Some(&note),
-                    None,
-                    Some(&data),
-                )
-                .await?;
+            tx.event(
+                slug,
+                Some(item.rid),
+                "remapped",
+                Some(&note),
+                None,
+                Some(&data),
+            )
+            .await?;
         }
         rows.push(RemapRow {
             id: item.id,
@@ -57,9 +75,5 @@ pub async fn remap(
             new: r.new,
         });
     }
-    call.tx.commit().await?;
-    Ok(Json(Remapped {
-        dry_run: req.dry_run,
-        rows,
-    }))
+    Ok(rows)
 }

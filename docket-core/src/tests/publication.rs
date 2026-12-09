@@ -56,52 +56,90 @@ fn test_a_squash_is_due_for_an_uncovered_finished_plan_or_an_old_landing() {
 #[test]
 fn test_the_push_ask_names_the_command() {
     assert_eq!(
-        push_command("shelf", "upstream/trunk"),
-        "git push upstream shelf:trunk"
+        push_command("land", "upstream/trunk"),
+        "git push upstream land:trunk"
     );
     assert_eq!(
-        push_title("shelf", "upstream/trunk"),
-        "Push shelf to upstream/trunk"
-    );
-}
-
-const NAMES: (&str, &str) = ("shelf", "upstream/trunk");
-
-#[test]
-fn test_a_local_ref_equal_to_or_inside_the_remote_with_no_publication_starts_on_the_remote() {
-    assert_eq!(
-        start_on(Some("a"), Some("a"), true, None, NAMES).unwrap(),
-        StartOn::Remote
-    );
-    assert_eq!(
-        start_on(Some("a"), Some("b"), true, None, NAMES).unwrap(),
-        StartOn::Remote
+        push_title("land", "upstream/trunk"),
+        "Push land to upstream/trunk"
     );
 }
 
-#[test]
-fn test_a_local_ref_with_an_unrecorded_commit_past_the_remote_is_refused() {
-    let why = start_on(Some("c"), Some("b"), false, None, NAMES)
-        .unwrap_err()
-        .0;
-    assert!(why.contains("no recorded publication names"), "{why}");
-    assert!(start_on(Some("c"), None, false, None, NAMES).is_err());
+/// A first-parent line `a b c d e`, each commit holding those before it.
+fn line(older: &str, newer: &str) -> bool {
+    const ORDER: &str = "abcdefg";
+    match (ORDER.find(older), ORDER.find(newer)) {
+        (Some(o), Some(n)) => o <= n,
+        _ => false,
+    }
 }
 
 #[test]
-fn test_a_local_ref_named_by_the_last_publication_starts_on_it() {
-    let last = made("c", "w9");
+fn test_a_work_branch_holding_the_remote_with_no_publication_starts_on_the_remote() {
     assert_eq!(
-        start_on(Some("c"), Some("b"), false, Some(&last), NAMES).unwrap(),
-        StartOn::Local { work: "w9".into() }
+        start_at("e", "b", &[], None, line).unwrap(),
+        Start {
+            parent: "b".into(),
+            work: "b".into(),
+        }
     );
 }
 
 #[test]
-fn test_with_no_local_ref_the_start_is_the_remote_or_a_refusal() {
+fn test_a_work_branch_holding_a_publication_past_the_remote_starts_on_it() {
+    let newest_first = [made("d", "d"), made("c", "c")];
     assert_eq!(
-        start_on(None, Some("b"), false, None, NAMES).unwrap(),
-        StartOn::Remote
+        start_at("f", "b", &newest_first, None, line).unwrap(),
+        Start {
+            parent: "d".into(),
+            work: "d".into(),
+        }
     );
-    assert!(start_on(None, None, false, None, NAMES).is_err());
+}
+
+#[test]
+fn test_a_remote_pushed_past_the_last_publication_is_the_start() {
+    let newest_first = [made("c", "c")];
+    assert_eq!(
+        start_at("f", "d", &newest_first, None, line).unwrap(),
+        Start {
+            parent: "d".into(),
+            work: "d".into(),
+        }
+    );
+}
+
+#[test]
+fn test_a_work_branch_apart_from_the_remote_starts_after_its_last_pushed_publication() {
+    // The two-ref setup: publications sit on the remote's line (p1, p2), their snapshots on the
+    // work branch's (a..g); p2 was never pushed.
+    let both = |older: &str, newer: &str| {
+        line(older, newer) || older == newer || (older, newer) == ("p1", "r")
+    };
+    let newest_first = [made("p2", "e"), made("p1", "c")];
+    assert_eq!(
+        start_at("g", "r", &newest_first, Some("a"), both).unwrap(),
+        Start {
+            parent: "r".into(),
+            work: "c".into(),
+        }
+    );
+    assert_eq!(
+        start_at("g", "r", &[], Some("a"), both).unwrap(),
+        Start {
+            parent: "r".into(),
+            work: "a".into(),
+        }
+    );
+    let why = start_at("g", "r", &[], None, both).unwrap_err().0;
+    assert!(why.contains("shares no history"), "{why}");
+}
+
+#[test]
+fn test_only_commits_a_publication_wrote_may_be_pushed_on_the_work_branch() {
+    let newest_first = [made("c", "c"), made("b", "b")];
+    let adds = ["b".to_string(), "c".to_string()];
+    assert_eq!(unpublished(&adds, &newest_first), Vec::<String>::new());
+    let adds = ["c".to_string(), "x".to_string()];
+    assert_eq!(unpublished(&adds, &newest_first), ["x"]);
 }

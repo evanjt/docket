@@ -1,8 +1,10 @@
-//! `docket squash`: the published ref built from the work ref's landing snapshots. The work ref is
-//! only read, nothing is pushed, and the published ref moves only after every message and every
-//! added line has passed the private guard and the last tree equals the work tip's. Each submodule
-//! the project names among its repos is published first, and the published trees pin its published
-//! commits.
+//! `docket squash`: the work branch's landings above the remote ref it is pushed to, rewritten in
+//! place into one commit per group. The work branch moves only after every message and every added
+//! line has passed the private guard and the last tree equals the old tip's, under the checkout's
+//! gate run lock, with the old tip kept under `refs/docket/squashed/`. Each done item closed on a
+//! squashed commit is moved onto its group's commit. Each submodule the project names among its
+//! repos is squashed the same way on its own branch first, and the parent's commits pin its new
+//! commits. Nothing is pushed.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
@@ -13,7 +15,7 @@ use serde_json::Value;
 use docket_core::api::{PublicationRequest, Publications};
 use docket_core::cut::{Group, Landed, Snapshot, cut};
 use docket_core::fact::{Publish, publish};
-use docket_core::publication::{Publication, StartOn, start_on};
+use docket_core::publication::{Publication, Start, push_command, start_at, unpublished};
 
 use crate::cmd::audit::shas;
 use crate::cmd::private::{Look, read};
@@ -21,43 +23,53 @@ use crate::ctx::Ctx;
 use crate::dispatch::{git, index_git, scratch};
 use crate::fail::{Fail, Result};
 
-/// Where a squash starts: the commit its first group is parented on, and the work commit whose
-/// landings are already published.
-struct Start {
-    parent: String,
-    work: String,
-}
+/// Where the hidden refs keeping a squashed work branch's old tips live.
+const SQUASHED: &str = "refs/docket/squashed";
 
-/// A submodule the project names among its repos, and what publishing it takes.
+/// A submodule the project names among its repos, and what squashing it takes.
 struct Inner {
     /// Its path inside the checkout.
     path: String,
     dir: PathBuf,
-    /// The published ref here as it stood before the squash, empty when it did not exist.
+    /// The branch rewritten: the one its checkout is on, else the one named like the work branch.
+    branch: String,
+    /// The branch's tip before the squash, empty when it did not exist.
     was: String,
-    /// The commit its next published commit is parented on.
+    /// The commit its next squashed commit is parented on.
     base: String,
-    /// The published commit carrying each tree.
+    /// The squashed commit carrying each tree.
     by_tree: HashMap<String, String>,
-    /// The pinned commits that need a published commit of their own, oldest first, each with the
+    /// The pinned commits that need a squashed commit of their own, oldest first, each with the
     /// group whose message it takes.
     new: Vec<(String, usize)>,
-    /// Each group's pinned commit and, unless it is already public, its tree.
+    /// Each group's pinned commit and, unless it is already squashed, its tree.
     pins: Vec<Option<(String, Option<String>)>>,
+    /// The commits on the branch past the work tip's pin, oldest first, carried over with their
+    /// trees onto the squashed ones.
+    tail: Vec<String>,
 }
 
-/// What the work ref's snapshots since the start landed.
+/// What the work branch's snapshots since the start landed.
 struct Landings {
     snapshots: Vec<Snapshot>,
+    /// The commits each snapshot brought in, itself among them.
+    brought: Vec<Vec<String>>,
     /// Each item landed, by snapshot, with its title.
     titles: BTreeMap<String, String>,
     open: BTreeMap<String, usize>,
 }
 
-/// # Errors
-/// The project does not publish, the checkout or the server cannot be read, a message or an added
-/// line fails the guard, the trees do not match, or git refuses.
-pub fn squash(ctx: &mut Ctx, messages: Option<&str>, cap: Option<usize>) -> Result<i32> {
+/// The project's squash settings, read from the server and the checkout.
+struct Setup {
+    slug: String,
+    project: Value,
+    skills: BTreeMap<String, String>,
+    target: Publish,
+    work: String,
+    repo: PathBuf,
+}
+
+fn setup(ctx: &mut Ctx) -> Result<Setup> {
     let slug = ctx.project()?;
     let project = ctx.project_row(&slug)?;
     let facts = ctx.api.get("/facts", &[("project", slug.clone())])?;
@@ -69,15 +81,16 @@ pub fn squash(ctx: &mut Ctx, messages: Option<&str>, cap: Option<usize>) -> Resu
         .collect();
     let Some(target) = publish(&skills) else {
         return Err(Fail::refused(
-            "this project does not squash: docket skills set publish \"published origin/main\"",
+            "this project does not squash: docket skills set publish \"origin/main\"",
         ));
     };
-    let Some(work_ref) = project["integration_ref"]
+    let Some(work) = project["integration_ref"]
         .as_str()
         .filter(|r| !r.is_empty())
+        .map(str::to_string)
     else {
         return Err(Fail::refused(
-            "the project has no work ref: the owner sets it with docket skills set work BRANCH",
+            "the project has no work branch: the owner sets it with docket skills set work BRANCH",
         ));
     };
     let cwd = std::env::current_dir().map_err(|e| Fail::refused(e.to_string()))?;
@@ -85,109 +98,302 @@ pub fn squash(ctx: &mut Ctx, messages: Option<&str>, cap: Option<usize>) -> Resu
         git(&cwd, &["rev-parse", "--show-toplevel"])
             .map_err(|_| Fail::refused("docket squash runs inside a git checkout"))?,
     );
-    let tip = rev(&repo, &format!("{work_ref}^{{commit}}"))
-        .ok_or_else(|| Fail::refused(format!("{work_ref} is no ref in this checkout")))?;
-    let listed: Publications =
-        serde_json::from_value(ctx.api.get("/publications", &[("project", slug.clone())])?)
-            .map_err(|e| Fail::refused(format!("/publications: {e}")))?;
-    let start = start_of(&repo, &target, &tip, listed.publications.first())?;
-    let landings = landings(ctx, &slug, &repo, &start.work, &tip)?;
+    Ok(Setup {
+        slug,
+        project,
+        skills,
+        target,
+        work,
+        repo,
+    })
+}
+
+/// What a squash would write from here: where it starts, what landed since, and the groups.
+struct Plan {
+    tip: String,
+    start: Start,
+    landings: Landings,
+    groups: Vec<Group>,
+}
+
+fn plan(ctx: &mut Ctx, s: &Setup, cap: Option<usize>) -> Result<Plan> {
+    let tip = rev(&s.repo, &format!("refs/heads/{}", s.work))
+        .ok_or_else(|| Fail::refused(format!("{} is no branch in this checkout", s.work)))?;
+    let listed = publications(ctx, &s.slug)?;
+    let start = start_of(&s.repo, &s.target, &tip, &listed)?;
+    let landings = landings(ctx, &s.slug, &s.repo, &start.work, &tip)?;
     let groups = cut(&landings.snapshots, &landings.open, cap);
-    if groups.is_empty() {
-        println!("nothing to publish: {work_ref} has no landing past the last publication");
-        return Ok(0);
-    }
+    Ok(Plan {
+        tip,
+        start,
+        landings,
+        groups,
+    })
+}
+
+fn publications(ctx: &mut Ctx, slug: &str) -> Result<Vec<Publication>> {
+    let listed: Publications = serde_json::from_value(
+        ctx.api
+            .get("/publications", &[("project", slug.to_string())])?,
+    )
+    .map_err(|e| Fail::refused(format!("/publications: {e}")))?;
+    Ok(listed.publications)
+}
+
+/// # Errors
+/// The project does not squash, the checkout or the server cannot be read, a message or an added
+/// line fails the guard, the trees do not match, or git refuses.
+pub fn squash(ctx: &mut Ctx, messages: Option<&str>, cap: Option<usize>) -> Result<i32> {
+    let s = setup(ctx)?;
     let Some(file) = messages else {
-        print_proposals(&landings, &groups);
+        let p = plan(ctx, &s, cap)?;
+        if p.groups.is_empty() {
+            println!(
+                "nothing to publish: {} has no landing past the last squash",
+                s.work
+            );
+        } else {
+            print_proposals(&p.landings, &p.groups);
+        }
         return Ok(0);
     };
-    let lines = message_lines(file, groups.len())?;
-    not_checked_out(&repo, &target)?;
+    let held = crate::cmd::land::hold_for_squash(ctx, &s.slug)?;
+    let p = plan(ctx, &s, cap)?;
+    if p.groups.is_empty() {
+        println!(
+            "nothing to publish: {} has no landing past the last squash",
+            s.work
+        );
+        return Ok(0);
+    }
+    let made = write(ctx, &s, &p, file);
+    drop(held);
+    if crate::cmd::land::restart(ctx, &s.slug) {
+        println!("the gate run starts again for the builds that waited");
+    }
+    let made = made?;
+    let pushes = print_pushes(&s, &made.inners);
+    crate::cmd::published::ask_push(ctx, &s.target, &s.work, &p.groups, &pushes);
+    println!("squashed {} commits on {}", made.commits.len(), s.work);
+    follow(&s, &made.head);
+    println!("{}", pushes[pushes.len() - 1]);
+    Ok(0)
+}
+
+/// What a squash wrote.
+struct Made {
+    commits: Vec<String>,
+    head: String,
+    inners: Vec<Inner>,
+}
+
+/// The squash written: the guard run, each submodule squashed, the parent's commits made and the
+/// work branch moved onto them, the checkouts on it kept in step, and the publications recorded
+/// with the commits each replaces.
+fn write(ctx: &mut Ctx, s: &Setup, p: &Plan, file: &str) -> Result<Made> {
+    let lines = message_lines(file, p.groups.len())?;
     let look = read(ctx)?;
-    let repos: Vec<String> = project["repos"]
+    let repos: Vec<String> = s.project["repos"]
         .as_array()
         .into_iter()
         .flatten()
         .filter_map(|r| r.as_str().map(str::to_string))
         .collect();
-    let checkout = skills.get("checkout").map_or(".", String::as_str);
+    let checkout = s.skills.get("checkout").map_or(".", String::as_str);
     let mut inners = Vec::new();
     for path in submodule_paths(&repos, checkout) {
-        inners.extend(inner(&repo, &target, &path, &groups)?);
+        inners.extend(inner(&s.repo, s, &path, &p.groups, &p.start.parent)?);
     }
-    guard(&look, &repo, &start, &groups, &lines)?;
+    guard(&look, &s.repo, &p.start, &p.groups, &lines)?;
     guard_inners(&look, &inners)?;
-    let built = tree_of(&repo, &groups[groups.len() - 1].end)?;
-    tips_match(&built, &tree_of(&repo, &tip)?)?;
-    let local = format!("refs/heads/{}", target.local);
+    let built = tree_of(&s.repo, &p.groups[p.groups.len() - 1].end)?;
+    tips_match(&built, &tree_of(&s.repo, &p.tip)?)?;
+    let stamp = docket_core::clock::now().replace(':', "-");
     for i in &mut inners {
-        publish_inner(i, &local, &lines)?;
+        squash_inner(i, &lines, &stamp)?;
     }
-    let mut parent = start.parent.clone();
-    let mut made = Vec::new();
-    for (n, (g, line)) in groups.iter().zip(&lines).enumerate() {
-        let tree = relink(&repo, &g.end, &inners, n)?;
-        parent = commit(&repo, &tree, &parent, line, &g.date)?;
-        made.push(parent.clone());
+    let mut parent = p.start.parent.clone();
+    let mut commits = Vec::new();
+    for (n, (g, line)) in p.groups.iter().zip(&lines).enumerate() {
+        let tree = relink(&s.repo, &g.end, &inners, n)?;
+        parent = commit(&s.repo, &tree, &parent, line, &g.date)?;
+        commits.push(parent.clone());
     }
-    let was = rev(&repo, &local).unwrap_or_default();
-    git(&repo, &["update-ref", &local, &parent, &was]).map_err(Fail::refused)?;
-    for (g, sha) in groups.iter().zip(&made) {
+    keep(&s.repo, &p.tip, &stamp)?;
+    let work = format!("refs/heads/{}", s.work);
+    git(&s.repo, &["update-ref", &work, &parent, &p.tip]).map_err(Fail::refused)?;
+    in_step(&s.repo, &s.work, &p.tip, &parent, &inners);
+    let replaced = replaced(&p.landings, &p.groups);
+    for ((g, sha), replaces) in p.groups.iter().zip(&commits).zip(replaced) {
         let plans: Vec<String> = g.finished.iter().chain(&g.partial).cloned().collect();
         let req = PublicationRequest {
             common: ctx.common(false)?,
             published: sha.clone(),
-            work: g.end.clone(),
+            work: sha.clone(),
             plans,
+            replaces,
         };
         let _: Publications = ctx.api.post("publication", &req)?;
     }
-    let pushes = print_pushes(&target, &inners);
-    crate::cmd::published::ask_push(ctx, &target, &groups, &pushes);
-    println!("published {} commits on {}", made.len(), target.local);
-    println!("{}", pushes[pushes.len() - 1]);
-    Ok(0)
+    Ok(Made {
+        commits,
+        head: parent,
+        inners,
+    })
 }
 
-/// Refuses a published ref that a worktree has checked out: moving it would leave that worktree's
-/// index and files behind its branch.
-fn not_checked_out(repo: &Path, target: &Publish) -> Result<()> {
-    let listed = git(repo, &["worktree", "list", "--porcelain"]).map_err(Fail::refused)?;
-    let branch = format!("branch refs/heads/{}", target.local);
+/// The commits each group replaces: every commit its snapshots brought in.
+fn replaced(l: &Landings, groups: &[Group]) -> Vec<Vec<String>> {
+    let mut from = 0;
+    groups
+        .iter()
+        .map(|g| {
+            let to = l.snapshots.iter().position(|s| s.sha == g.end).unwrap_or(0) + 1;
+            let all = l.brought[from..to].concat();
+            from = to;
+            all
+        })
+        .collect()
+}
+
+/// The old tip kept under a hidden ref named for the moment, a second squash in the same second
+/// numbered after it.
+fn keep(repo: &Path, tip: &str, stamp: &str) -> Result<()> {
+    let mut name = format!("{SQUASHED}/{stamp}");
+    let mut n = 1;
+    while rev(repo, &name).is_some() {
+        n += 1;
+        name = format!("{SQUASHED}/{stamp}-{n}");
+    }
+    git(repo, &["update-ref", &name, tip, ""])
+        .map(|_| ())
+        .map_err(Fail::refused)
+}
+
+/// Each worktree on the work branch kept in step with it: the tree is the old tip's, so only a
+/// submodule's gitlink in its index, still the old pin, is moved to the squashed one.
+fn in_step(repo: &Path, work: &str, was: &str, now: &str, inners: &[Inner]) {
+    let Ok(listed) = git(repo, &["worktree", "list", "--porcelain"]) else {
+        return;
+    };
+    let branch = format!("branch refs/heads/{work}");
     let mut path = "";
     for line in listed.lines() {
         if let Some(p) = line.strip_prefix("worktree ") {
             path = p;
         } else if line == branch {
-            return Err(Fail::refused(format!(
-                "{} is checked out in {path}: switch that worktree away from it, nothing written",
-                target.local
-            )));
+            for i in inners {
+                let (Ok(Some(old)), Ok(Some(new))) =
+                    (pin_at(repo, was, &i.path), pin_at(repo, now, &i.path))
+                else {
+                    continue;
+                };
+                let tree = Path::new(path);
+                let staged = git(tree, &["ls-files", "-s", "--", &i.path]).unwrap_or_default();
+                if old != new && staged.split_whitespace().nth(1) == Some(old.as_str()) {
+                    let info = format!("160000,{new},{}", i.path);
+                    let _ = git(tree, &["update-index", "--cacheinfo", &info]);
+                }
+            }
         }
     }
-    Ok(())
 }
 
-/// Prints what each submodule published and the push commands, the parent's last, and returns
-/// the commands.
-fn print_pushes(target: &Publish, inners: &[Inner]) -> Vec<String> {
-    let (remote, branch) = target
-        .remote
-        .split_once('/')
-        .unwrap_or((&target.remote, ""));
+/// When the work branch is not the remote ref's branch (the old setup's landing branch), the local
+/// branch of that name is moved onto the squashed head when it holds nothing the head lacks, and the
+/// owner is told how to make it the work branch.
+fn follow(s: &Setup, head: &str) {
+    let branch = s.target.branch();
+    if branch == s.work {
+        return;
+    }
+    let reference = format!("refs/heads/{branch}");
+    if let Some(at) = rev(&s.repo, &reference) {
+        let moved = if git(&s.repo, &["merge-base", "--is-ancestor", &at, head]).is_err() {
+            Err(format!("{branch} holds commits {} lacks", s.work))
+        } else {
+            match checked_out(&s.repo, branch) {
+                Some(tree) => git(&tree, &["merge", "--ff-only", "--quiet", head]).map(|_| ()),
+                None => git(&s.repo, &["update-ref", &reference, head, &at]).map(|_| ()),
+            }
+        };
+        if let Err(why) = moved {
+            println!("{branch} is left where it was: {why}");
+        }
+    }
+    println!(
+        "the work branch is {}, not {branch}: the owner runs docket skills set work {branch}, then deletes {}",
+        s.work, s.work
+    );
+}
+
+/// The worktree that has `branch` checked out, if any.
+fn checked_out(repo: &Path, branch: &str) -> Option<PathBuf> {
+    let listed = git(repo, &["worktree", "list", "--porcelain"]).ok()?;
+    let want = format!("branch refs/heads/{branch}");
+    let mut path = "";
+    for line in listed.lines() {
+        if let Some(p) = line.strip_prefix("worktree ") {
+            path = p;
+        } else if line == want {
+            return Some(PathBuf::from(path));
+        }
+    }
+    None
+}
+
+/// `docket squash --pushed REF --range RANGE`, which the pre-push hook runs: a push of the work
+/// branch of a project that squashes is refused when it adds a commit no squash wrote. Any other
+/// ref, or a checkout of no project that squashes, passes.
+///
+/// # Errors
+/// The push adds an unsquashed commit, or the server or the checkout cannot be read.
+pub fn pushed(ctx: &mut Ctx, reference: &str, range: &str) -> Result<i32> {
+    if ctx.project().is_err() {
+        return Ok(0);
+    }
+    let Ok(s) = setup(ctx) else {
+        return Ok(0);
+    };
+    if reference != format!("refs/heads/{}", s.work) {
+        return Ok(0);
+    }
+    let mut args = vec!["rev-list"];
+    args.extend(range.split_whitespace());
+    let adds: Vec<String> = git(&s.repo, &args)
+        .map_err(Fail::refused)?
+        .lines()
+        .map(str::to_string)
+        .collect();
+    let listed = publications(ctx, &s.slug)?;
+    let bad = unpublished(&adds, &listed);
+    let Some(first) = bad.last() else {
+        return Ok(0);
+    };
+    Err(Fail::refused(format!(
+        "the push adds {} commit{} to {} that no squash wrote, the oldest {first}: run docket squash first, or push with --no-verify",
+        bad.len(),
+        if bad.len() == 1 { "" } else { "s" },
+        s.work
+    )))
+}
+
+/// Prints the push commands, each submodule's first and the parent's last, and returns them.
+fn print_pushes(s: &Setup, inners: &[Inner]) -> Vec<String> {
+    let (remote, branch) = (s.target.name(), s.target.branch());
     let mut pushes = Vec::new();
     for i in inners.iter().filter(|i| !i.new.is_empty()) {
         println!(
-            "published {} commits on {} in {}",
+            "squashed {} commits on {} in {}",
             i.new.len(),
-            target.local,
+            i.branch,
             i.path
         );
-        let line = format!("git -C {} push {remote} {}:{branch}", i.path, target.local);
+        let line = format!("git -C {} push {remote} {}:{branch}", i.path, i.branch);
         println!("{line}");
         pushes.push(line);
     }
-    pushes.push(format!("git push {remote} {}:{branch}", target.local));
+    pushes.push(push_command(&s.work, &s.target.remote));
     pushes
 }
 
@@ -201,60 +407,43 @@ fn tree_of(repo: &Path, commit: &str) -> Result<String> {
     git(repo, &["rev-parse", &format!("{commit}^{{tree}}")]).map_err(Fail::refused)
 }
 
-/// Refuses a published tree that is not the work tip's.
+/// Refuses a last squashed tree that is not the work tip's.
 fn tips_match(built: &str, tip: &str) -> Result<()> {
     if built == tip {
         return Ok(());
     }
     Err(Fail::refused(format!(
-        "the last published tree {built} is not the work tip's tree {tip}: the work ref moved or was rewritten, nothing written"
+        "the last squashed tree {built} is not the work tip's tree {tip}: the work branch moved or was rewritten, nothing written"
     )))
 }
 
-/// Where the next squash starts: on the published ref's tip when a publication names it, else on
-/// the remote ref the first time.
-fn start_of(repo: &Path, target: &Publish, tip: &str, last: Option<&Publication>) -> Result<Start> {
-    let local = format!("refs/heads/{}", target.local);
-    let local_sha = rev(repo, &local);
-    let remote_sha = rev(repo, &format!("refs/remotes/{}", target.remote));
-    let holds = match (&local_sha, &remote_sha) {
-        (Some(l), Some(r)) => git(repo, &["merge-base", "--is-ancestor", l, r]).is_ok(),
-        _ => false,
+/// Where the next squash starts: above the newest of the remote ref and the publications the work
+/// branch holds, or, on a work branch apart from the remote, on the remote after the landings it
+/// already carries.
+fn start_of(
+    repo: &Path,
+    target: &Publish,
+    tip: &str,
+    publications: &[Publication],
+) -> Result<Start> {
+    let remote =
+        rev(repo, &format!("refs/remotes/{}^{{commit}}", target.remote)).ok_or_else(|| {
+            Fail::refused(format!(
+                "{} is no ref in this checkout: fetch the remote first",
+                target.remote
+            ))
+        })?;
+    let merge_base = git(repo, &["merge-base", &remote, tip]).ok();
+    let ancestor = |a: &str, b: &str| {
+        rev(repo, &format!("{a}^{{commit}}")).is_some()
+            && git(repo, &["merge-base", "--is-ancestor", a, b]).is_ok()
     };
-    let basis = start_on(
-        local_sha.as_deref(),
-        remote_sha.as_deref(),
-        holds,
-        last,
-        (&target.local, &target.remote),
-    )
-    .map_err(|e| Fail::refused(e.0))?;
-    let start = match (basis, local_sha, remote_sha) {
-        (StartOn::Local { work }, Some(parent), _) => Start { parent, work },
-        (_, _, Some(remote)) => {
-            let work = git(repo, &["merge-base", &remote, tip]).map_err(|_| {
-                Fail::refused(format!(
-                    "{} shares no history with the work ref",
-                    target.remote
-                ))
-            })?;
-            Start {
-                parent: remote,
-                work,
-            }
-        }
-        _ => unreachable!("a start on the remote has a remote ref"),
-    };
-    if git(repo, &["merge-base", "--is-ancestor", &start.work, tip]).is_err() {
-        return Err(Fail::refused(format!(
-            "the work commit {} the last publication covers is no longer on the work ref: it was rewritten, nothing written",
-            start.work
-        )));
-    }
-    Ok(start)
+    start_at(tip, &remote, publications, merge_base.as_deref(), ancestor)
+        .map_err(|e| Fail::refused(e.0))
 }
 
-/// The first-parent snapshots after `from`, each with the items whose close sha it brought in.
+/// The first-parent snapshots after `from`, each with the commits and the items whose close sha it
+/// brought in.
 fn landings(ctx: &mut Ctx, slug: &str, repo: &Path, from: &str, tip: &str) -> Result<Landings> {
     let range = format!("{from}..{tip}");
     let listed = git(
@@ -278,11 +467,16 @@ fn landings(ctx: &mut Ctx, slug: &str, repo: &Path, from: &str, tip: &str) -> Re
         });
     }
     let mut at: HashMap<String, usize> = HashMap::new();
+    let mut brought = Vec::new();
     let mut before = from.to_string();
     for (i, s) in snapshots.iter().enumerate() {
-        let brought =
-            git(repo, &["rev-list", &format!("{before}..{}", s.sha)]).map_err(Fail::refused)?;
-        at.extend(brought.lines().map(|l| (l.to_string(), i)));
+        let these: Vec<String> = git(repo, &["rev-list", &format!("{before}..{}", s.sha)])
+            .map_err(Fail::refused)?
+            .lines()
+            .map(str::to_string)
+            .collect();
+        at.extend(these.iter().map(|l| (l.clone(), i)));
+        brought.push(these);
         before.clone_from(&s.sha);
     }
     let rows = ctx
@@ -331,6 +525,7 @@ fn landings(ctx: &mut Ctx, slug: &str, repo: &Path, from: &str, tip: &str) -> Re
     }
     Ok(Landings {
         snapshots,
+        brought,
         titles,
         open,
     })
@@ -391,7 +586,7 @@ fn message_lines(file: &str, groups: usize) -> Result<Vec<String>> {
     Ok(lines)
 }
 
-/// Runs the private guard over every message and every diff the published commits would carry.
+/// Runs the private guard over every message and every diff the squashed commits would carry.
 fn guard(
     look: &Look,
     repo: &Path,
@@ -469,11 +664,18 @@ fn pin_at(repo: &Path, snapshot: &str, path: &str) -> Result<Option<String>> {
         .map(|(_, sha)| sha))
 }
 
-/// What publishing the submodule at `path` takes, `None` when no group end pins one there. A
-/// commit already on its remote ref is public as it stands; one whose tree a published commit
-/// carries maps to that commit; every other one pinned at a group end gets a published commit of
-/// its own. A pinned commit this repository lacks has no published counterpart and is refused.
-fn inner(repo: &Path, target: &Publish, path: &str, groups: &[Group]) -> Result<Option<Inner>> {
+/// What squashing the submodule at `path` takes, `None` when no group end pins one there. A
+/// commit the squash starts above (the commit `start` pins, or the remote ref) is public as it
+/// stands; one whose tree a squashed commit carries maps to that commit; every other one pinned at
+/// a group end gets a squashed commit of its own, and the branch's commits past the work tip's pin
+/// are carried over. A pinned commit this repository lacks is refused.
+fn inner(
+    repo: &Path,
+    s: &Setup,
+    path: &str,
+    groups: &[Group],
+    start: &str,
+) -> Result<Option<Inner>> {
     let mut at = Vec::new();
     for g in groups {
         at.push(pin_at(repo, &g.end, path)?);
@@ -487,20 +689,31 @@ fn inner(repo: &Path, target: &Publish, path: &str, groups: &[Group]) -> Result<
             "the submodule {path} is not checked out here: git submodule update --init, then squash again"
         )));
     }
-    let local = format!("refs/heads/{}", target.local);
-    let remote = rev(&dir, &format!("refs/remotes/{}", target.remote));
-    let was = rev(&dir, &local);
-    let Some(base) = was.clone().or_else(|| remote.clone()) else {
+    let Some(remote) = rev(
+        &dir,
+        &format!("refs/remotes/{}^{{commit}}", s.target.remote),
+    ) else {
         return Err(Fail::refused(format!(
-            "neither {} nor {} exists in the submodule {path} to build on: fetch its remote first",
-            target.local, target.remote
+            "{} does not exist in the submodule {path} to squash onto: fetch its remote first",
+            s.target.remote
         )));
     };
+    let ancestor = |a: &str, b: &str| git(&dir, &["merge-base", "--is-ancestor", a, b]).is_ok();
+    let branch =
+        crate::replay::branch_in(&dir, &s.work).unwrap_or_else(|| s.target.branch().to_string());
+    let was = rev(&dir, &format!("refs/heads/{branch}"));
+    let base = pin_at(repo, start, path)?
+        .filter(|s0| rev(&dir, &format!("{s0}^{{commit}}")).is_some() && ancestor(&remote, s0))
+        .unwrap_or_else(|| remote.clone());
     let mut by_tree = HashMap::new();
-    let mut walk = vec!["log", "--first-parent", "--format=%H %T", base.as_str()];
-    let not_remote = remote.as_ref().map(|r| format!("^{r}"));
-    walk.extend(not_remote.as_deref());
-    for line in git(&dir, &walk).map_err(Fail::refused)?.lines() {
+    let walk = format!("^{remote}");
+    for line in git(
+        &dir,
+        &["log", "--first-parent", "--format=%H %T", &base, &walk],
+    )
+    .map_err(Fail::refused)?
+    .lines()
+    {
         if let Some((sha, tree)) = line.split_once(' ') {
             by_tree
                 .entry(tree.to_string())
@@ -510,18 +723,18 @@ fn inner(repo: &Path, target: &Publish, path: &str, groups: &[Group]) -> Result<
     let mut new = Vec::new();
     let mut planned = BTreeSet::new();
     let mut pins = Vec::new();
-    for (n, (g, pin)) in groups.iter().zip(at).enumerate() {
-        let Some(pin) = pin else {
+    for (n, (g, pin)) in groups.iter().zip(&at).enumerate() {
+        let Some(pin) = pin.clone() else {
             pins.push(None);
             continue;
         };
-        if git(&dir, &["merge-base", "--is-ancestor", &pin, &base]).is_ok() {
+        if rev(&dir, &format!("{pin}^{{commit}}")).is_some() && ancestor(&pin, &base) {
             pins.push(Some((pin, None)));
             continue;
         }
         let tree = tree_of(&dir, &pin).map_err(|_| {
             Fail::refused(format!(
-                "{} pins the submodule {path} at {pin}, which has no published counterpart: {} holds no such commit, nothing written",
+                "{} pins the submodule {path} at {pin}, which {} does not hold: nothing written",
                 g.end,
                 dir.display()
             ))
@@ -531,18 +744,54 @@ fn inner(repo: &Path, target: &Publish, path: &str, groups: &[Group]) -> Result<
         }
         pins.push(Some((pin, Some(tree))));
     }
+    let tail = match (&was, at.iter().rev().flatten().next()) {
+        (Some(w), Some(last)) if !new.is_empty() => tail_of(&dir, &branch, path, w, last)?,
+        _ => Vec::new(),
+    };
     Ok(Some(Inner {
         path: path.to_string(),
         dir,
+        branch,
         was: was.unwrap_or_default(),
         base,
         by_tree,
         new,
         pins,
+        tail,
     }))
 }
 
-/// Runs the private guard over every diff the submodules' published commits would carry.
+/// The commits on a submodule's branch at `was` past `last`, the work tip's pin, oldest first: none
+/// when the branch is at or behind the pin.
+///
+/// # Errors
+/// The branch is apart from the pin, so the squash cannot tell what to carry over.
+fn tail_of(dir: &Path, branch: &str, path: &str, was: &str, last: &str) -> Result<Vec<String>> {
+    let ancestor = |a: &str, b: &str| git(dir, &["merge-base", "--is-ancestor", a, b]).is_ok();
+    if ancestor(was, last) {
+        return Ok(Vec::new());
+    }
+    if !ancestor(last, was) {
+        return Err(Fail::refused(format!(
+            "{branch} in {path} is apart from the pinned commit {last}: nothing written"
+        )));
+    }
+    Ok(git(
+        dir,
+        &[
+            "rev-list",
+            "--first-parent",
+            "--reverse",
+            &format!("{last}..{was}"),
+        ],
+    )
+    .map_err(Fail::refused)?
+    .lines()
+    .map(str::to_string)
+    .collect())
+}
+
+/// Runs the private guard over every diff the submodules' squashed commits would carry.
 fn guard_inners(look: &Look, inners: &[Inner]) -> Result<()> {
     let mut found: Vec<String> = Vec::new();
     for i in inners {
@@ -570,24 +819,82 @@ fn guard_inners(look: &Look, inners: &[Inner]) -> Result<()> {
     )))
 }
 
-/// The submodule's published commits made, each on its pinned commit's tree, dated as that commit
-/// and carrying the message of the group that first pins it, and its published ref moved to them.
-fn publish_inner(i: &mut Inner, local: &str, lines: &[String]) -> Result<()> {
+/// The submodule's squashed commits made, each on its pinned commit's tree, dated as that commit
+/// and carrying the message of the group that first pins it, the branch's later commits carried
+/// over with their trees, and the branch moved onto them with its old tip kept. A checkout detached
+/// at a rewritten commit is moved to its rewrite, which has the same tree.
+fn squash_inner(i: &mut Inner, lines: &[String], stamp: &str) -> Result<()> {
+    if i.new.is_empty() {
+        return Ok(());
+    }
     let mut parent = i.base.clone();
+    let mut rewritten: HashMap<String, String> = HashMap::new();
     for (pin, n) in &i.new {
         let date = git(&i.dir, &["log", "-1", "--format=%cI", pin]).map_err(Fail::refused)?;
         let tree = tree_of(&i.dir, pin)?;
         parent = commit(&i.dir, &tree, &parent, &lines[*n], &date)?;
         i.by_tree.insert(tree, parent.clone());
+        rewritten.insert(pin.clone(), parent.clone());
     }
-    if !i.new.is_empty() {
-        git(&i.dir, &["update-ref", local, &parent, &i.was]).map_err(Fail::refused)?;
+    for old in &i.tail {
+        parent = carry_over(&i.dir, old, &parent)?;
+        rewritten.insert(old.clone(), parent.clone());
+    }
+    if !i.was.is_empty() {
+        keep(&i.dir, &i.was, stamp)?;
+    }
+    let reference = format!("refs/heads/{}", i.branch);
+    git(&i.dir, &["update-ref", &reference, &parent, &i.was]).map_err(Fail::refused)?;
+    let detached = git(&i.dir, &["symbolic-ref", "--quiet", "HEAD"]).is_err();
+    if detached
+        && let Some(head) = rev(&i.dir, "HEAD")
+        && let Some(onto) = rewritten.get(&head)
+    {
+        let _ = git(&i.dir, &["checkout", "--quiet", "--detach", onto]);
     }
     Ok(())
 }
 
-/// The tree group `n` publishes: its snapshot's, with each submodule's gitlink pointing at the
-/// published commit of the commit it pins.
+/// `old` made again on `parent` with its own tree, message, author and dates.
+fn carry_over(dir: &Path, old: &str, parent: &str) -> Result<String> {
+    let fields = git(
+        dir,
+        &[
+            "log",
+            "-1",
+            "--format=%an%x00%ae%x00%aI%x00%cn%x00%ce%x00%cI%x00%B",
+            old,
+        ],
+    )
+    .map_err(Fail::refused)?;
+    let f: Vec<&str> = fields.splitn(7, '\0').collect();
+    let [an, ae, ad, cn, ce, cd, message] = f[..] else {
+        return Err(Fail::refused(format!("git log {old}: unreadable")));
+    };
+    let tree = tree_of(dir, old)?;
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["commit-tree", &tree, "-p", parent, "-m", message])
+        .env("GIT_AUTHOR_NAME", an)
+        .env("GIT_AUTHOR_EMAIL", ae)
+        .env("GIT_AUTHOR_DATE", ad)
+        .env("GIT_COMMITTER_NAME", cn)
+        .env("GIT_COMMITTER_EMAIL", ce)
+        .env("GIT_COMMITTER_DATE", cd)
+        .output()
+        .map_err(|e| Fail::refused(format!("git: {e}")))?;
+    if !out.status.success() {
+        return Err(Fail::refused(format!(
+            "git commit-tree: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        )));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+/// The tree group `n` squashes to: its snapshot's, with each submodule's gitlink pointing at the
+/// squashed commit of the commit it pins.
 fn relink(repo: &Path, snapshot: &str, inners: &[Inner], n: usize) -> Result<String> {
     let links: Vec<(&str, &str)> = inners
         .iter()

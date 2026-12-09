@@ -1278,6 +1278,62 @@ fn test_a_build_with_the_work_branch_merged_in_is_refused_until_rebase_carries_i
 }
 
 #[test]
+fn test_a_build_claimed_before_a_squash_lands_as_one_commit_on_the_squashed_head() {
+    let w = World::new();
+    hand_branch(&w, "T4", "hand/t4", "four.txt", "four");
+    hand_branch(&w, "T5", "hand/t5", "five.txt", "five");
+    hand_branch(&w, "T6", "hand/t6", "six.txt", "six");
+    set_fact(&w, "gate", "true");
+    set_fact(&w, "work", "main");
+    set_fact(&w, "publish", "origin/main");
+    let out = w.lead(&["land", "T5", "T6"]);
+    assert!(out.status.success(), "{}", text(&out));
+    for id in ["T5", "T6"] {
+        until(&w, id, "closed", |s| s["state"] == "done");
+    }
+    let alpha = w.home("alpha").join("src/p");
+    let landed = sh(&alpha, "git rev-parse main");
+
+    let proposed = w.lead(&["squash"]);
+    assert!(proposed.status.success(), "{}", text(&proposed));
+    let said = text(&proposed);
+    let count: usize = said
+        .lines()
+        .last()
+        .and_then(|l| l.split_whitespace().next())
+        .and_then(|n| n.parse().ok())
+        .unwrap_or_else(|| panic!("{said}"));
+    let file = w.home("alpha").join("messages.txt");
+    fs::write(&file, "Write the numbered notes\n".repeat(count)).unwrap();
+    let out = w.lead(&["squash", "--messages", &file.display().to_string()]);
+    assert!(out.status.success(), "{}", text(&out));
+    let squashed = sh(&alpha, "git rev-parse main");
+    assert_ne!(squashed, landed);
+    assert_eq!(
+        sh(&alpha, &format!("git rev-parse {squashed}^{{tree}}")),
+        sh(&alpha, &format!("git rev-parse {landed}^{{tree}}"))
+    );
+    assert_eq!(
+        sh(&alpha, "git rev-list --count origin/main..main"),
+        count.to_string()
+    );
+    let closed_on = w.show("T5")["resolution"].as_str().unwrap().to_string();
+    assert!(
+        sh(&alpha, "git rev-list origin/main..main")
+            .lines()
+            .any(|c| c.starts_with(&closed_on)),
+        "T5 close sha is on a squashed commit: {closed_on}"
+    );
+
+    let out = w.lead(&["land", "T4"]);
+    assert!(out.status.success(), "{}", text(&out));
+    until(&w, "T4", "closed", |s| s["state"] == "done");
+    assert_eq!(sh(&alpha, "git rev-parse main^"), squashed);
+    assert_eq!(sh(&alpha, "git log --merges --format=%s main"), "");
+    assert_eq!(sh(&alpha, "git show main:four.txt"), "four");
+}
+
+#[test]
 fn test_land_run_from_a_builds_own_worktree_lands_on_the_work_branch() {
     let w = World::new();
     hand_branch(&w, "T4", "hand/t4", "four.txt", "four");
@@ -1806,4 +1862,54 @@ fn test_a_build_failing_on_a_red_head_stays_queued_uncounted_until_a_fix_lands()
     assert_eq!(w.show(&item)["state"], "dropped", "nobody took it up");
     let events = text(&w.lead(&["log", "T4"]));
     assert!(!events.contains("released"), "{events}");
+}
+
+/// The stand-in agent's session id, then on its first session a wait for `$MACHINES/go`, and on a
+/// resumed one the fix its gate asks for.
+const WAITS_THEN_MENDS: &str = r#"printf '{"type":"system","subtype":"init","session_id":"s-9"}\n'
+case " $* " in
+*" --resume "*) touch mended ;;
+*) while [ ! -e "$MACHINES/go" ]; do sleep 0.2; done ;;
+esac"#;
+
+#[test]
+fn test_a_jobs_done_is_gated_on_the_head_landed_meanwhile_and_a_failure_resumes_its_session() {
+    let mut w = World::new();
+    w.does = WAITS_THEN_MENDS.into();
+    let out = w.lead(&["dispatch", "T1", "--on", "beta"]);
+    assert!(out.status.success(), "{}", text(&out));
+    set_fact(
+        &w,
+        "gate",
+        "test ! -e made-by-job || test -e mended || \
+         { echo 'FAIL the marker block' > \"$DOCKET_LAND_SUMMARY\"; exit 1; }",
+    );
+    hand_branch(&w, "T4", "hand/t4", "four.txt", "four");
+    let out = w.lead(&["land", "T4"]);
+    assert!(out.status.success(), "{}", text(&out));
+    until(&w, "T4", "closed", |s| s["state"] == "done");
+    let alpha = w.home("alpha").join("src/p");
+    let beta = w.home("beta").join("src/p");
+    let head = sh(&alpha, "git rev-parse main");
+    assert_eq!(sh(&beta, "git rev-parse refs/docket/head/main"), head);
+
+    fs::write(w.machines.join("go"), "").unwrap();
+    until(&w, "T1", "ended", |s| s["claim_report"] == "DONE");
+    let jobs = w.lead(&["jobs"]);
+    assert!(
+        text(&jobs).contains(&format!("DONE gated {}", &head[..10])),
+        "{}",
+        text(&jobs)
+    );
+
+    let collected = w.lead(&["collect", "T1"]);
+    assert!(collected.status.success(), "{}", text(&collected));
+    let branch = w.show("T1")["claim_branch"].as_str().unwrap().to_string();
+    assert_eq!(
+        sh(&alpha, &format!("git log -1 --format=%P {branch}")),
+        head,
+        "collect commits onto the head the change was gated on"
+    );
+    let files = sh(&alpha, &format!("git show --name-only --format= {branch}"));
+    assert_eq!(files, "made-by-job\nmended", "{files}");
 }

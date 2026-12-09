@@ -153,3 +153,43 @@ async fn test_a_publication_names_full_shas_and_only_plans_of_its_project() {
     .await;
     assert_eq!(shas(&listed).len(), 0);
 }
+
+#[tokio::test]
+async fn test_a_publication_moves_each_done_items_leading_sha_it_replaces_onto_its_commit() {
+    let (db, app) = scratch().await;
+    let (old, other, published) = ("1".repeat(40), "2".repeat(40), "f".repeat(40));
+    db.seed(&format!(
+        "INSERT INTO items (rid, project, key, num, title, state, resolution, type, opened_at, updated_at) VALUES
+           (4, '{SLUG}', 'T', 2, 'cut the clay', 'done', '{} landed', 'task', 'o', 'u'),
+           (5, '{SLUG}', 'T', 3, 'trim the rims', 'done', '{} landed', 'task', 'o', 'u'),
+           (6, '{SLUG}', 'T', 4, 'wedge the clay', 'open', NULL, 'task', 'o', 'u');",
+        &old[..7],
+        &other[..10],
+    ))
+    .await;
+    let body = json!({
+        "project": SLUG,
+        "published": published,
+        "work": published,
+        "replaces": [old],
+    });
+    let (status, out) = send(&app, Method::POST, "/do/publication", Some(body)).await;
+    assert_eq!(status, StatusCode::OK, "{out}");
+    let (_, shown) = send(&app, Method::GET, &format!("/show/T2?project={SLUG}"), None).await;
+    assert_eq!(shown["resolution"], format!("{} landed", &published[..7]));
+    let (_, shown) = send(&app, Method::GET, &format!("/show/T3?project={SLUG}"), None).await;
+    assert_eq!(shown["resolution"], format!("{} landed", &other[..10]));
+}
+
+#[tokio::test]
+async fn test_a_publication_replaces_only_onto_its_own_commit() {
+    let (_db, app) = scratch().await;
+    let body = json!({
+        "project": SLUG,
+        "published": "f".repeat(40),
+        "work": "f".repeat(40),
+        "replaces": ["abc"],
+    });
+    let (status, out) = send(&app, Method::POST, "/do/publication", Some(body)).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{out}");
+}

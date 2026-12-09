@@ -544,24 +544,26 @@ fn test_message_line_states_the_commit_style_and_its_example_follows_it() {
 }
 
 #[test]
-fn test_the_squash_skill_publishes_through_docket_squash_and_never_rewrites_the_work_ref() {
+fn test_the_squash_skill_rewrites_the_work_branch_only_through_docket_squash() {
     let squash = SKILLS.iter().find(|s| s.name == "squash").unwrap();
     for text in [squash.claude, squash.codex] {
-        for gone in ["admin remap", "update-ref", "work-$(date"] {
+        for gone in ["admin remap", "update-ref", "work-$(date", "published ref"] {
             assert!(!text.contains(gone), "squash skill still carries {gone:?}");
         }
         assert!(text.contains("docket squash --messages"));
         assert!(text.contains("docket private check"));
+        assert!(text.contains("in place"));
     }
 }
 
 #[test]
-fn test_both_lead_variants_publish_through_the_squash_skill_and_never_move_a_ref_by_hand() {
+fn test_both_lead_variants_squash_whatever_is_claimed_and_never_move_a_ref_by_hand() {
     let lead = SKILLS.iter().find(|s| s.name == "lead").unwrap();
     for text in [lead.claude, lead.codex] {
         assert!(text.contains("docket squash"));
-        assert!(text.contains("docket published"));
-        assert!(!text.contains("squashes it in place"));
-        assert!(text.contains("never move the published ref by hand"));
+        assert!(text.contains("whatever is claimed or queued"));
+        assert!(!text.contains("published ref"));
+        assert!(!text.contains("docket published"));
+        assert!(text.contains("Never rewrite or move the work branch by hand"));
     }
 }

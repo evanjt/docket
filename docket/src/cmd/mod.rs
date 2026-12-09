@@ -87,7 +87,12 @@ pub fn run(ctx: &mut Ctx, cmd: Option<&Cmd>) -> Result<i32> {
         ),
         Cmd::Check { deep } => status::check(ctx, *deep),
         Cmd::Stale { open_only, prune } => audit::stale(ctx, *open_only, *prune),
-        Cmd::Squash { messages, cap } => squash::squash(ctx, messages.as_deref(), *cap),
+        Cmd::Squash {
+            pushed: Some(reference),
+            range,
+            ..
+        } => squash::pushed(ctx, reference, range.as_deref().unwrap_or_default()),
+        Cmd::Squash { messages, cap, .. } => squash::squash(ctx, messages.as_deref(), *cap),
         Cmd::Bind { slug, root } => write::bind(ctx, slug.as_ref(), root.as_ref()),
         Cmd::Unbind { path } => write::unbind(ctx, path.as_ref()),
         Cmd::Skills {
@@ -187,6 +192,7 @@ fn run_lead(ctx: &mut Ctx, cmd: &Cmd) -> Result<i32> {
             back,
             log,
             run,
+            canary,
             first,
         } => {
             let back = match back.as_slice() {
@@ -200,6 +206,7 @@ fn run_lead(ctx: &mut Ctx, cmd: &Cmd) -> Result<i32> {
                     back: back.as_ref().map(|(id, why)| (*id, why.as_str())),
                     log: log.as_deref(),
                     run: run.as_deref(),
+                    canary: canary.as_deref(),
                     first: first.as_deref(),
                 },
             )

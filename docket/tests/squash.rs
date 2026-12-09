@@ -1,7 +1,8 @@
-//! Scenario: a work branch where two plans landed as interleaved merges, a remote ref to publish on
-//! top of, and a project that names its published ref.
-//! Expected behaviour: `docket squash` proposes one commit per cut point, builds the published ref
-//! only from messages that pass the private guard, leaves the work branch and every close sha alone,
+//! Scenario: a work branch where two plans landed as interleaved merges above the remote ref it is
+//! pushed to, and a project that names that remote ref.
+//! Expected behaviour: `docket squash` proposes one commit per cut point and rewrites the work
+//! branch in place into them, only from messages that pass the private guard, with the same final
+//! tree, the old tip kept under a hidden ref and every close sha moved onto its group's commit. It
 //! records what it wrote and never pushes.
 
 mod common;
@@ -17,6 +18,8 @@ struct Repo {
     dir: std::path::PathBuf,
     config: std::path::PathBuf,
     server: Server,
+    /// The work branch's tip before any squash.
+    tip: String,
     /// The remote ref the first published commit sits on.
     base: String,
     /// The first-parent merges of the work branch, oldest first.
@@ -65,6 +68,10 @@ fn land(dir: &Path, name: &str, at: &str) -> String {
 
 impl Repo {
     fn new() -> Self {
+        Self::publishing("origin/main")
+    }
+
+    fn publishing(publish: &str) -> Self {
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path().join("kiln");
         let config = tmp.path().join("config");
@@ -100,27 +107,33 @@ impl Repo {
             r#"
 INSERT INTO projects (slug, skills, integration_ref, created_at, updated_at) VALUES
   ('acme/kiln',
-   '{{"owner":"Ada Lovelace","publish":"shelf origin/main"}}', 'main', 'c', 'u');
+   '{{"owner":"Ada Lovelace","publish":"{publish}"}}', 'main', 'c', 'u');
 INSERT INTO areas (id, project, name, description, position, priority) VALUES (1, 'acme/kiln', 'firing', '', 1, NULL);
 INSERT INTO items (rid, project, key, num, title, state, body, type, opened_at, updated_at, resolution, parent_rid, area_id) VALUES
   (1, 'acme/kiln', 'A', 1, 'Fire the first bowls', 'done', '', 'plan', 'o', 'u', 'fired', NULL, 1),
   (2, 'acme/kiln', 'A', 2, 'Glaze the platters', 'done', '', 'plan', 'o', 'u', 'glazed', NULL, 1),
-  (3, 'acme/kiln', 'T', 1, 'Stack the firewood', 'done', '', 'task', 'o', 'u', 'stacked at {}', 1, 1),
-  (4, 'acme/kiln', 'T', 2, 'Mix the slip', 'done', '', 'task', 'o', 'u', 'mixed at {}', 2, 1),
-  (5, 'acme/kiln', 'T', 3, 'Light the burner', 'done', '', 'task', 'o', 'u', 'lit at {}', 1, 1),
-  (6, 'acme/kiln', 'T', 4, 'Dip the platters', 'done', '', 'task', 'o', 'u', 'dipped at {}', 2, 1);
+  (3, 'acme/kiln', 'T', 1, 'Stack the firewood', 'done', '', 'task', 'o', 'u', '{} stacked', 1, 1),
+  (4, 'acme/kiln', 'T', 2, 'Mix the slip', 'done', '', 'task', 'o', 'u', '{} mixed', 2, 1),
+  (5, 'acme/kiln', 'T', 3, 'Light the burner', 'done', '', 'task', 'o', 'u', '{} lit', 1, 1),
+  (6, 'acme/kiln', 'T', 4, 'Dip the platters', 'done', '', 'task', 'o', 'u', '{} dipped', 2, 1),
+  (7, 'acme/kiln', 'T', 5, 'Sweep the floor', 'open', '', 'task', 'o', 'u', NULL, NULL, 1);
 "#,
-            closes[0], closes[1], closes[2], closes[3]
+            &closes[0][..10],
+            &closes[1][..10],
+            &closes[2][..10],
+            &closes[3][..10]
         );
         let server = serve(
             Box::leak(seed.into_boxed_str()),
             "alpha owner key-owner\nbeta agent key-agent",
         );
+        let tip = sh(&dir, "git rev-parse main");
         Repo {
             _tmp: tmp,
             dir,
             config,
             server,
+            tip,
             base,
             merges,
         }
@@ -134,9 +147,45 @@ INSERT INTO items (rid, project, key, num, title, state, body, type, opened_at, 
         messages(&self.dir, lines)
     }
 
-    fn published(&self) -> Option<String> {
-        published(&self.dir)
+    /// The work branch, unchanged since the repository was made.
+    fn untouched(&self) -> bool {
+        sh(&self.dir, "git rev-parse main") == self.tip
+            && sh(&self.dir, "git for-each-ref refs/docket/squashed").is_empty()
     }
+
+    /// The squashed commits above the remote ref, oldest first.
+    fn chain(&self) -> Vec<String> {
+        chain(&self.dir, "main")
+    }
+}
+
+fn chain(dir: &Path, branch: &str) -> Vec<String> {
+    sh(
+        dir,
+        &format!("git rev-list --first-parent --reverse origin/main..{branch}"),
+    )
+    .lines()
+    .map(str::to_string)
+    .collect()
+}
+
+/// The gate-run lock file of the checkout at `dir`, under the job state `state`.
+fn lock_file(dir: &Path, state: &Path) -> std::path::PathBuf {
+    let common = sh(dir, "git rev-parse --path-format=absolute --git-common-dir");
+    let checkout = Path::new(&common).parent().unwrap().display().to_string();
+    let name: String = checkout
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    state
+        .join("acme-kiln")
+        .join(format!(".land-{}", name.trim_matches('-')))
 }
 
 fn squash(dir: &Path, config: &Path, server: &Server, args: &[&str]) -> Output {
@@ -150,6 +199,7 @@ fn squash(dir: &Path, config: &Path, server: &Server, args: &[&str]) -> Output {
         .env("USER", "nobody-in-particular")
         .env("HOME", config.parent().unwrap())
         .env("DOCKET_PROJECT", "acme/kiln")
+        .env("DOCKET_JOB_STATE", config.join("state"))
         .output()
         .unwrap()
 }
@@ -160,21 +210,15 @@ fn messages(dir: &Path, lines: &str) -> String {
     path.to_string_lossy().into_owned()
 }
 
-fn published(dir: &Path) -> Option<String> {
-    let out = Command::new("git")
-        .args(["rev-parse", "--verify", "--quiet", "refs/heads/shelf"])
-        .current_dir(dir)
-        .output()
-        .unwrap();
-    out.status
-        .success()
-        .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
+fn resolution(r: &Repo, id: &str) -> String {
+    let shown = docket(r, &["--json", "show", id]);
+    let shown: serde_json::Value = serde_json::from_str(&shown).unwrap();
+    shown["resolution"].as_str().unwrap_or_default().to_string()
 }
 
 #[test]
 fn test_without_messages_each_proposed_commit_is_printed_and_nothing_is_written() {
     let r = Repo::new();
-    let tip = sh(&r.dir, "git rev-parse main");
     let out = r.squash(&[]);
     assert!(out.status.success(), "{}", text(&out));
     let said = text(&out);
@@ -185,26 +229,19 @@ fn test_without_messages_each_proposed_commit_is_printed_and_nothing_is_written(
     for want in ["A1", "A2", "Stack the firewood", "Dip the platters"] {
         assert!(said.contains(want), "{want}: {said}");
     }
-    assert_eq!(r.published(), None);
-    assert_eq!(sh(&r.dir, "git rev-parse main"), tip);
+    assert!(r.untouched());
 }
 
 #[test]
-fn test_two_messages_write_two_commits_on_the_snapshot_trees_and_leave_the_work_branch_alone() {
+fn test_two_messages_rewrite_the_work_branch_in_place_while_an_item_is_claimed() {
     let r = Repo::new();
-    let tip = sh(&r.dir, "git rev-parse main");
-    let closes = sh(&r.dir, "git rev-list main");
+    docket(&r, &["--branch", "hand/t5", "start", "T5"]);
     let file = r.messages("Fire the first bowls\nGlaze the platters\n");
     let out = r.squash(&["--messages", &file]);
     assert!(out.status.success(), "{}", text(&out));
-    assert_eq!(sh(&r.dir, "git rev-parse main"), tip);
-    assert_eq!(sh(&r.dir, "git rev-list main"), closes);
 
-    let published = r.published().expect("the published ref is written");
-    let chain = sh(&r.dir, "git rev-list --reverse origin/main..shelf");
-    let chain: Vec<&str> = chain.lines().collect();
-    assert_eq!(chain.len(), 2);
-    assert_eq!(chain[1], published);
+    let chain = r.chain();
+    assert_eq!(chain.len(), 2, "{chain:?}");
     assert_eq!(sh(&r.dir, &format!("git rev-parse {}^", chain[0])), r.base);
     assert_eq!(
         sh(&r.dir, &format!("git rev-parse {}^", chain[1])),
@@ -230,8 +267,29 @@ fn test_two_messages_write_two_commits_on_the_snapshot_trees_and_leave_the_work_
         sh(&r.dir, &format!("git log -1 --format=%s {}", chain[0])),
         "Fire the first bowls"
     );
+    assert_eq!(
+        sh(
+            &r.dir,
+            "git for-each-ref --format='%(objectname)' refs/docket/squashed/"
+        ),
+        r.tip,
+        "the old tip is kept under a hidden ref"
+    );
+    assert_eq!(sh(&r.dir, "git branch --list shelf"), "", "no second ref");
+    assert_eq!(
+        sh(&r.dir, "git status --porcelain"),
+        "",
+        "the checkout on the work branch is left clean"
+    );
+    for (id, commit) in [("T1", &chain[0]), ("T3", &chain[0]), ("T4", &chain[1])] {
+        let shown = resolution(&r, id);
+        assert!(
+            shown.starts_with(&commit[..10]),
+            "{id} is moved onto its group's commit: {shown}"
+        );
+    }
     let said = text(&out);
-    assert!(said.contains("git push origin shelf:main"), "{said}");
+    assert!(said.contains("git push origin main:main"), "{said}");
 
     // The publications are recorded: the next squash starts after them.
     let again = r.squash(&[]);
@@ -244,6 +302,16 @@ fn test_two_messages_write_two_commits_on_the_snapshot_trees_and_leave_the_work_
 }
 
 #[test]
+fn test_the_old_two_word_publish_fact_squashes_onto_its_second_word() {
+    let r = Repo::publishing("shelf origin/main");
+    let file = r.messages("Fire the first bowls\nGlaze the platters\n");
+    let out = r.squash(&["--messages", &file]);
+    assert!(out.status.success(), "{}", text(&out));
+    assert_eq!(r.chain().len(), 2);
+    assert_eq!(sh(&r.dir, "git branch --list shelf"), "");
+}
+
+#[test]
 fn test_a_message_citing_an_item_or_a_job_branch_is_refused_and_nothing_is_written() {
     let r = Repo::new();
     for cited in ["Close T1 for good", "Merge lead/t1-123 in"] {
@@ -251,7 +319,7 @@ fn test_a_message_citing_an_item_or_a_job_branch_is_refused_and_nothing_is_writt
         let out = r.squash(&["--messages", &file]);
         assert!(!out.status.success(), "{}", text(&out));
         assert!(text(&out).contains("message 1"), "{}", text(&out));
-        assert_eq!(r.published(), None);
+        assert!(r.untouched());
     }
 }
 
@@ -262,12 +330,12 @@ fn test_a_message_naming_an_agent_tool_is_refused_and_nothing_is_written() {
     let out = r.squash(&["--messages", &file]);
     assert!(!out.status.success(), "{}", text(&out));
     assert!(text(&out).contains("message 1"), "{}", text(&out));
-    assert_eq!(r.published(), None);
+    assert!(r.untouched());
 }
 
 #[test]
 fn test_a_published_diff_adding_an_agent_instructions_file_is_refused_and_nothing_is_written() {
-    let r = Repo::new();
+    let mut r = Repo::new();
     sh(&r.dir, "git checkout -q -b t5 main");
     fs::write(r.dir.join("AGENTS.md"), "rules\n").unwrap();
     sh(
@@ -275,11 +343,12 @@ fn test_a_published_diff_adding_an_agent_instructions_file_is_refused_and_nothin
         "git add -A && git commit -q -m notes && git checkout -q main",
     );
     sh(&r.dir, "git merge -q --no-ff -m 'merge t5' t5");
+    r.tip = sh(&r.dir, "git rev-parse main");
     let file = r.messages("Fire the first bowls\nGlaze the platters\nAdd the notes\n");
     let out = r.squash(&["--messages", &file]);
     assert!(!out.status.success(), "{}", text(&out));
     assert!(text(&out).contains("AGENTS.md"), "{}", text(&out));
-    assert_eq!(r.published(), None);
+    assert!(r.untouched());
 }
 
 #[test]
@@ -288,12 +357,12 @@ fn test_a_message_count_that_differs_from_the_commit_count_is_refused() {
     let file = r.messages("Fire the first bowls\n");
     let out = r.squash(&["--messages", &file]);
     assert!(!out.status.success(), "{}", text(&out));
-    assert_eq!(r.published(), None);
+    assert!(r.untouched());
 }
 
 #[test]
 fn test_a_published_diff_carrying_a_private_name_is_refused_and_nothing_is_written() {
-    let r = Repo::new();
+    let mut r = Repo::new();
     // The owner's name is private; a file the job branch added carries it.
     sh(&r.dir, "git checkout -q -b t5 main");
     fs::write(r.dir.join("notes.txt"), "kept by Ada Lovelace\n").unwrap();
@@ -302,53 +371,168 @@ fn test_a_published_diff_carrying_a_private_name_is_refused_and_nothing_is_writt
         "git add -A && git commit -q -m notes && git checkout -q main",
     );
     sh(&r.dir, "git merge -q --no-ff -m 'merge t5' t5");
+    r.tip = sh(&r.dir, "git rev-parse main");
     let file = r.messages("Fire the first bowls\nGlaze the platters\nAdd the notes\n");
     let out = r.squash(&["--messages", &file]);
     assert!(!out.status.success(), "{}", text(&out));
     assert!(text(&out).contains("Ada"), "{}", text(&out));
-    assert_eq!(r.published(), None);
+    assert!(r.untouched());
 }
 
 #[test]
-fn test_a_work_branch_rewritten_since_the_last_publication_is_refused() {
+fn test_a_squash_waits_for_a_gate_run_holding_the_lock_and_then_rewrites() {
+    use std::os::fd::AsRawFd;
     let r = Repo::new();
-    let file = r.messages("Fire the first bowls\nGlaze the platters\n");
-    assert!(r.squash(&["--messages", &file]).status.success());
-    let published = r.published().unwrap();
-    // The recorded snapshot leaves the work branch.
-    sh(&r.dir, &format!("git checkout -q -B main {}", r.base));
-    fs::write(r.dir.join("later.txt"), "later").unwrap();
-    sh(&r.dir, "git add -A && git commit -q -m later");
-    let out = r.squash(&["--messages", &file]);
-    assert!(!out.status.success(), "{}", text(&out));
-    assert_eq!(r.published(), Some(published));
-}
-
-#[test]
-fn test_a_published_ref_checked_out_in_a_worktree_is_refused_and_left_unmoved() {
-    let r = Repo::new();
-    sh(&r.dir, "git branch shelf origin/main");
-    let tree = r.dir.join("../shelf-tree");
-    sh(
-        &r.dir,
-        &format!("git worktree add -q {} shelf", tree.display()),
+    let dir = lock_file(&r.dir, &r.config.join("state"));
+    fs::create_dir_all(&dir).unwrap();
+    let held = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(dir.join("lock"))
+        .unwrap();
+    // SAFETY: flock on a descriptor this test owns.
+    assert_eq!(
+        unsafe { libc::flock(held.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+        0
     );
     let file = r.messages("Fire the first bowls\nGlaze the platters\n");
-    let out = r.squash(&["--messages", &file]);
-    assert!(!out.status.success(), "{}", text(&out));
-    assert!(text(&out).contains("shelf-tree"), "{}", text(&out));
-    assert_eq!(r.published(), Some(r.base.clone()));
+    let mut squash = common::docket_command();
+    squash
+        .args(["-p", "acme/kiln", "squash", "--messages", &file])
+        .current_dir(&r.dir)
+        .env("XDG_CONFIG_HOME", &r.config)
+        .env("DOCKET_SERVER", format!("http://{}", r.server.addr))
+        .env("DOCKET_KEY", "key-owner")
+        .env("USER", "nobody-in-particular")
+        .env("HOME", r.config.parent().unwrap())
+        .env("DOCKET_PROJECT", "acme/kiln")
+        .env("DOCKET_JOB_STATE", r.config.join("state"))
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let mut child = squash.spawn().unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while !dir.join("squash").exists() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the squash never asked for the lock"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    assert!(child.try_wait().unwrap().is_none(), "the squash waits");
+    assert!(r.untouched());
+    drop(held);
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success(), "{}", text(&out));
+    assert_eq!(r.chain().len(), 2);
+    assert!(!dir.join("squash").exists());
 }
 
 #[test]
-fn test_a_published_ref_equal_to_its_remote_with_no_publication_is_built_on() {
+fn test_the_pre_push_check_refuses_an_unsquashed_landing_on_the_work_branch_until_the_squash() {
     let r = Repo::new();
-    sh(&r.dir, "git branch shelf origin/main");
+    let check =
+        |reference: &str| r.squash(&["--pushed", reference, "--range", "origin/main..main"]);
+    let refused = check("refs/heads/main");
+    assert!(!refused.status.success(), "{}", text(&refused));
+    assert!(
+        text(&refused).contains("docket squash"),
+        "{}",
+        text(&refused)
+    );
+    assert!(check("refs/heads/elsewhere").status.success());
     let file = r.messages("Fire the first bowls\nGlaze the platters\n");
-    let out = r.squash(&["--messages", &file]);
+    assert!(r.squash(&["--messages", &file]).status.success());
+    let allowed = check("refs/heads/main");
+    assert!(allowed.status.success(), "{}", text(&allowed));
+}
+
+#[test]
+fn test_a_work_branch_apart_from_the_remote_is_squashed_onto_it_and_the_remote_branch_follows() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("kiln");
+    let config = tmp.path().join("config");
+    fs::create_dir_all(&dir).unwrap();
+    fs::create_dir_all(config.join("docket")).unwrap();
+    sh(&dir, "git init -q -b main");
+    sh(&dir, "git config user.name 'Kiln Keeper'");
+    sh(&dir, "git config user.email keeper@example.com");
+    fs::write(dir.join("README"), "kiln").unwrap();
+    sh(&dir, "git add -A && git commit -q -m start");
+    sh(&dir, "git checkout -q -b land");
+    let mut snapshots = Vec::new();
+    for (n, at) in [
+        ("t1", "2026-02-01T10:00:00+00:00"),
+        ("t2", "2026-02-02T10:00:00+00:00"),
+        ("t3", "2026-02-03T10:00:00+00:00"),
+    ] {
+        fs::write(dir.join(format!("{n}.txt")), n).unwrap();
+        sh(
+            &dir,
+            &format!("git add -A && GIT_COMMITTER_DATE={at} git commit -q -m 'land {n}'"),
+        );
+        snapshots.push(sh(&dir, "git rev-parse HEAD"));
+    }
+    // The old setup's publication: main carries the first landing's tree as a commit of its own.
+    let published = sh(
+        &dir,
+        &format!(
+            "git commit-tree {}^{{tree}} -p main -m 'Stack the firewood'",
+            snapshots[0]
+        ),
+    );
+    sh(&dir, &format!("git update-ref refs/heads/main {published}"));
+    sh(
+        &dir,
+        &format!("git update-ref refs/remotes/origin/main {published}"),
+    );
+    let seed = format!(
+        r#"
+INSERT INTO projects (slug, skills, integration_ref, created_at, updated_at) VALUES
+  ('acme/kiln', '{{"owner":"Ada Lovelace","publish":"main origin/main"}}', 'land', 'c', 'u');
+INSERT INTO areas (id, project, name, description, position, priority) VALUES (1, 'acme/kiln', 'firing', '', 1, NULL);
+INSERT INTO items (rid, project, key, num, title, state, body, type, opened_at, updated_at, resolution, parent_rid, area_id) VALUES
+  (1, 'acme/kiln', 'A', 1, 'Fire the first bowls', 'done', '', 'plan', 'o', 'u', 'fired', NULL, 1),
+  (2, 'acme/kiln', 'T', 1, 'Stack the firewood', 'done', '', 'task', 'o', 'u', '{} stacked', 1, 1),
+  (3, 'acme/kiln', 'T', 2, 'Mix the slip', 'done', '', 'task', 'o', 'u', '{} mixed', 1, 1),
+  (4, 'acme/kiln', 'T', 3, 'Light the burner', 'done', '', 'task', 'o', 'u', '{} lit', 1, 1);
+INSERT INTO publications (project, published_sha, work_sha, created_at) VALUES
+  ('acme/kiln', '{published}', '{}', '2026-02-01T11:00:00Z');
+"#,
+        &snapshots[0][..10],
+        &snapshots[1][..10],
+        &snapshots[2][..10],
+        snapshots[0],
+    );
+    let server = serve(
+        Box::leak(seed.into_boxed_str()),
+        "alpha owner key-owner\nbeta agent key-agent",
+    );
+    let file = messages(&dir, "Fire the first bowls\n");
+    let out = squash(&dir, &config, &server, &["--messages", &file]);
     assert!(out.status.success(), "{}", text(&out));
-    assert_ne!(r.published(), Some(r.base.clone()));
-    assert_eq!(sh(&r.dir, "git rev-list --count origin/main..shelf"), "2");
+    let landed = chain(&dir, "land");
+    assert_eq!(landed.len(), 1, "{landed:?}");
+    assert_eq!(
+        sh(&dir, &format!("git rev-parse {}^", landed[0])),
+        published
+    );
+    assert_eq!(
+        sh(&dir, &format!("git rev-parse {}^{{tree}}", landed[0])),
+        sh(&dir, &format!("git rev-parse {}^{{tree}}", snapshots[2]))
+    );
+    assert_eq!(sh(&dir, "git rev-parse main"), landed[0], "main follows");
+    assert!(
+        text(&out).contains("docket skills set work main"),
+        "{}",
+        text(&out)
+    );
+    assert!(
+        text(&out).contains("git push origin land:main"),
+        "{}",
+        text(&out)
+    );
 }
 
 /// A work branch whose two landings each move a submodule, named in the project's repos, to a
@@ -432,20 +616,20 @@ impl Nested {
             format!(
                 "INSERT INTO items (rid, project, key, num, title, state, body, type, opened_at, updated_at, resolution, parent_rid, area_id) VALUES
   (5, 'acme/kiln', 'A', 3, 'Cool the oven', 'done', '', 'plan', 'o', 'u', 'cooled', NULL, 1),
-  (6, 'acme/kiln', 'T', 3, 'Open the vents', 'done', '', 'task', 'o', 'u', 'opened at {close}', 5, 1);"
+  (6, 'acme/kiln', 'T', 3, 'Open the vents', 'done', '', 'task', 'o', 'u', '{close} opened', 5, 1);"
             )
         });
         let seed = format!(
             r#"
 INSERT INTO projects (slug, skills, integration_ref, repos, created_at, updated_at) VALUES
   ('acme/kiln',
-   '{{"owner":"Ada Lovelace","publish":"shelf origin/main"}}', 'main', '[".", "{GLAZE}"]', 'c', 'u');
+   '{{"owner":"Ada Lovelace","publish":"origin/main"}}', 'main', '[".", "{GLAZE}"]', 'c', 'u');
 INSERT INTO areas (id, project, name, description, position, priority) VALUES (1, 'acme/kiln', 'firing', '', 1, NULL);
 INSERT INTO items (rid, project, key, num, title, state, body, type, opened_at, updated_at, resolution, parent_rid, area_id) VALUES
   (1, 'acme/kiln', 'A', 1, 'Fire the first bowls', 'done', '', 'plan', 'o', 'u', 'fired', NULL, 1),
   (2, 'acme/kiln', 'A', 2, 'Glaze the platters', 'done', '', 'plan', 'o', 'u', 'glazed', NULL, 1),
-  (3, 'acme/kiln', 'T', 1, 'Stack the firewood', 'done', '', 'task', 'o', 'u', 'stacked at {}', 1, 1),
-  (4, 'acme/kiln', 'T', 2, 'Mix the slip', 'done', '', 'task', 'o', 'u', 'mixed at {}', 2, 1);
+  (3, 'acme/kiln', 'T', 1, 'Stack the firewood', 'done', '', 'task', 'o', 'u', '{} stacked', 1, 1),
+  (4, 'acme/kiln', 'T', 2, 'Mix the slip', 'done', '', 'task', 'o', 'u', '{} mixed', 2, 1);
 {cooled}
 "#,
             closes[0], closes[1]
@@ -470,47 +654,55 @@ INSERT INTO items (rid, project, key, num, title, state, body, type, opened_at, 
 }
 
 #[test]
-fn test_each_published_tree_pins_the_published_submodule_commit_of_its_snapshots_pin() {
+fn test_each_squashed_commit_pins_the_submodules_squashed_commit_and_its_push_goes_first() {
     let r = Nested::new(false);
     let file = messages(&r.dir, "Fire the first bowls\nGlaze the platters\n");
     let out = r.squash(&["--messages", &file]);
     assert!(out.status.success(), "{}", text(&out));
 
-    let inner = published(&r.glaze).expect("the submodule's published ref is written");
-    let inner_chain = sh(&r.glaze, "git rev-list --reverse origin/main..shelf");
-    let inner_chain: Vec<&str> = inner_chain.lines().collect();
-    assert_eq!(inner_chain.len(), 2);
-    assert_eq!(inner_chain[1], inner);
+    let inner_chain = chain(&r.glaze, "main");
+    assert_eq!(
+        inner_chain.len(),
+        2,
+        "the submodule's branch is squashed in place"
+    );
     for (commit, pin) in inner_chain.iter().zip(&r.pins) {
         assert_eq!(
             sh(&r.glaze, &format!("git rev-parse {commit}^{{tree}}")),
             sh(&r.glaze, &format!("git rev-parse {pin}^{{tree}}"))
         );
     }
+    assert_eq!(
+        sh(
+            &r.glaze,
+            &format!("git log -1 --format=%s {}", inner_chain[1])
+        ),
+        "Glaze the platters"
+    );
 
-    let chain = sh(&r.dir, "git rev-list --reverse origin/main..shelf");
-    let chain: Vec<&str> = chain.lines().collect();
-    assert_eq!(chain.len(), 2);
-    for (commit, want) in chain.iter().zip(&inner_chain) {
-        let link = sh(&r.dir, &format!("git rev-parse {commit}:{GLAZE}"));
-        assert_eq!(&link, want);
+    let outer = chain(&r.dir, "main");
+    assert_eq!(outer.len(), 2);
+    for (commit, want) in outer.iter().zip(&inner_chain) {
         assert_eq!(
-            sh(&r.dir, &format!("git ls-tree {commit} README")),
-            sh(&r.dir, "git ls-tree main README")
+            &sh(&r.dir, &format!("git rev-parse {commit}:{GLAZE}")),
+            want
         );
     }
-    // The work branch still pins the submodule's own work commits.
     assert_eq!(
-        sh(&r.dir, &format!("git rev-parse main:{GLAZE}")),
-        r.pins[1]
+        sh(&r.dir, "git status --porcelain"),
+        "",
+        "the checkout is left clean"
     );
-    assert!(
-        text(&out).contains("git push origin shelf:main"),
-        "{}",
-        text(&out)
-    );
+    let said = text(&out);
+    let inner = said
+        .find(&format!("git -C {GLAZE} push origin main:main"))
+        .unwrap_or_else(|| panic!("{said}"));
+    let parent = said
+        .find("git push origin main:main")
+        .unwrap_or_else(|| panic!("{said}"));
+    assert!(inner < parent, "{said}");
 
-    // A later landing that leaves the submodule alone pins its already published commit.
+    // A later landing that leaves the submodule alone pins its already squashed commit.
     sh(&r.dir, "git checkout -q -b t9 main");
     fs::write(r.dir.join("README"), "fired twice").unwrap();
     sh(
@@ -521,13 +713,18 @@ fn test_each_published_tree_pins_the_published_submodule_commit_of_its_snapshots
     let file = messages(&r.dir, "Note the firing\n");
     let out = r.squash(&["--messages", &file]);
     assert!(out.status.success(), "{}", text(&out));
-    assert_eq!(published(&r.glaze).as_deref(), Some(inner.as_str()));
-    assert_eq!(sh(&r.dir, &format!("git rev-parse shelf:{GLAZE}")), inner);
+    assert_eq!(chain(&r.glaze, "main"), inner_chain);
+    assert_eq!(
+        sh(&r.dir, &format!("git rev-parse main:{GLAZE}")),
+        inner_chain[1]
+    );
 }
 
 #[test]
-fn test_a_snapshot_pinning_a_submodule_commit_with_no_published_counterpart_is_refused() {
+fn test_a_snapshot_pinning_a_submodule_commit_this_checkout_lacks_is_refused() {
     let r = Nested::new(true);
+    let tip = sh(&r.dir, "git rev-parse main");
+    let inner_tip = sh(&r.glaze, "git rev-parse main");
     let file = messages(
         &r.dir,
         "Fire the first bowls\nGlaze the platters\nCool the oven\n",
@@ -539,8 +736,8 @@ fn test_a_snapshot_pinning_a_submodule_commit_with_no_published_counterpart_is_r
         "{}",
         text(&out)
     );
-    assert_eq!(published(&r.dir), None);
-    assert_eq!(published(&r.glaze), None);
+    assert_eq!(sh(&r.dir, "git rev-parse main"), tip);
+    assert_eq!(sh(&r.glaze, "git rev-parse main"), inner_tip);
 }
 
 /// Runs any `docket` verb in the checkout against the test server.
@@ -576,30 +773,27 @@ fn test_next_offers_a_squash_while_a_closed_plan_is_unpublished_and_stops_after_
 }
 
 #[test]
-fn test_show_names_the_publication_whose_snapshot_first_holds_the_close_sha() {
+fn test_show_names_the_publication_holding_the_moved_close_sha() {
     let r = Repo::new();
     let file = r.messages("Fire the first bowls\nGlaze the platters\n");
     assert!(r.squash(&["--messages", &file]).status.success());
-    let commits = sh(&r.dir, "git rev-list --reverse refs/heads/shelf");
-    let commits: Vec<&str> = commits.lines().collect();
-    let (first, second) = (commits[commits.len() - 2], commits[commits.len() - 1]);
-    assert!(docket(&r, &["show", "T1"]).contains(&format!("published: {first}")));
-    assert!(docket(&r, &["show", "T4"]).contains(&format!("published: {second}")));
+    let commits = r.chain();
+    assert!(docket(&r, &["show", "T1"]).contains(&format!("published: {}", commits[0])));
+    assert!(docket(&r, &["show", "T4"]).contains(&format!("published: {}", commits[1])));
 }
 
 #[test]
-fn test_an_unpushed_publication_is_an_act_ask_until_the_remote_ref_holds_it() {
+fn test_an_unpushed_squash_is_an_act_ask_until_the_remote_ref_holds_it() {
     let r = Repo::new();
     let file = r.messages("Fire the first bowls\nGlaze the platters\n");
     assert!(r.squash(&["--messages", &file]).status.success());
     let todo = docket(&r, &["todo"]);
     assert!(todo.contains("An action from your machine:"), "{todo}");
-    assert!(todo.contains("Push shelf to origin/main"), "{todo}");
-    let tip = r.published().unwrap();
-    sh(
-        &r.dir,
-        &format!("git update-ref refs/remotes/origin/main {tip}"),
+    assert!(
+        todo.contains(&format!("Push {} to {}", "main", "origin/main")),
+        "{todo}"
     );
+    sh(&r.dir, "git update-ref refs/remotes/origin/main main");
     assert!(docket(&r, &["todo"]).contains("Nothing waiting on you."));
 }
 
@@ -610,29 +804,27 @@ fn test_the_push_ask_names_each_submodule_push_first_and_stays_open_until_all_ar
     let out = r.squash(&["--messages", &file]);
     assert!(out.status.success(), "{}", text(&out));
     let todo = docket_in(&r.dir, &r.config, &r.server, &["todo"]);
-    assert!(todo.contains("Push shelf to origin/main"), "{todo}");
+    assert!(
+        todo.contains(&format!("Push {} to {}", "main", "origin/main")),
+        "{todo}"
+    );
     let todo = docket_in(&r.dir, &r.config, &r.server, &["show", "T3"]);
     let inner = todo
-        .find(&format!("git -C {GLAZE} push origin shelf:main"))
+        .find(&format!("git -C {GLAZE} push origin main:main"))
         .unwrap_or_else(|| panic!("{todo}"));
     let parent = todo
-        .find("git push origin shelf:main")
+        .find("git push origin main:main")
         .unwrap_or_else(|| panic!("{todo}"));
     assert!(inner < parent, "{todo}");
 
-    let tip = published(&r.dir).unwrap();
-    sh(
-        &r.dir,
-        &format!("git update-ref refs/remotes/origin/main {tip}"),
-    );
+    sh(&r.dir, "git update-ref refs/remotes/origin/main main");
     let todo = docket_in(&r.dir, &r.config, &r.server, &["todo"]);
-    assert!(todo.contains("Push shelf to origin/main"), "{todo}");
-
-    let tip = published(&r.glaze).unwrap();
-    sh(
-        &r.glaze,
-        &format!("git update-ref refs/remotes/origin/main {tip}"),
+    assert!(
+        todo.contains(&format!("Push {} to {}", "main", "origin/main")),
+        "{todo}"
     );
+
+    sh(&r.glaze, "git update-ref refs/remotes/origin/main main");
     let todo = docket_in(&r.dir, &r.config, &r.server, &["todo"]);
     assert!(todo.contains("Nothing waiting on you."), "{todo}");
 }

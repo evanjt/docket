@@ -449,11 +449,13 @@ fn text_of(path: &Path) -> Option<String> {
     String::from_utf8(bytes).ok()
 }
 
-/// The pre-push hook: every commit a push adds, its message and its changes, then the tree.
+/// The pre-push hook: a push of the work branch adds only commits a squash wrote, and every commit
+/// a push adds is checked, its message and its changes, then the tree.
 const PRE_PUSH: &str = "z=0000000000000000000000000000000000000000
 while read -r local_ref local remote_ref remote; do
   [ \"$local\" = \"$z\" ] && continue
   if [ \"$remote\" = \"$z\" ]; then range=\"$local --not --remotes\"; else range=\"$remote..$local\"; fi
+  docket squash --pushed \"$local_ref\" --range \"$range\" || exit 1
   docket private check --range \"$range\" || exit 1
 done
 exec docket private check

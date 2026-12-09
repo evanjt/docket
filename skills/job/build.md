@@ -22,6 +22,16 @@ caller and copy), and fix the listed items through it. Run the project's gates. 
 worktree and never commit: the lead takes your change and commits it on its own machine, the only
 place a commit is made. Never `git stash`, never rebase, never touch another worktree.
 
+The branch you started from may be squashed in place while you work. Your change is taken from the
+commit you started on and lands as one commit on the head as it then stands, so never merge the work
+branch into yours to catch up.
+
+Your DONE does not stand on its own. Once you report it, your change is carried onto the newest
+head of the branch it will land on and gated there with the project's `gate` fact. A failing gate
+or a conflict with that head comes back to this same session, with what failed: fix it in this
+worktree, run the gate again, and report again. A DONE whose worktree holds a change must carry a
+MESSAGE line, or it comes back asking for one.
+
 A job that adds a database migration names it from the time it starts, to the second (`mYYYYMMDD_HHMMSS_name`), so
 parallel jobs never pick the same name.
 

@@ -87,8 +87,10 @@ Each row carries the role it is taken in. A `Halt:` line above the rows means th
 last three ended attempts all failed: dispatch nothing more and stop after the
 running jobs. A `Stall:` line means a slot is free and an item is ready, or a build waits
 to land with no gate run: dispatch or `docket land` it in this pass. A `Red:` line
-means the work branch's head fails the gate on its own on the paths it names, so
-every build touching them fails until it is fixed: `land` queues those builds
+means the work branch's head fails the gate on its own on the paths it names, or
+fails the canary (the `canary` fact, the whole suite run on the head after each
+landed batch, shown in `docket jobs` as a `canary` row), so every build touching
+them fails until it is fixed: `land` queues those builds
 again without sending them back and gates one at a time. Dispatch the item it
 names at once, ahead of everything, and land it first:
 
@@ -272,10 +274,13 @@ nothing more and stop after the running jobs.
 
 ### 5. Publish
 
-Whenever `docket next` or `docket published` offers a squash, publish it in the same pass
-through the squash skill's steps: `docket squash` shows the groups, you write one line each in
+Whenever `docket next` offers a squash, run it in the same pass through the squash skill's
+steps, whatever is claimed or queued: `docket squash` shows the groups, you write one line each in
 the project's commit style, check them with `docket private check`, and write them with
-`docket squash --messages FILE`. Name the push command for the owner; never run it.
+`docket squash --messages FILE`. It rewrites the work branch in place above the remote ref, waits
+for a running gate batch to end, and starts the gate run again for the builds that waited; a build
+dispatched before it lands on the squashed head as one commit. Name the push command it prints for
+the owner; never run it.
 
 ### 6. Again
 
@@ -299,9 +304,8 @@ another session.
   build is collected in the same pass and lands in the next gate run, or is
   given back with its reason; it is never held for another reason.
 - Never push. Never `--force` a claim, and never unclaim one you did not make.
-- Never rewrite the work ref, never move the published ref by hand, never push. Publishing is
-  the squash skill's steps through `docket squash`, which leaves the work ref alone and may run
-  while items are claimed.
+- Never rewrite or move the work branch by hand, never push. The only rewrite is
+  `docket squash`, through the squash skill's steps, and it may run while items are claimed.
 - Never kill a running job unless it outruns `job_timeout` minutes: `docket
   job kill NAME` on its machine, then as FAILED.
 - A question is never yours to answer: it waits for the owner.

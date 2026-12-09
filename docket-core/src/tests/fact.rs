@@ -472,42 +472,52 @@ fn test_an_audit_skips_the_runner_with_the_most_assignments_under_the_plan() {
 }
 
 #[test]
-fn test_publish_names_the_published_ref_and_the_remote_ref_it_is_pushed_to() {
+fn test_publish_names_only_the_remote_ref_the_work_branch_is_pushed_to() {
     let meaning = meaning("publish").unwrap();
-    assert!(meaning.contains("main origin/main"), "{meaning}");
+    assert!(meaning.contains("origin/main"), "{meaning}");
     assert!(meaning.contains("unset"), "{meaning}");
     assert_eq!(
-        publish_of("published origin/main"),
+        publish_of("origin/main"),
         Ok(Publish {
-            local: "published".into(),
             remote: "origin/main".into(),
         })
     );
     assert_eq!(
-        publish(&skills(&[("publish", "out/clean  upstream/trunk")])),
+        publish(&skills(&[("publish", " upstream/trunk ")])),
         Some(Publish {
-            local: "out/clean".into(),
             remote: "upstream/trunk".into(),
         })
     );
     assert_eq!(publish(&skills(&[])), None);
     assert_eq!(publish(&skills(&[("publish", "")])), None);
+    let p = publish_of("upstream/release/one").unwrap();
+    assert_eq!((p.name(), p.branch()), ("upstream", "release/one"));
 }
 
 #[test]
-fn test_check_refuses_a_publish_that_does_not_name_two_refs() {
+fn test_the_old_two_word_publish_still_reads_its_first_word_ignored() {
+    assert_eq!(
+        publish(&skills(&[("publish", "out/clean  upstream/trunk")])),
+        Some(Publish {
+            remote: "upstream/trunk".into(),
+        })
+    );
     assert!(check("publish", "published origin/main").is_ok());
+}
+
+#[test]
+fn test_check_refuses_a_publish_that_does_not_name_a_remote_ref() {
+    assert!(check("publish", "origin/main").is_ok());
     assert!(check("publish", "").is_ok());
     for bad in [
-        "published",
+        "origin",
         "published origin",
-        "published origin/",
-        "published /main",
+        "origin/",
+        "/main",
         "a b/c d",
-        "-x origin/main",
-        "pub..lished origin/main",
-        "published origin/ma:in",
-        "published.lock origin/main",
+        "-x/main",
+        "origin/ma:in",
+        "origin/main.lock",
     ] {
         let why = refusal(check("publish", bad));
         assert!(why.starts_with("publish: "), "{bad}: {why}");
@@ -554,4 +564,11 @@ fn test_the_gate_is_a_command_with_no_default() {
     assert!(meaning("gate").is_some_and(|m| m.contains("exit 0")));
     assert_eq!(value(&skills(&[]), "gate"), Value::Unset);
     assert_eq!(check("gate", "make check"), Ok(()));
+}
+
+#[test]
+fn test_canary_is_a_fact_with_no_default() {
+    assert!(meaning("canary").is_some());
+    assert_eq!(effective(&skills(&[]), "canary"), None);
+    assert!(check("canary", "cargo test --workspace").is_ok());
 }

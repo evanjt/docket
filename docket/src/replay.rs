@@ -182,11 +182,19 @@ pub fn advance(pins: &[Pinned], work: &str) -> Vec<String> {
     kept
 }
 
+/// A submodule's branch, which landings move and a squash rewrites: the branch its checkout is on,
+/// else the one named `work`.
+#[must_use]
+pub fn branch_in(dir: &Path, work: &str) -> Option<String> {
+    git(dir, &["symbolic-ref", "--quiet", "--short", "HEAD"])
+        .ok()
+        .filter(|b| !b.is_empty())
+        .or_else(|| commit_of(dir, &format!("refs/heads/{work}")).map(|_| work.to_string()))
+}
+
 fn put_on_branch(dir: &Path, sha: &str, work: &str) -> Result<(), String> {
     let on = git(dir, &["symbolic-ref", "--quiet", "--short", "HEAD"]).ok();
-    let branch = on
-        .clone()
-        .or_else(|| commit_of(dir, &format!("refs/heads/{work}")).map(|_| work.to_string()))
+    let branch = branch_in(dir, work)
         .ok_or("its repository is on no branch and has none named like the work branch")?;
     let reference = format!("refs/heads/{branch}");
     let at = commit_of(dir, &reference).ok_or_else(|| format!("no branch {branch}"))?;
@@ -409,7 +417,7 @@ fn throwaway(dir: &Path, tree: &str, parent: &str, message: &str) -> Result<Stri
 
 /// The three-way merge of `ours` and `theirs` over `base`, in no worktree: the tree it writes and
 /// the files it conflicts in, none when it is clean.
-fn merge_tree(
+pub(crate) fn merge_tree(
     dir: &Path,
     base: &str,
     ours: &str,

@@ -588,8 +588,8 @@ pub enum Cmd {
     /// rebuild the search rows and citation links from every item's body
     #[command(hide = true)]
     Reindex,
-    /// build the published ref from the work ref's landings: print each proposed commit, or with
-    /// --messages write them; never touches the work ref and never pushes
+    /// rewrite the work branch's landings above the publish fact's remote ref into grouped commits
+    /// in place: print each proposed commit, or with --messages write them; never pushes
     Squash {
         /// one commit message per proposed commit, a line each, oldest first
         #[arg(long, value_name = "FILE")]
@@ -597,6 +597,13 @@ pub enum Cmd {
         /// merge adjacent proposed commits until at most this many remain
         #[arg(long, value_name = "N")]
         cap: Option<usize>,
+        /// the pre-push hook's check: refuse a push of this local ref, the work branch, that adds
+        /// a commit no squash wrote
+        #[arg(long, value_name = "REF", requires = "range", hide = true)]
+        pushed: Option<String>,
+        /// the commits the push adds, as a git range
+        #[arg(long, value_name = "RANGE", allow_hyphen_values = true, hide = true)]
+        range: Option<String>,
     },
     /// citations that no longer resolve
     Stale {
@@ -753,6 +760,9 @@ pub enum Cmd {
         /// be the gate run, on this work branch, as docket land starts it
         #[arg(long, hide = true, value_name = "BRANCH")]
         run: Option<String>,
+        /// be the canary run, on this work branch, as docket land starts it
+        #[arg(long, hide = true, value_name = "BRANCH", conflicts_with = "run")]
+        canary: Option<String>,
         /// put this build at the front of the queue, ahead of every priority, queuing it when it
         /// is not: the fix for a red head
         #[arg(long, value_name = "ID", conflicts_with_all = ["ids", "back", "log"])]
@@ -944,6 +954,10 @@ pub enum JobCmd {
     /// post a finished job's end to the server, from the job's own directory; its wrapper runs it
     #[command(hide = true)]
     Report { dir: std::path::PathBuf },
+    /// gate a build's change on the newest head before its report stands, resuming its session on
+    /// a failure; its wrapper runs it once the session ends
+    #[command(hide = true)]
+    Settle { dir: std::path::PathBuf },
     /// the last lines of a job's event stream
     Log {
         job: String,

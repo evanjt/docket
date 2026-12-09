@@ -100,6 +100,7 @@ pub fn job(flags: &Flags, what: &JobCmd) -> Result<i32> {
             Ok(0)
         }
         JobCmd::Report { dir } => report(dir),
+        JobCmd::Settle { dir } => settle(dir),
         JobCmd::Kill { job: name } => {
             let dir = job::find(&root, name, flags.project.as_deref()).map_err(Fail::refused)?;
             job::kill(&dir).map_err(Fail::refused)?;
@@ -295,6 +296,44 @@ fn report(dir: &std::path::Path) -> Result<i32> {
     Ok(0)
 }
 
+/// `docket job settle DIR`: the build in `dir` gated on the newest head before its report stands,
+/// with the `gate`, `job_gate_tries`, `work` and `job_timeout` facts of its project. A project with
+/// no gate fact settles nothing.
+fn settle(dir: &std::path::Path) -> Result<i32> {
+    let Some(meta) = job::meta(dir) else {
+        return Err(Fail::refused(format!("{}: no job here", dir.display())));
+    };
+    if meta.role != "build" {
+        return Ok(0);
+    }
+    let ctx = Ctx::new(false, Some(meta.project.clone()), Some(meta.branch.clone()))?;
+    let facts = ctx.api.facts(&meta.project)?;
+    let skills = docket_core::fact::merged(&facts.skills, &facts.owner);
+    let Some(gate) = docket_core::fact::effective(&skills, "gate") else {
+        return Ok(0);
+    };
+    let minutes = meta.minutes.unwrap_or_else(|| {
+        docket_core::fact::effective(&skills, "job_timeout")
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(job::BUDGET)
+    });
+    let work = docket_core::fact::effective(&skills, "work").filter(|w| !w.is_empty());
+    let program = job::program(&meta.runner);
+    let plan = crate::settle::Plan {
+        gate: &gate,
+        tries: docket_core::fact::job_gate_tries(&skills),
+        work: work.as_deref(),
+        deadline: meta.started + minutes.saturating_mul(60),
+        program: &program,
+        env: Vec::new(),
+    };
+    let decided = crate::settle::settle(dir, &plan).map_err(Fail::refused)?;
+    if let Some(d) = decided {
+        println!("{} after {} resumes", d.report, d.resumes);
+    }
+    Ok(0)
+}
+
 /// One job as a line: name, state, item, runner and model, minutes, tokens and report.
 #[must_use]
 pub fn line(r: &Row) -> String {
@@ -302,7 +341,11 @@ pub fn line(r: &Row) -> String {
     format!(
         "{:<24} {:<8} {:<6} {:<7} {:<6} {:<22} {:>4}m {:>10}  {}",
         r.name,
-        r.state.word(),
+        if r.settling {
+            "settling"
+        } else {
+            r.state.word()
+        },
         r.id,
         r.role,
         r.runner,

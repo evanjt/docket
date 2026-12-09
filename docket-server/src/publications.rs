@@ -9,6 +9,7 @@ use sea_orm::{ConnectionTrait, DatabaseConnection, FromQueryResult};
 
 use docket_core::api::{PublicationRequest, Publications};
 use docket_core::publication::{Publication, check_sha};
+use docket_core::remap::Map;
 use docket_core::word::ItemType;
 
 use crate::auth::Caller;
@@ -72,7 +73,8 @@ pub async fn read(
 }
 
 /// One publication recorded; the project's publications as they stand after, newest first. Any
-/// key may record one.
+/// key may record one. Each done or dropped item whose resolution leads with a commit the
+/// publication replaces is moved onto the published commit: the squash rewrote that commit into it.
 ///
 /// # Errors
 /// 404 for an unknown project or plan, 409 for a sha that is not a full one, an item that is no
@@ -84,8 +86,11 @@ pub async fn record(
 ) -> Result<Json<Publications>, Failure> {
     check_sha("published", &req.published)?;
     check_sha("work", &req.work)?;
+    for old in &req.replaces {
+        check_sha("replaced", old)?;
+    }
     let slug = req.common.project.clone();
-    let tx = Tx::begin(&db, &caller.host).await?;
+    let mut tx = Tx::begin(&db, &caller.host).await?;
     tx.project(&slug).await?;
     let recorded: Option<i64> = scalar(
         &tx.conn,
@@ -116,7 +121,7 @@ pub async fn record(
         RECORD,
         vec![
             slug.clone().into(),
-            req.published.into(),
+            req.published.clone().into(),
             req.work.into(),
             tx.now.clone().into(),
         ],
@@ -126,6 +131,12 @@ pub async fn record(
     for rid in rids {
         tx.execute(COVERS, vec![id.into(), rid.into()]).await?;
     }
+    let onto: Vec<(String, String)> = req
+        .replaces
+        .iter()
+        .map(|old| (old.clone(), req.published.clone()))
+        .collect();
+    crate::verbs::remap::apply(&mut tx, &slug, &Map::from_pairs(&onto), false).await?;
     let out = listed(&tx.conn, &slug).await?;
     tx.commit().await?;
     Ok(Json(out))

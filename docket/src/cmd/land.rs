@@ -55,6 +55,8 @@ pub struct Ask<'a> {
     pub log: Option<&'a str>,
     /// Run the gate loop itself on this work branch, as `docket land` starts it.
     pub run: Option<&'a str>,
+    /// Run the canary loop itself on this work branch, as a landing starts it.
+    pub canary: Option<&'a str>,
     /// The build put at the front of the queue, queued first when it is not.
     pub first: Option<&'a str>,
 }
@@ -72,6 +74,9 @@ pub fn land(ctx: &mut Ctx, ask: &Ask) -> Result<i32> {
     }
     if let Some(work) = ask.run {
         return lander(ctx, &slug, &here, work);
+    }
+    if let Some(work) = ask.canary {
+        return canary_loop(ctx, &slug, &here, work);
     }
     gate_of(ctx, &slug)?;
     let (queued, refused) = match (ask.back, ask.first) {
@@ -239,6 +244,20 @@ impl Here {
     fn logs(&self) -> PathBuf {
         self.dir.join("logs")
     }
+
+    /// The directory of this checkout's canary run, beside its gate run's.
+    fn canary(&self) -> PathBuf {
+        sibling_canary(&self.dir)
+    }
+}
+
+/// The canary run's directory for a gate run's: `.canary-` for `.land-`, the same checkout name.
+fn sibling_canary(gate_dir: &Path) -> PathBuf {
+    let name = gate_dir
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    gate_dir.with_file_name(name.replacen(".land-", ".canary-", 1))
 }
 
 /// The main worktree of the repository `dir` is in, which a linked worktree shares: the checkout
@@ -496,6 +515,26 @@ fn keep_running(slug: &str, here: &Here, work: &str) -> Result<bool> {
     Ok(true)
 }
 
+/// A canary run started in the background unless one already holds this checkout's canary lock.
+fn keep_canary_running(slug: &str, here: &Here, work: &str) -> Result<bool> {
+    let dir = here.canary();
+    if lock(&dir)?.is_none() {
+        return Ok(false);
+    }
+    let exe = std::env::current_exe()
+        .map_err(|e| Fail::refused(format!("docket land: the running docket: {e}")))?;
+    for file in ["exit", "pid", "pgid", "stderr", "events.jsonl"] {
+        let _ = fs::remove_file(dir.join(file));
+    }
+    let argv: Vec<String> = ["-p", slug, "land", "--canary", work]
+        .iter()
+        .map(|w| (*w).to_string())
+        .collect();
+    job::detach(&dir, &here.repo, &exe.display().to_string(), &argv)
+        .map_err(|e| Fail::refused(format!("docket land: cannot start the canary run: {e}")))?;
+    Ok(true)
+}
+
 /// This checkout's gate run lock, taken; `None` while another process holds it. Released when the
 /// file is closed, so a gate run that dies leaves it free.
 fn lock(dir: &Path) -> Result<Option<fs::File>> {
@@ -511,6 +550,106 @@ fn lock(dir: &Path) -> Result<Option<fs::File>> {
     // SAFETY: flock on a descriptor this function owns, which nothing else closes.
     let taken = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0;
     Ok(taken.then_some(file))
+}
+
+/// The file a squash writes into a checkout's gate run directory, holding its process id, while
+/// it waits for the lock or holds it: a gate run stops between batches when it is there.
+const SQUASH: &str = "squash";
+
+/// Whether a live squash waits for this checkout's lock. A marker whose process is gone is removed.
+fn squash_waits(dir: &Path) -> bool {
+    let marker = dir.join(SQUASH);
+    let Ok(text) = fs::read_to_string(&marker) else {
+        return false;
+    };
+    let alive = text.trim().parse::<libc::pid_t>().is_ok_and(|pid| {
+        // SAFETY: signal 0 sends nothing; it only asks whether the process exists.
+        let sent = unsafe { libc::kill(pid, 0) } == 0;
+        sent || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+    });
+    if !alive {
+        let _ = fs::remove_file(&marker);
+    }
+    alive
+}
+
+/// A squash's hold on a checkout's gate run lock; dropping it removes the marker and frees the lock.
+pub struct Squashing {
+    marker: PathBuf,
+    file: Option<fs::File>,
+}
+
+impl Drop for Squashing {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.marker);
+        drop(self.file.take());
+    }
+}
+
+/// This checkout's gate run lock taken for a squash: a running gate run is asked to stop after its
+/// batch and waited for, and queued builds wait until the hold is dropped.
+///
+/// # Errors
+/// Outside a checkout, or the gate run directory cannot be written.
+pub fn hold_for_squash(ctx: &Ctx, slug: &str) -> Result<Squashing> {
+    let here = checkout(ctx, slug)?;
+    fs::create_dir_all(&here.dir)
+        .map_err(|e| Fail::refused(format!("{}: {e}", here.dir.display())))?;
+    let marker = here.dir.join(SQUASH);
+    fs::write(&marker, std::process::id().to_string())
+        .map_err(|e| Fail::refused(format!("{}: {e}", marker.display())))?;
+    let mut held = Squashing { marker, file: None };
+    if let Some(file) = lock(&here.dir)? {
+        held.file = Some(file);
+    } else {
+        eprintln!(
+            "a gate run holds {}: the squash waits for its batch to end",
+            here.dir.display()
+        );
+        held.file = Some(lock_wait(&here.dir)?);
+    }
+    Ok(held)
+}
+
+/// The gate run started again for the builds queued while a squash held the lock, when a `gate`
+/// fact is set and any wait; whether one was started.
+pub fn restart(ctx: &mut Ctx, slug: &str) -> bool {
+    let Ok(here) = checkout(ctx, slug) else {
+        return false;
+    };
+    if gate_of(ctx, slug).is_err() {
+        return false;
+    }
+    let Ok(wip) = ctx.read("/wip", &[]) else {
+        return false;
+    };
+    if batch(&rows_of(&wip), 1, |b| has_branch(&here.repo, b), &[]).is_empty() {
+        return false;
+    }
+    work_branch(ctx, slug, &here)
+        .and_then(|work| keep_running(slug, &here, &work))
+        .unwrap_or(false)
+}
+
+/// This checkout's gate run lock, waited for until whoever holds it lets it go.
+fn lock_wait(dir: &Path) -> Result<fs::File> {
+    use std::os::fd::AsRawFd;
+    let path = dir.join("lock");
+    let file = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&path)
+        .map_err(|e| Fail::refused(format!("{}: {e}", path.display())))?;
+    // SAFETY: flock on a descriptor this function owns, which nothing else closes.
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } != 0 {
+        return Err(Fail::refused(format!(
+            "{}: {}",
+            path.display(),
+            std::io::Error::last_os_error()
+        )));
+    }
+    Ok(file)
 }
 
 /// The log of the last gate run of build `id`, or the newest run's when `id` is empty.
@@ -560,10 +699,19 @@ fn lander(ctx: &mut Ctx, slug: &str, here: &Here, work: &str) -> Result<i32> {
         return Ok(0);
     };
     loop {
+        if squash_waits(&here.dir) {
+            drop(held);
+            eprintln!(
+                "a squash waits for {}: the gate run stops between batches, and the squash starts it again",
+                here.dir.display()
+            );
+            return Ok(0);
+        }
         let gate = gate_of(ctx, slug)?;
         let skills = ctx.api.facts(slug)?.skills;
         let n = fact::land_batch(&skills);
         let resolve = fact::effective(&skills, "land_resolve");
+        let canary = fact::effective(&skills, "canary");
         let run = Run {
             slug,
             here,
@@ -572,6 +720,7 @@ fn lander(ctx: &mut Ctx, slug: &str, here: &Here, work: &str) -> Result<i32> {
             bisect: fact::land_bisect(&skills),
             lines: fact::land_log_lines(&skills),
             resolve: resolve.as_deref(),
+            canary: canary.as_deref(),
             clean: job::Clean::of(&skills),
         };
         let red = run.recheck_red(ctx)?;
@@ -602,6 +751,46 @@ fn lander(ctx: &mut Ctx, slug: &str, here: &Here, work: &str) -> Result<i32> {
     }
 }
 
+/// The canary run: each queued head, newest only, checked out in a worktree of its own and run with
+/// the `canary` fact's command, holding the canary lock until none is queued. The lock is let go
+/// before the last look at the queue, so a head queued as it ends either is seen here or finds the
+/// lock free and starts the next run.
+fn canary_loop(ctx: &mut Ctx, slug: &str, here: &Here, work: &str) -> Result<i32> {
+    let dir = here.canary();
+    let Some(mut lease) = lock(&dir)? else {
+        return Ok(0);
+    };
+    loop {
+        let skills = ctx.api.facts(slug)?.skills;
+        let Some(command) = fact::effective(&skills, "canary") else {
+            return Ok(0);
+        };
+        let Some(head) = take_canary(&dir) else {
+            drop(lease);
+            if !dir.join("queued").exists() {
+                return Ok(0);
+            }
+            let Some(again) = lock(&dir)? else {
+                return Ok(0);
+            };
+            lease = again;
+            continue;
+        };
+        let run = Run {
+            slug,
+            here,
+            work,
+            gate: "",
+            bisect: false,
+            lines: fact::land_log_lines(&skills),
+            resolve: None,
+            canary: Some(&command),
+            clean: job::Clean::of(&skills),
+        };
+        run.canary_on(ctx, &command, &head)?;
+    }
+}
+
 /// One batch's gate run in this checkout.
 struct Run<'a> {
     slug: &'a str,
@@ -613,6 +802,8 @@ struct Run<'a> {
     lines: usize,
     /// The `land_resolve` fact's command, run on a conflicting replay.
     resolve: Option<&'a str>,
+    /// The `canary` fact's command, run on the head after each landed batch.
+    canary: Option<&'a str>,
     /// The `job_clean` facts: the kept worktree is cleaned between batches only while the disk is
     /// short, since its warm build is what makes a gate run quick.
     clean: job::Clean,
@@ -742,7 +933,7 @@ impl Run<'_> {
             return Ok(None);
         };
         let head = self.head()?;
-        if head == red.head {
+        if head == red.head || red.canary {
             return Ok(Some(red));
         }
         if self.head_fails(&head, &red.paths)?.is_some() {
@@ -900,6 +1091,7 @@ impl Run<'_> {
                 paths: paths.to_vec(),
                 item: self.file_red(ctx, rows, head, paths, log)?,
                 tried: ids.clone(),
+                canary: false,
             },
         };
         save_red(&self.here.dir, Some(&red));
@@ -933,22 +1125,37 @@ impl Run<'_> {
         paths: &[String],
         log: &str,
     ) -> Result<String> {
+        let ids: Vec<&str> = rows.iter().map(|r| r.id.as_str()).collect();
+        let title = format!(
+            "The head {} of {} fails the gate on its own",
+            short(head),
+            self.work
+        );
+        let body = red_body(head, self.work, paths, log, &ids);
+        self.open_red(ctx, rows, title, body)
+    }
+
+    /// The critical item a canary's red head is filed as.
+    fn file_canary(&self, ctx: &mut Ctx, head: &str, log: &str) -> Result<String> {
+        let title = format!("The head {} of {} fails the canary", short(head), self.work);
+        let body = canary_body(head, self.work, log);
+        self.open_red(ctx, &[], title, body)
+    }
+
+    /// A critical item under the area of the last build landed here, else of `rows`, in the
+    /// current release, or the backlog when there is no current release.
+    fn open_red(&self, ctx: &mut Ctx, rows: &[Row], title: String, body: String) -> Result<String> {
         let landed = fs::read_to_string(self.here.dir.join("landed")).unwrap_or_default();
         let area = Some(landed.trim())
             .filter(|id| !id.is_empty())
             .and_then(|id| ctx.read(&format!("/show/{id}"), &[]).ok())
             .and_then(|v| v["area"].as_str().map(str::to_string))
             .or_else(|| rows.iter().find_map(|r| r.area.clone()));
-        let ids: Vec<&str> = rows.iter().map(|r| r.id.as_str()).collect();
         let mut req = NewRequest {
             common: self.common_of(None),
             key: "B".to_string(),
-            title: format!(
-                "The head {} of {} fails the gate on its own",
-                short(head),
-                self.work
-            ),
-            body: Some(red_body(head, self.work, paths, log, &ids)),
+            title,
+            body: Some(body),
             priority: Some("critical".to_string()),
             release: Some(docket_core::release::CURRENT.to_string()),
             area,
@@ -1146,7 +1353,43 @@ impl Run<'_> {
                 eprintln!("{}: {why}", m.row.id);
             }
         }
-        self.close(ctx, merged)
+        self.share_head(ctx, tip);
+        self.close(ctx, merged)?;
+        self.canary_after_landing();
+        Ok(())
+    }
+
+    /// The work branch's new head, `tip`, pushed to every machine's checkout under
+    /// `refs/docket/head/<work>`, forced since a squash rewrites it, with the commits it pins in each
+    /// submodule, so a job's settle step gates its change on the head it will land on. A machine
+    /// that cannot be reached is said on standard error: the landing stands.
+    fn share_head(&self, ctx: &mut Ctx, tip: &str) {
+        let (machines, here) = match (crate::cmd::dispatch::machines(ctx), ctx.host()) {
+            (Ok(m), Ok(h)) => (m, h),
+            (Err(e), _) | (_, Err(e)) => {
+                eprintln!("the head was shared with no machine: {e}");
+                return;
+            }
+        };
+        let refspec = format!("+{tip}:{}", crate::settle::head_ref(self.work));
+        for m in &machines {
+            let via = crate::dispatch::Via::of(m, &here);
+            let shared = via
+                .docket(&crate::cmd::dispatch::where_args(self.slug, None))
+                .and_then(|checkout| {
+                    let url = via.git_url(&checkout);
+                    crate::dispatch::push_to_machine(&self.here.repo, &url, &refspec)?;
+                    Ok(crate::dispatch::push_pins(&self.here.repo, tip, &url))
+                });
+            match shared {
+                Ok(missed) => {
+                    for why in missed {
+                        eprintln!("{}: a pin of the head was not shared, {why}", m.name);
+                    }
+                }
+                Err(why) => eprintln!("{}: the head was not shared, {why}", m.name),
+            }
+        }
     }
 
     /// Each build carried onto the worktree's head as one commit under its commit's subject: its
@@ -1438,36 +1681,110 @@ impl Run<'_> {
         }
     }
 
+    /// A canary queued on the work branch's head, and one started unless it is running: there is
+    /// none without the `canary` fact. A failure to start is told, never fails the landing.
+    fn canary_after_landing(&self) {
+        if self.canary.is_none() {
+            return;
+        }
+        let Ok(head) = self.head() else {
+            return;
+        };
+        let dir = self.here.canary();
+        if let Err(e) = queue_canary(&dir, &head) {
+            eprintln!("the canary is not queued: {e}");
+            return;
+        }
+        if let Err(why) = keep_canary_running(self.slug, self.here, self.work) {
+            eprintln!("the canary is not started: {why:?}");
+        }
+    }
+
+    /// The canary command run on `head` in a worktree of its own, not the gate's, and the red state
+    /// moved by its verdict.
+    fn canary_on(&self, ctx: &mut Ctx, command: &str, head: &str) -> Result<()> {
+        let dir = self.here.canary();
+        let tree = dir.join("tree");
+        self.ready_at(&tree, head)?;
+        let _ = fs::write(dir.join("members"), format!("head {}", short(head)));
+        let name = self.fresh(&format!(
+            "{}-canary-{}-{}",
+            job::name_of(self.work),
+            short(head),
+            job::now()
+        ));
+        let logs = self.here.logs();
+        let _ = fs::create_dir_all(&logs);
+        prune_logs(&logs);
+        let verdict = run_canary(command, &tree, head, &logs.join(format!("{name}.log")));
+        clear_tree(&tree);
+        eprintln!(
+            "the canary on {} {}",
+            short(head),
+            if verdict.is_ok() { "passed" } else { "failed" }
+        );
+        self.apply_canary(ctx, head, verdict.err().as_deref())
+    }
+
+    /// The red state moved by a canary's verdict: the item filed when a head first goes red, and
+    /// retired when a later head passes.
+    fn apply_canary(&self, ctx: &mut Ctx, head: &str, failure: Option<&str>) -> Result<()> {
+        let red = load_red(&self.here.dir);
+        match canary_step(red.clone(), head, failure.is_none()) {
+            CanaryStep::Nothing => {}
+            CanaryStep::Clear => {
+                save_red(&self.here.dir, None);
+                if let Some(red) = red {
+                    self.retire(ctx, &red, head);
+                }
+            }
+            CanaryStep::Keep(red) => save_red(&self.here.dir, Some(&red)),
+            CanaryStep::File => {
+                let item = self.file_canary(ctx, head, failure.unwrap_or_default())?;
+                eprintln!(
+                    "the head {} fails the canary: {item} is filed, builds are gated one at a time",
+                    short(head)
+                );
+                let red = Red {
+                    head: head.to_string(),
+                    paths: Vec::new(),
+                    item,
+                    tried: Vec::new(),
+                    canary: true,
+                };
+                save_red(&self.here.dir, Some(&red));
+            }
+        }
+        Ok(())
+    }
+
     /// The batch's worktree emptied of what a batch left: a replay in progress, staged and untracked
     /// files. Ignored files stay, so the next gate's caches are warm.
     fn clear(&self) {
-        let tree = self.tree();
-        if !tree.join(".git").exists() {
-            return;
-        }
-        let _ = git(&tree, &["cherry-pick", "--abort"]);
-        let _ = git(&tree, &["merge", "--abort"]);
-        let _ = git(&tree, &["reset", "--hard", "--quiet"]);
-        let _ = git(&tree, &["clean", "-ffdq"]);
+        clear_tree(&self.tree());
     }
 
     /// The kept worktree at `base`, clean, or a new one when there is none or it cannot be reset.
     fn ready(&self, base: &str) -> Result<()> {
-        let tree = self.tree();
+        self.ready_at(&self.tree(), base)
+    }
+
+    /// A worktree at `tree`, as [`Self::ready`] makes the batch's.
+    fn ready_at(&self, tree: &Path, base: &str) -> Result<()> {
         if tree.join(".git").exists() {
-            self.clear();
-            if git(&tree, &["checkout", "--quiet", "--force", "--detach", base]).is_ok()
-                && git(&tree, &["clean", "-ffdq"]).is_ok()
+            clear_tree(tree);
+            if git(tree, &["checkout", "--quiet", "--force", "--detach", base]).is_ok()
+                && git(tree, &["clean", "-ffdq"]).is_ok()
             {
                 let logs = self.here.dir.parent().unwrap_or(&self.here.dir);
-                self.clean.tidy(job::Moment::Gate, &tree, logs);
+                self.clean.tidy(job::Moment::Gate, tree, logs);
                 return Ok(());
             }
             let _ = git(
                 &self.here.repo,
                 &["worktree", "remove", "--force", &tree.display().to_string()],
             );
-            let _ = fs::remove_dir_all(&tree);
+            let _ = fs::remove_dir_all(tree);
         }
         let _ = git(&self.here.repo, &["worktree", "prune"]);
         git(
@@ -1483,6 +1800,17 @@ impl Run<'_> {
         .map(|_| ())
         .map_err(Fail::refused)
     }
+}
+
+/// A worktree emptied of a replay in progress, staged and untracked files; ignored files stay.
+fn clear_tree(tree: &Path) {
+    if !tree.join(".git").exists() {
+        return;
+    }
+    let _ = git(tree, &["cherry-pick", "--abort"]);
+    let _ = git(tree, &["merge", "--abort"]);
+    let _ = git(tree, &["reset", "--hard", "--quiet"]);
+    let _ = git(tree, &["clean", "-ffdq"]);
 }
 
 /// The paths a replay in progress in `tree` leaves unmerged.
@@ -1642,6 +1970,102 @@ pub fn pick(
     }
 }
 
+/// `head` queued for the canary, replacing a head still waiting: at most one is queued, the newest.
+///
+/// # Errors
+/// The directory or file cannot be written.
+fn queue_canary(dir: &Path, head: &str) -> std::io::Result<()> {
+    fs::create_dir_all(dir)?;
+    let tmp = dir.join("queued.tmp");
+    fs::write(&tmp, head)?;
+    fs::rename(&tmp, dir.join("queued"))
+}
+
+/// The queued head, taken off the queue.
+fn take_canary(dir: &Path) -> Option<String> {
+    let path = dir.join("queued");
+    let head = fs::read_to_string(&path).ok()?;
+    fs::remove_file(&path).ok()?;
+    Some(head.trim().to_string()).filter(|h| !h.is_empty())
+}
+
+/// The canary command run in `tree` with `DOCKET_LAND_BASE` set to `head`. Its output is the whole
+/// log, kept at `log`; when it does not exit 0 the error is the status, where the log is, and the
+/// log's last lines.
+fn run_canary(
+    command: &str,
+    tree: &Path,
+    head: &str,
+    log: &Path,
+) -> std::result::Result<(), String> {
+    if let Some(dir) = log.parent() {
+        fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    }
+    let out = fs::File::create(log).map_err(|e| format!("{}: {e}", log.display()))?;
+    let err = out.try_clone().map_err(|e| e.to_string())?;
+    let status = Command::new("sh")
+        .arg("-c")
+        .arg(command)
+        .current_dir(tree)
+        .env("DOCKET_LAND_BASE", head)
+        .stdin(Stdio::null())
+        .stdout(out)
+        .stderr(err)
+        .status()
+        .map_err(|e| format!("the canary could not start: {e}"))?;
+    if status.success() {
+        return Ok(());
+    }
+    let text = fs::read_to_string(log).unwrap_or_default();
+    let at = format!("{}:{}", machine(), log.display());
+    Err(gate_note(&status.to_string(), &text, None, 80, &at))
+}
+
+/// What a canary's verdict on a head does to the red state.
+#[derive(Debug, PartialEq, Eq)]
+enum CanaryStep {
+    /// The head is red and nothing is held for it yet: an item is filed.
+    File,
+    /// The head is red and the state holds on, now for this head.
+    Keep(Red),
+    /// The head passes: the canary's red state is cleared.
+    Clear,
+    Nothing,
+}
+
+/// The red state after a canary ran on `head`. A failure makes the head red on the whole suite,
+/// keeping the item already filed; a pass clears a red state a canary made, and leaves one a build
+/// made alone, which is cleared by gating its paths.
+fn canary_step(red: Option<Red>, head: &str, passed: bool) -> CanaryStep {
+    match (red, passed) {
+        (None, true) => CanaryStep::Nothing,
+        (None, false) => CanaryStep::File,
+        (Some(red), true) if red.canary => CanaryStep::Clear,
+        (Some(red), true) => CanaryStep::Keep(red),
+        (Some(mut red), false) => {
+            if red.head != head {
+                red.tried.clear();
+            }
+            red.head = head.to_string();
+            red.canary = true;
+            CanaryStep::Keep(red)
+        }
+    }
+}
+
+/// The body of the item a failing canary files.
+fn canary_body(head: &str, work: &str, log: &str) -> String {
+    let indent = log
+        .lines()
+        .map(|l| format!("    {l}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    format!(
+        "**Evidence.** The canary, which runs the whole suite on the head of {work} after each landed batch, fails on {}:\n\n{indent}\n\n**Fix.** Make the head pass the canary, and land the fix first with docket land --first and this item's id. Until a later head passes it, builds are gated one at a time.\n\n**Release.** current: a red head holds every build behind it.",
+        short(head)
+    )
+}
+
 /// A head that fails the gate on its own, kept in the gate run's directory until a head passes on
 /// its paths.
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -1655,6 +2079,10 @@ pub struct Red {
     /// The builds already gated on this head, which are not gated on it again.
     #[serde(default)]
     pub tried: Vec<String>,
+    /// Set by a failing canary: the head is red on the whole suite, not on paths, and only a
+    /// passing canary on a later head clears it.
+    #[serde(default)]
+    pub canary: bool,
 }
 
 fn load_red(dir: &Path) -> Option<Red> {
@@ -1705,6 +2133,14 @@ pub fn red_line(red: &Red) -> String {
         0 => shown,
         more => format!("{shown} and {more} more"),
     };
+    if red.canary {
+        return format!(
+            "Red: the head {} fails the canary: {} fixes it; dispatch it at once and land it with docket land --first {}",
+            short(&red.head),
+            red.item,
+            red.item
+        );
+    }
     format!(
         "Red: the head {} fails the gate on its own on {paths}: {} fixes it; dispatch it at once and land it with docket land --first {}",
         short(&red.head),
@@ -1817,7 +2253,7 @@ fn prune_logs(dir: &Path) {
 }
 
 /// This machine's host name.
-fn machine() -> String {
+pub(crate) fn machine() -> String {
     let mut buf = [0u8; 256];
     // SAFETY: gethostname writes at most `buf.len()` bytes into the buffer it is given.
     let ok = unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len()) } == 0;

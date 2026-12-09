@@ -741,6 +741,10 @@ pub struct PublicationRequest {
     pub work: String,
     #[serde(default)]
     pub plans: Vec<String>,
+    /// The commits the published commit replaces, full shas: each done item closed on one is
+    /// moved onto the published commit.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub replaces: Vec<String>,
 }
 
 /// A project's publications, newest first, the first being where the next squash starts:

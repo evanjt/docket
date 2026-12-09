@@ -11,6 +11,7 @@ mod jsonout;
 mod local;
 mod replay;
 mod row;
+mod settle;
 mod templates;
 
 use std::io::IsTerminal;

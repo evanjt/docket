@@ -1,19 +1,23 @@
 ---
 name: squash
-description: Publish the work branch of the project you are in as grouped commits on the published ref, before the owner pushes it. Runs docket squash to see the proposed groups, writes one terse line per group in the project's commit style, checks them for private names, writes them with docket squash --messages, and names the push command without running it. Use when asked to squash, publish the history, or write the published messages, and when docket next or docket published offers a squash.
+description: Squash the work branch of the project you are in, in place, into grouped commits above the remote ref the owner pushes it to. Runs docket squash to see the proposed groups, writes one terse line per group in the project's commit style, checks them for private names, writes them with docket squash --messages, and names the push command without running it. Use when asked to squash, publish the history, or write the published messages, and when docket next offers a squash.
 ---
 
 # squash
 
 Run `docket skills` first. It prints the facts for the project this directory
-belongs to: `work` is the branch the landings are read from, `publish` names the
-local published ref and the remote ref it is pushed to (such as `published
-origin/main`). Run from the project root.
+belongs to: `work` is the branch builds land on and the owner pushes, `publish`
+names the remote ref it is pushed to (such as `origin/main`). Run from the
+project root.
 
-Each landed item leaves a merge on the work branch. A squash builds the
-published ref from those landings, one commit per group, above what the remote
-ref already holds. It never touches the work ref, so it may run while items are
-claimed, and it never pushes.
+Each landed build leaves one commit on the work branch. A squash rewrites the
+work branch's commits above the remote ref in place, one commit per group,
+with the same final tree. It keeps the old tip under `refs/docket/squashed/`,
+moves each done item's close sha onto its group's commit, and never pushes. It
+may run whatever is claimed or queued: it waits for a gate batch in progress to
+end, queued builds wait for it, and a build dispatched before it lands on the
+squashed head as one commit. Each submodule the project names is squashed the
+same way on its own branch, and the parent's commits pin the new ones.
 
 ## 1. See the groups
 
@@ -22,7 +26,7 @@ claimed, and it never pushes.
 It prints each proposed commit: the landings it covers, oldest first, and the
 items they closed. `--cap N` merges adjacent proposals until at most N remain.
 When it prints nothing to publish, stop. When it refuses, the reason is in its
-line (a published ref that is checked out, a remote ref the work branch does not
+line (a remote ref this checkout lacks, a pinned submodule commit it does not
 hold): report it to the owner and stop.
 
 ## 2. Write one line per group
@@ -43,20 +47,27 @@ outside the repository.
 Run it over the tracked files, and read each line against the same rule. A line
 that names an item, project, person or machine is rewritten before it is used.
 
-## 4. Write the published commits
+## 4. Write the squashed commits
 
     docket squash --messages FILE
 
-It builds the commits on the published ref from the lines, one per proposal, and
-refuses a line count that does not match. Run `docket squash` again: it offers
-nothing more to publish.
+It rewrites the work branch from the lines, one commit per proposal, and refuses
+a line count that does not match. Run `docket squash` again: it offers nothing
+more to publish.
 
 ## 5. Never push
 
-End with the push the push ask carries, a fast-forward of the remote ref, for
-the owner to run:
+End with the push lines it prints, which the push ask carries, for the owner to
+run, each submodule's first:
 
-    git push origin published:main
+    git -C lib push origin main:main
+    git push origin main:main
 
-where `published` and `origin/main` are the two words of the `publish` fact.
-Never push it yourself, and never move the published ref or the work ref by hand.
+The pre-push hook `docket private hook` installs refuses a push of the work
+branch that adds a commit no squash wrote. Never push yourself, and never move
+the work branch by hand.
+
+On a project still on two refs (a landing branch such as `land` beside `main`),
+the first squash builds the groups onto the remote ref and moves the local
+`main` onto them; it prints the step left for the owner: `docket skills set
+work main`, then deleting the old landing branch.

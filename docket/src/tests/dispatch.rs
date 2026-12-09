@@ -27,6 +27,23 @@ fn running(pairs: &[(&str, usize)]) -> BTreeMap<String, usize> {
 }
 
 #[test]
+fn test_a_running_canary_takes_a_slot_of_its_machine() {
+    let rows = serde_json::json!([
+        {"machine": "a", "role": "canary", "state": "running", "name": ".canary-x"},
+        {"machine": "a", "role": "canary", "state": "done", "name": ".canary-y"},
+        {"machine": "a", "role": "gate", "state": "running", "name": ".land-x"},
+        {"machine": "b", "role": "canary", "state": "dead", "name": ".canary-z"},
+    ]);
+    let mut counts = running(&[]);
+    count_canaries(&mut counts, rows.as_array().unwrap());
+    let one = machine("a", 1, &["claude"]);
+    assert_eq!(free(&one, &counts), 0);
+    assert_eq!(free(&machine("b", 1, &["claude"]), &counts), 1);
+    let two = machine("a", 2, &["claude"]);
+    assert_eq!(free(&two, &counts), 1);
+}
+
+#[test]
 fn test_the_machines_fact_filters_the_fleet() {
     let fleet = || {
         vec![

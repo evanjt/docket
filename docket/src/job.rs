@@ -32,14 +32,26 @@ pub const LEAD_VERBS: [&str; 8] = [
     "start", "unclaim", "release", "close", "drop", "reopen", "land", "rebase",
 ];
 
-/// The shell that runs the session, records its exit code once it ends, then has the reporter post
-/// the end to the server. `$1` is the job's directory, `$2` the reporter's path or nothing, the rest
-/// the session's command. A reporter that fails changes nothing: the exit file is already written.
+/// The shell that runs the session, has the reporter settle it, records its exit code, then has the
+/// reporter post the end to the server. `$1` is the job's directory, `$2` the reporter's path or
+/// nothing, the rest the session's command. The settle step runs before the exit is written, so the
+/// job reads as running while its change is gated, and writes `exit.session` when a resumed session
+/// ended last. A reporter that fails changes nothing: the exit is the session's.
 const WRAP: &str = r#"d=$1; r=$2; shift 2
 "$@" </dev/null >"$d/events.jsonl" 2>"$d/stderr"
-echo $? >"$d/exit.part" && mv "$d/exit.part" "$d/exit"
+s=$?
+if [ -n "$r" ]; then
+  echo $s >"$d/exit.session"
+  "$r" job settle "$d" </dev/null >>"$d/settle.log" 2>&1
+  s=$(cat "$d/exit.session" 2>/dev/null || echo $s)
+fi
+echo $s >"$d/exit.part" && mv "$d/exit.part" "$d/exit"
 [ -z "$r" ] || "$r" job report "$d" </dev/null >/dev/null 2>&1
 true"#;
+
+/// The line appended to a job's event stream before a session is resumed: the final message read
+/// is the resumed session's, while tokens and cost keep summing over every session.
+pub const RESUMED: &str = r#"{"type":"docket.resumed"}"#;
 
 /// The most processes a job may hold at once.
 pub const PROCESS_CAP: u32 = 2000;
@@ -169,9 +181,13 @@ pub struct Meta {
     pub worktree: String,
     /// Seconds since the epoch.
     pub started: u64,
-    /// The commit the job started from, which its diff is taken against.
+    /// The commit the job started from, which its diff is taken against; the head its change was
+    /// carried onto once the settle step carries it.
     #[serde(default)]
     pub base: Option<String>,
+    /// The minutes the job may run, its `job_timeout`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub minutes: Option<u64>,
     /// The repository the item named, under the project root, which the lead commits the change
     /// in; none is the `checkout` fact's.
     #[serde(default)]
@@ -309,6 +325,58 @@ pub fn args(
         ]);
     }
     out
+}
+
+/// The arguments that resume a session, `session`, with `prompt`, on the same model and flags it
+/// was started with: Claude Code's `--resume`, Codex's `exec resume`, which runs in the worktree
+/// it is started in.
+#[must_use]
+pub fn resume_args(
+    runner: &str,
+    model: &str,
+    effort: Option<&str>,
+    session: &str,
+    prompt: &str,
+    last: &Path,
+) -> Vec<String> {
+    let s = |v: &str| v.to_string();
+    if runner == "codex" {
+        let mut out = vec![s("exec"), s("resume"), s("--json")];
+        if model != DEFAULT_MODEL {
+            out.extend([s("-m"), s(model)]);
+        }
+        if let Some(e) = effort {
+            out.extend([s("-c"), format!("model_reasoning_effort=\"{e}\"")]);
+        }
+        out.extend([
+            s("--dangerously-bypass-approvals-and-sandbox"),
+            s("-o"),
+            last.display().to_string(),
+            s(session),
+            s(prompt),
+        ]);
+        return out;
+    }
+    let mut out = vec![s("--resume"), s(session)];
+    out.extend(args(runner, model, effort, prompt, Path::new(""), last));
+    out
+}
+
+/// The session a runner's event stream names last: Claude Code's `session_id`, Codex's thread.
+#[must_use]
+pub fn session_of(runner: &str, events: &str) -> Option<String> {
+    events
+        .lines()
+        .rev()
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .find_map(|e| {
+            let id = if runner == "codex" {
+                (e["type"] == "thread.started").then(|| e["thread_id"].as_str())?
+            } else {
+                e["session_id"].as_str()
+            };
+            id.filter(|i| !i.is_empty()).map(str::to_string)
+        })
 }
 
 /// Why a verb is refused inside a job, when it is one only the lead runs.
@@ -527,6 +595,11 @@ pub fn read_events(runner: &str, events: &str) -> Read {
             continue;
         };
         let counted = match (runner, e["type"].as_str()) {
+            (_, Some("docket.resumed")) => {
+                out.last = None;
+                out.error = None;
+                false
+            }
             ("codex", Some("turn.completed")) => true,
             ("claude", Some("result")) => {
                 if let Some(r) = e["result"].as_str()
@@ -651,6 +724,26 @@ fn number(dir: &Path, file: &str) -> Option<i32> {
     read(dir, file)?.trim().parse().ok()
 }
 
+/// A job's record read from its directory.
+#[must_use]
+pub fn meta(dir: &Path) -> Option<Meta> {
+    serde_json::from_str(&read(dir, "meta.json")?).ok()
+}
+
+/// The commit a job's change is taken against recorded as `base`, once its change is carried onto
+/// that commit.
+///
+/// # Errors
+/// The job's record cannot be read or written.
+pub fn set_base(dir: &Path, base: &str) -> Result<(), String> {
+    let mut m = meta(dir).ok_or_else(|| format!("{}: no job here", dir.display()))?;
+    m.base = Some(base.to_string());
+    let text = serde_json::to_string_pretty(&m).map_err(|e| e.to_string())?;
+    let part = dir.join("meta.json.part");
+    fs::write(&part, text).map_err(|e| format!("{}: {e}", part.display()))?;
+    fs::rename(&part, dir.join("meta.json")).map_err(|e| format!("{}: {e}", dir.display()))
+}
+
 /// One job as `status` lists it.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Row {
@@ -688,6 +781,10 @@ pub struct Row {
     pub last: Option<String>,
     /// The reset of the usage limit the job reported, as a stamp.
     pub limit: Option<String>,
+    /// The head its change passed the gate on, once the settle step gated it.
+    pub gated: Option<String>,
+    /// Whether its session has ended and its change is being gated before the report stands.
+    pub settling: bool,
     pub worktree: String,
     pub dir: String,
 }
@@ -707,6 +804,7 @@ pub fn row(dir: &Path, at: u64) -> Option<Row> {
     let last = read(dir, "final").or(got.last);
     let (said, note) = last.as_deref().map_or((None, None), report);
     let said = said.or_else(|| killed.then(|| Report::Failed("killed".into())));
+    let settled = crate::settle::read(dir);
     // A job that finished or waits reports its work, which may quote a limit; only one that ended
     // without that report, or failed, ended on the limit.
     let limit = (!matches!(said, Some(Report::Done(_) | Report::Waiting(_))))
@@ -744,7 +842,10 @@ pub fn row(dir: &Path, at: u64) -> Option<Row> {
         started: meta.started,
         ended,
         exit: exit.as_deref().and_then(|e| e.trim().parse().ok()),
-        report: said.map(|r| r.line()),
+        report: settled
+            .as_ref()
+            .map(|s| s.report.clone())
+            .or_else(|| said.map(|r| r.line())),
         note,
         message: last.as_deref().and_then(message),
         observations: last.as_deref().map(observations).unwrap_or_default(),
@@ -753,6 +854,8 @@ pub fn row(dir: &Path, at: u64) -> Option<Row> {
         repos: meta.parts.iter().map(|p| p.repo.clone()).collect(),
         last,
         limit,
+        gated: settled.and_then(|s| s.gated),
+        settling: st == State::Running && dir.join(crate::settle::SETTLING).exists(),
         worktree: meta.worktree,
         dir: dir.display().to_string(),
     })
@@ -783,8 +886,8 @@ pub fn rows(root: &Path, at: u64) -> Vec<(Row, u64)> {
     out
 }
 
-/// The gate runs of a project as job rows: each `.land-` directory under its jobs, with the
-/// batch members its run recorded. A run is running while its process lives and no exit is written.
+/// The gate and canary runs of a project as job rows: each `.land-` and `.canary-` directory under
+/// its jobs, with the batch members or the head its run recorded. A run is running while its process lives and no exit is written.
 #[must_use]
 pub fn gate_runs(root: &Path, slug: &str, at: u64) -> Vec<Value> {
     let Ok(dirs) = fs::read_dir(project_dir(root, slug)) else {
@@ -792,8 +895,18 @@ pub fn gate_runs(root: &Path, slug: &str, at: u64) -> Vec<Value> {
     };
     let mut out: Vec<Value> = dirs
         .flatten()
-        .filter(|d| d.file_name().to_string_lossy().starts_with(".land-"))
         .filter_map(|d| {
+            let name = d.file_name().to_string_lossy().into_owned();
+            let role = if name.starts_with(".land-") {
+                "gate"
+            } else if name.starts_with(".canary-") {
+                "canary"
+            } else {
+                return None;
+            };
+            Some((d, role))
+        })
+        .filter_map(|(d, role)| {
             let dir = d.path();
             let exit = read(&dir, "exit");
             let live = number(&dir, "pid").is_some_and(alive);
@@ -822,7 +935,7 @@ pub fn gate_runs(root: &Path, slug: &str, at: u64) -> Vec<Value> {
                 "name": d.file_name().to_string_lossy(),
                 "project": slug,
                 "id": "",
-                "role": "gate",
+                "role": role,
                 "state": state,
                 "minutes": to.saturating_sub(from) / 60,
                 "report": read(&dir, "members").unwrap_or_default().trim(),
@@ -1201,6 +1314,7 @@ fn meta_of(spec: &Spec, name: &str) -> Meta {
         worktree: String::new(),
         started: now(),
         base: None,
+        minutes: Some(spec.launch.minutes),
         repo: None,
         parts: Vec::new(),
     }

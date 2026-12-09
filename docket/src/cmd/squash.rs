@@ -172,6 +172,7 @@ pub fn squash(ctx: &mut Ctx, messages: Option<&str>, cap: Option<usize>) -> Resu
         println!("the gate run starts again for the builds that waited");
     }
     let made = made?;
+    crate::cmd::land::share_head(ctx, &s.slug, &s.repo, &s.work, &made.head);
     let pushes = print_pushes(&s, &made.inners);
     crate::cmd::published::ask_push(ctx, &s.target, &s.work, &p.groups, &pushes);
     println!("squashed {} commits on {}", made.commits.len(), s.work);

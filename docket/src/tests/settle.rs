@@ -102,9 +102,8 @@ impl Machine {
         head
     }
 
-    /// The job run to its end, its first session reporting `first`.
-    fn job(&self, first: &str) -> PathBuf {
-        let spec = Spec {
+    fn spec() -> Spec {
+        Spec {
             project: "o/sample".into(),
             id: "T9".into(),
             branch: BRANCH.into(),
@@ -121,12 +120,18 @@ impl Machine {
                 minutes: 60,
                 inherited: |_| None,
             },
-        };
-        let dir =
-            job::project_dir(&self.tmp.path().join("state"), "o/sample").join(job::name_of(BRANCH));
-        let dir_s = dir.display().to_string();
+        }
+    }
+
+    fn job_dir(&self) -> PathBuf {
+        job::project_dir(&self.tmp.path().join("state"), "o/sample").join(job::name_of(BRANCH))
+    }
+
+    /// The job run to its end, its first session reporting `first`.
+    fn job(&self, first: &str) -> PathBuf {
+        let dir_s = self.job_dir().display().to_string();
         let mut started = job::run(
-            &spec,
+            &Self::spec(),
             &self.checkout(),
             &self.tmp.path().join("state"),
             &[("FIRST_SAYS", first), ("JOB_DIR", &dir_s)],
@@ -135,6 +140,104 @@ impl Machine {
         .unwrap();
         assert!(started.child.wait().unwrap().success());
         started.dir
+    }
+
+    /// The job over `repos` run to its end, its first session reporting `first`.
+    fn job_in(&self, first: &str, repos: &[(String, PathBuf)]) -> PathBuf {
+        let dir_s = self.job_dir().display().to_string();
+        let mut started = job::run_in_repos(
+            &Self::spec(),
+            repos,
+            &self.tmp.path().join("state"),
+            &[("FIRST_SAYS", first), ("JOB_DIR", &dir_s)],
+            &self.agent(),
+        )
+        .unwrap();
+        assert!(started.child.wait().unwrap().success());
+        started.dir
+    }
+
+    /// A second repository beside the checkout, with the lead's branch off its one commit.
+    fn sibling(&self) -> PathBuf {
+        let at = self.tmp.path().join("lanterns");
+        fs::create_dir_all(&at).unwrap();
+        git_in(&at, &["init", "-q", "-b", "main"]);
+        fs::write(at.join("wick.txt"), "unlit\n").unwrap();
+        git_in(&at, &["add", "wick.txt"]);
+        git_in(&at, &["commit", "-q", "-m", "first"]);
+        git_in(&at, &["branch", BRANCH]);
+        at
+    }
+
+    /// A commit on `repo`'s `main` adding `file`, shared as its head under `refs/docket/head/main`.
+    fn move_head_of(repo: &Path, file: &str) -> String {
+        fs::write(repo.join(file), "lit\n").unwrap();
+        git_in(repo, &["add", file]);
+        git_in(repo, &["commit", "-q", "-m", "Move the head"]);
+        let head = git_in(repo, &["rev-parse", "HEAD"]);
+        git_in(repo, &["update-ref", &head_ref("main"), &head]);
+        head
+    }
+
+    /// The checkout pinning a submodule `lanterns` at its one commit, on `main` and the lead's
+    /// branch; returns that commit. The job's slot clones it with [`Machine::clone_sub`].
+    fn with_sub(&self) -> String {
+        let co = self.checkout();
+        let sub = co.join("lanterns");
+        fs::create_dir_all(&sub).unwrap();
+        git_in(&sub, &["init", "-q", "-b", "main"]);
+        fs::write(sub.join("wick.txt"), "unlit\n").unwrap();
+        git_in(&sub, &["add", "wick.txt"]);
+        git_in(&sub, &["commit", "-q", "-m", "first"]);
+        let pin = git_in(&sub, &["rev-parse", "HEAD"]);
+        self.pin_sub(&pin);
+        git_in(&co, &["branch", "-f", BRANCH, "main"]);
+        pin
+    }
+
+    /// The checkout's `main` committed to pin `lanterns` at `pin`.
+    fn pin_sub(&self, pin: &str) -> String {
+        let co = self.checkout();
+        git_in(
+            &co,
+            &[
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                &format!("160000,{pin},lanterns"),
+            ],
+        );
+        git_in(&co, &["commit", "-q", "-m", "Pin lanterns"]);
+        git_in(&co, &["rev-parse", "HEAD"])
+    }
+
+    /// A commit in the checkout's `lanterns` adding `file`, and `main` pinning it, shared as the
+    /// head. Returns the head and the submodule's commit.
+    fn move_sub_head(&self, file: &str) -> (String, String) {
+        let sub = self.checkout().join("lanterns");
+        fs::write(sub.join(file), "glow\n").unwrap();
+        git_in(&sub, &["add", file]);
+        git_in(&sub, &["commit", "-q", "-m", "Glow"]);
+        let pin = git_in(&sub, &["rev-parse", "HEAD"]);
+        let head = self.pin_sub(&pin);
+        git_in(&self.checkout(), &["update-ref", &head_ref("main"), &head]);
+        (head, pin)
+    }
+
+    /// The slot's `lanterns` cloned from the checkout's, as a machine's slots keep theirs.
+    fn clone_sub(&self) -> PathBuf {
+        let at = self.worktree().join("lanterns");
+        let _ = fs::remove_dir(&at);
+        git_in(
+            &self.worktree(),
+            &[
+                "clone",
+                "-q",
+                &self.checkout().join("lanterns").display().to_string(),
+                "lanterns",
+            ],
+        );
+        at
     }
 
     fn worktree(&self) -> PathBuf {
@@ -379,28 +482,95 @@ fn test_resume_arguments_for_each_runner() {
 }
 
 #[test]
-fn test_a_head_that_moves_a_submodule_pin_leaves_the_change_on_its_own_base() {
+fn test_a_head_that_moves_a_submodule_pin_checks_the_slots_submodule_out_at_it() {
     let m = Machine::new();
+    let first = m.with_sub();
     let dir = m.job(REPORT);
-    let base = git_in(&m.checkout(), &["rev-parse", "main"]);
-    let co = m.checkout();
-    git_in(
-        &co,
-        &[
-            "update-index",
-            "--add",
-            "--cacheinfo",
-            &format!("160000,{base},lanterns"),
-        ],
+    let sub = m.clone_sub();
+    let (head, pin) = m.move_sub_head("glow.txt");
+    assert_ne!(first, pin);
+    let gate = format!(
+        "[ \"$(git -C lanterns rev-parse HEAD)\" = {pin} ] && test -e lanterns/glow.txt && test -e kite.txt"
     );
-    git_in(&co, &["commit", "-q", "-m", "Pin lanterns"]);
-    let head = git_in(&co, &["rev-parse", "HEAD"]);
-    git_in(&co, &["update-ref", &head_ref("main"), &head]);
 
-    let settled = settle_with(&m, &dir, "true", "", REPORT).unwrap();
+    let settled = settle_with(&m, &dir, &gate, "", REPORT).unwrap();
 
-    assert_eq!(settled.gated.as_deref(), Some(base.as_str()));
-    assert_eq!(git_in(&m.worktree(), &["rev-parse", "HEAD"]), base);
+    assert_eq!(settled.gated.as_deref(), Some(head.as_str()));
+    assert_eq!(git_in(&m.worktree(), &["rev-parse", "HEAD"]), head);
+    assert_eq!(git_in(&sub, &["rev-parse", "HEAD"]), pin);
     let row = job::row(&dir, job::now()).unwrap();
-    assert_eq!(row.base.as_deref(), Some(base.as_str()));
+    assert_eq!(row.base.as_deref(), Some(head.as_str()));
+    let change = job::change(&m.worktree(), &head).unwrap();
+    assert!(!change.patch.contains("Subproject"), "{}", change.patch);
+}
+
+#[test]
+fn test_an_edit_inside_a_submodule_is_gated_on_the_head_with_the_edit_kept() {
+    let m = Machine::new();
+    m.with_sub();
+    let dir = m.job(REPORT);
+    let sub = m.clone_sub();
+    fs::write(sub.join("wick.txt"), "burning\n").unwrap();
+    let (head, pin) = m.move_sub_head("glow.txt");
+    let gate = format!(
+        "[ \"$(git -C lanterns rev-parse HEAD)\" = {pin} ] && [ \"$(cat lanterns/wick.txt)\" = burning ] && test -e lanterns/glow.txt"
+    );
+
+    let settled = settle_with(&m, &dir, &gate, "", REPORT).unwrap();
+
+    assert_eq!(settled.gated.as_deref(), Some(head.as_str()));
+    assert_eq!(git_in(&sub, &["rev-parse", "HEAD"]), pin);
+    assert_eq!(git_in(&sub, &["status", "--porcelain"]), "M wick.txt");
+}
+
+#[test]
+fn test_a_commit_inside_a_submodule_is_replayed_onto_the_pin_the_head_holds() {
+    let m = Machine::new();
+    m.with_sub();
+    let dir = m.job(REPORT);
+    let sub = m.clone_sub();
+    fs::write(sub.join("wick.txt"), "burning\n").unwrap();
+    git_in(&sub, &["commit", "-q", "-am", "Burn"]);
+    let (head, pin) = m.move_sub_head("glow.txt");
+    let gate = "[ \"$(cat lanterns/wick.txt)\" = burning ] && test -e lanterns/glow.txt";
+
+    let settled = settle_with(&m, &dir, gate, "", REPORT).unwrap();
+
+    assert_eq!(settled.gated.as_deref(), Some(head.as_str()));
+    let now = git_in(&sub, &["rev-parse", "HEAD"]);
+    assert_eq!(git_in(&sub, &["rev-parse", "HEAD^"]), pin);
+    assert_eq!(git_in(&sub, &["status", "--porcelain"]), "");
+    let diff = git_in(&m.worktree(), &["diff", "HEAD"]);
+    assert!(
+        diff.contains(&format!("+Subproject commit {now}")),
+        "{diff}"
+    );
+}
+
+#[test]
+fn test_a_job_in_two_repositories_is_gated_once_on_both_heads() {
+    let m = Machine::new();
+    let lanterns = m.sibling();
+    let repos = [
+        (".".to_string(), m.checkout()),
+        ("lanterns".to_string(), lanterns.clone()),
+    ];
+    let dir = m.job_in(REPORT, &repos);
+    let tree = dir.join("tree");
+    fs::write(tree.join("lanterns/oil.txt"), "full\n").unwrap();
+    let head = m.move_head("hive.txt", "pollen\n");
+    let other = Machine::move_head_of(&lanterns, "glow.txt");
+    let gate = "test -e hive.txt && test -e kite.txt && test -e lanterns/glow.txt && test -e lanterns/oil.txt";
+
+    let settled = settle_with(&m, &dir, gate, "", REPORT).unwrap();
+
+    assert_eq!(settled.gated.as_deref(), Some(head.as_str()));
+    assert_eq!(git_in(&tree, &["rev-parse", "HEAD"]), head);
+    assert_eq!(
+        git_in(&tree.join("lanterns"), &["rev-parse", "HEAD"]),
+        other
+    );
+    let parts = job::meta(&dir).unwrap().parts;
+    let bases: Vec<&str> = parts.iter().map(|p| p.base.as_str()).collect();
+    assert_eq!(bases, [head.as_str(), other.as_str()]);
 }

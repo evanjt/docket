@@ -730,6 +730,21 @@ pub fn meta(dir: &Path) -> Option<Meta> {
     serde_json::from_str(&read(dir, "meta.json")?).ok()
 }
 
+/// The commit the part of a job in `repo` is taken against recorded as `base`.
+///
+/// # Errors
+/// The job's record cannot be read or written, or has no such part.
+pub fn set_part_base(dir: &Path, repo: &str, base: &str) -> Result<(), String> {
+    let mut m = meta(dir).ok_or_else(|| format!("{}: no job here", dir.display()))?;
+    let part = m
+        .parts
+        .iter_mut()
+        .find(|p| p.repo == repo)
+        .ok_or_else(|| format!("{}: no part {repo}", dir.display()))?;
+    part.base = base.to_string();
+    write_meta(dir, &m)
+}
+
 /// The commit a job's change is taken against recorded as `base`, once its change is carried onto
 /// that commit.
 ///
@@ -738,7 +753,11 @@ pub fn meta(dir: &Path) -> Option<Meta> {
 pub fn set_base(dir: &Path, base: &str) -> Result<(), String> {
     let mut m = meta(dir).ok_or_else(|| format!("{}: no job here", dir.display()))?;
     m.base = Some(base.to_string());
-    let text = serde_json::to_string_pretty(&m).map_err(|e| e.to_string())?;
+    write_meta(dir, &m)
+}
+
+fn write_meta(dir: &Path, m: &Meta) -> Result<(), String> {
+    let text = serde_json::to_string_pretty(m).map_err(|e| e.to_string())?;
     let part = dir.join("meta.json.part");
     fs::write(&part, text).map_err(|e| format!("{}: {e}", part.display()))?;
     fs::rename(&part, dir.join("meta.json")).map_err(|e| format!("{}: {e}", dir.display()))
@@ -1102,45 +1121,47 @@ fn reset_submodules_from(worktree: &Path, checkout: Option<&Path>) -> Result<(),
         }
         let source = checkout.map(|c| c.join(&path)).filter(|s| s != &inside);
         let at = |args: &[&str]| git(&inside, args).map_err(|e| format!("{path}: {e}"));
-        let has_pin = || {
-            git(
-                &inside,
-                &["cat-file", "-e", &format!("{pinned}^{{commit}}")],
-            )
-            .is_ok()
-        };
-        if !has_pin() {
-            if let Some(s) = source.as_ref().filter(|s| is_repository(s)) {
-                let _ = git(
-                    &inside,
-                    &[
-                        "fetch",
-                        "--quiet",
-                        &s.display().to_string(),
-                        "+refs/heads/*:refs/remotes/checkout/*",
-                        &pinned,
-                    ],
-                );
-            }
-        }
-        if !has_pin() {
-            let _ = git(&inside, &["fetch", "--quiet", "origin", &pinned]);
-        }
-        if !has_pin() {
-            let looked = source.map_or_else(
-                || "origin".to_string(),
-                |s| format!("{} and origin", s.display()),
-            );
-            return Err(format!(
-                "{path}: the pinned commit {pinned} is in neither {looked}"
-            ));
-        }
+        fetch_pin(&inside, &pinned, source.as_deref()).map_err(|e| format!("{path}: {e}"))?;
         at(&["checkout", "--quiet", "--force", "--detach", &pinned])?;
         at(&["reset", "--quiet", "--hard"])?;
         at(&["clean", "--quiet", "-ffd"])?;
         reset_submodules_from(&inside, source.as_deref())?;
     }
     Ok(())
+}
+
+/// The commit `pinned` made present in the repository `inside`, fetched from the same submodule in
+/// the machine's checkout, `source`, else from its origin.
+///
+/// # Errors
+/// The commit is in neither.
+pub(crate) fn fetch_pin(inside: &Path, pinned: &str, source: Option<&Path>) -> Result<(), String> {
+    let has_pin = || git(inside, &["cat-file", "-e", &format!("{pinned}^{{commit}}")]).is_ok();
+    if !has_pin() {
+        if let Some(s) = source.filter(|s| is_repository(s)) {
+            let _ = git(
+                inside,
+                &[
+                    "fetch",
+                    "--quiet",
+                    &s.display().to_string(),
+                    "+refs/heads/*:refs/remotes/checkout/*",
+                    pinned,
+                ],
+            );
+        }
+    }
+    if !has_pin() {
+        let _ = git(inside, &["fetch", "--quiet", "origin", pinned]);
+    }
+    if has_pin() {
+        return Ok(());
+    }
+    let looked = source.map_or_else(
+        || "origin".to_string(),
+        |s| format!("{} and origin", s.display()),
+    );
+    Err(format!("the pinned commit {pinned} is in neither {looked}"))
 }
 
 fn git(checkout: &Path, args: &[&str]) -> Result<String, String> {

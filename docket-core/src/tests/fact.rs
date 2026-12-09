@@ -572,3 +572,29 @@ fn test_canary_is_a_fact_with_no_default() {
     assert_eq!(effective(&skills(&[]), "canary"), None);
     assert!(check("canary", "cargo test --workspace").is_ok());
 }
+
+fn pairs(table: &'static [(&str, &str)]) -> usize {
+    table.len()
+}
+
+fn names(table: &'static [&str]) -> usize {
+    table.len()
+}
+
+#[test]
+fn test_fact_tables_are_slices() {
+    assert!(pairs(FACTS) > 0);
+    assert!(pairs(DEFAULTS) > 0);
+    assert!(pairs(COMPUTED) > 0);
+    assert!(names(RETIRED) > 0);
+    assert!(names(COUNTS) > 0);
+    assert!(names(MODEL_KEYS) > 0);
+    assert!(names(AGENT_SETTINGS) > 0);
+    assert!(names(WRITTEN) > 0);
+    assert!(names(NEEDED) > 0);
+    assert!(choices(CHOICES) > 0);
+}
+
+fn choices(table: &'static [(&str, &[&str])]) -> usize {
+    table.len()
+}

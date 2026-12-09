@@ -1309,6 +1309,12 @@ fn test_a_build_claimed_before_a_squash_lands_as_one_commit_on_the_squashed_head
     assert!(out.status.success(), "{}", text(&out));
     let squashed = sh(&alpha, "git rev-parse main");
     assert_ne!(squashed, landed);
+    let beta = w.home("beta").join("src/p");
+    assert_eq!(
+        sh(&beta, "git rev-parse refs/docket/head/main"),
+        squashed,
+        "the squashed head is shared with the other machine"
+    );
     assert_eq!(
         sh(&alpha, &format!("git rev-parse {squashed}^{{tree}}")),
         sh(&alpha, &format!("git rev-parse {landed}^{{tree}}"))

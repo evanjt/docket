@@ -325,15 +325,15 @@ pub fn carry_in(
 /// A build's change as one commit, `carried`, whose parent `from` is its base: both with each
 /// submodule the build moved pinned where the head will pin it, so the parent's replay never
 /// conflicts on a pin.
-struct Prepared {
-    from: String,
-    carried: String,
-    pins: Vec<Pinned>,
+pub(crate) struct Prepared {
+    pub from: String,
+    pub carried: String,
+    pub pins: Vec<Pinned>,
 }
 
 /// The build from `base` to `tip` prepared to be carried onto `head`, each submodule it moved
 /// replayed first in `repo`'s repository of it; the submodules' conflicting files instead.
-fn prepare(
+pub(crate) fn prepare(
     dir: &Path,
     repo: &Path,
     base: &str,

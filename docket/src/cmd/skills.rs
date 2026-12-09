@@ -200,7 +200,7 @@ pub fn values(
     let mut out = BTreeMap::new();
     for (k, _) in FACTS {
         let text = match fact::layered(&project, owner, k) {
-            Some((v, layer)) if fact::AGENT_SETTINGS.contains(&k) => {
+            Some((v, layer)) if fact::AGENT_SETTINGS.contains(k) => {
                 format!("{v}  ({})", layer.name())
             }
             Some((v, _)) => v,
@@ -216,7 +216,7 @@ pub fn values(
 pub fn facts_text(values: &BTreeMap<String, String>) -> String {
     let mut out = String::new();
     let hang = format!("\n{}", " ".repeat(12));
-    for (k, what) in FACTS {
+    for (k, what) in FACTS.iter().copied() {
         let value = values.get(k).map_or("", String::as_str);
         out.push_str(&format!("  {k:<9} {value}").replace('\n', &hang));
         out.push('\n');

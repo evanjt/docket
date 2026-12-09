@@ -606,9 +606,12 @@ pub enum Cmd {
         range: Option<String>,
     },
     /// citations that no longer resolve
-    Stale {
+    Citations {
         #[arg(long)]
         open_only: bool,
+    },
+    /// job and kept branches nothing needs, and whether each holds commits the work ref lacks
+    Stale {
         /// delete the job branches nothing needs that hold no commits the work ref lacks
         #[arg(long)]
         prune: bool,
@@ -995,10 +998,39 @@ const GROUPS: [(&str, &[&str]); 3] = [
     (
         "Agent",
         &[
-            "next", "list", "complex", "show", "log", "new", "add", "start", "unclaim", "close",
-            "land", "drop", "reopen", "wait", "dep", "resume", "ask", "decide", "rate", "priority",
-            "edit", "label", "link", "parent", "search", "similar", "deps", "files", "check",
-            "stale", "squash", "rebase",
+            "next",
+            "list",
+            "complex",
+            "show",
+            "log",
+            "new",
+            "add",
+            "start",
+            "unclaim",
+            "close",
+            "land",
+            "drop",
+            "reopen",
+            "wait",
+            "dep",
+            "resume",
+            "ask",
+            "decide",
+            "rate",
+            "priority",
+            "edit",
+            "label",
+            "link",
+            "parent",
+            "search",
+            "similar",
+            "deps",
+            "files",
+            "check",
+            "citations",
+            "stale",
+            "squash",
+            "rebase",
         ],
     ),
     ("Lead", &["wip", "machines"]),

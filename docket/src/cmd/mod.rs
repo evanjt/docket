@@ -86,7 +86,8 @@ pub fn run(ctx: &mut Ctx, cmd: Option<&Cmd>) -> Result<i32> {
             },
         ),
         Cmd::Check { deep } => status::check(ctx, *deep),
-        Cmd::Stale { open_only, prune } => audit::stale(ctx, *open_only, *prune),
+        Cmd::Citations { open_only } => audit::citations(ctx, *open_only),
+        Cmd::Stale { prune } => audit::stale(ctx, *prune),
         Cmd::Squash {
             pushed: Some(reference),
             range,

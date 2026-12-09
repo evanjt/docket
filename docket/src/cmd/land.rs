@@ -611,6 +611,39 @@ pub fn hold_for_squash(ctx: &Ctx, slug: &str) -> Result<Squashing> {
     Ok(held)
 }
 
+/// The work branch's new head, `tip`, pushed from `repo` to every machine's checkout under
+/// `refs/docket/head/<work>`, forced since a squash rewrites it, with the commits it pins in each
+/// submodule, so a job's settle step gates its change on the head it will land on. A machine
+/// that cannot be reached is said on standard error: the landing stands.
+pub fn share_head(ctx: &mut Ctx, slug: &str, repo: &Path, work: &str, tip: &str) {
+    let (machines, here) = match (crate::cmd::dispatch::machines(ctx), ctx.host()) {
+        (Ok(m), Ok(h)) => (m, h),
+        (Err(e), _) | (_, Err(e)) => {
+            eprintln!("the head was shared with no machine: {e}");
+            return;
+        }
+    };
+    let refspec = format!("+{tip}:{}", crate::settle::head_ref(work));
+    for m in &machines {
+        let via = crate::dispatch::Via::of(m, &here);
+        let shared = via
+            .docket(&crate::cmd::dispatch::where_args(slug, None))
+            .and_then(|checkout| {
+                let url = via.git_url(&checkout);
+                crate::dispatch::push_to_machine(repo, &url, &refspec)?;
+                Ok(crate::dispatch::push_pins(repo, tip, &url))
+            });
+        match shared {
+            Ok(missed) => {
+                for why in missed {
+                    eprintln!("{}: a pin of the head was not shared, {why}", m.name);
+                }
+            }
+            Err(why) => eprintln!("{}: the head was not shared, {why}", m.name),
+        }
+    }
+}
+
 /// The gate run started again for the builds queued while a squash held the lock, when a `gate`
 /// fact is set and any wait; whether one was started.
 pub fn restart(ctx: &mut Ctx, slug: &str) -> bool {
@@ -1407,43 +1440,10 @@ impl Run<'_> {
                 eprintln!("{}: {why}", m.row.id);
             }
         }
-        self.share_head(ctx, tip);
+        share_head(ctx, self.slug, &self.here.repo, self.work, tip);
         self.close(ctx, merged)?;
         self.canary_after_landing();
         Ok(())
-    }
-
-    /// The work branch's new head, `tip`, pushed to every machine's checkout under
-    /// `refs/docket/head/<work>`, forced since a squash rewrites it, with the commits it pins in each
-    /// submodule, so a job's settle step gates its change on the head it will land on. A machine
-    /// that cannot be reached is said on standard error: the landing stands.
-    fn share_head(&self, ctx: &mut Ctx, tip: &str) {
-        let (machines, here) = match (crate::cmd::dispatch::machines(ctx), ctx.host()) {
-            (Ok(m), Ok(h)) => (m, h),
-            (Err(e), _) | (_, Err(e)) => {
-                eprintln!("the head was shared with no machine: {e}");
-                return;
-            }
-        };
-        let refspec = format!("+{tip}:{}", crate::settle::head_ref(self.work));
-        for m in &machines {
-            let via = crate::dispatch::Via::of(m, &here);
-            let shared = via
-                .docket(&crate::cmd::dispatch::where_args(self.slug, None))
-                .and_then(|checkout| {
-                    let url = via.git_url(&checkout);
-                    crate::dispatch::push_to_machine(&self.here.repo, &url, &refspec)?;
-                    Ok(crate::dispatch::push_pins(&self.here.repo, tip, &url))
-                });
-            match shared {
-                Ok(missed) => {
-                    for why in missed {
-                        eprintln!("{}: a pin of the head was not shared, {why}", m.name);
-                    }
-                }
-                Err(why) => eprintln!("{}: the head was not shared, {why}", m.name),
-            }
-        }
     }
 
     /// Each build carried onto the worktree's head as one commit under its commit's subject: its

@@ -7,7 +7,10 @@
 //! The head is the work branch's tip the lander shares with each machine under [`head_ref`]. The
 //! change is carried as a three-way merge from the job's base, in no index of the job's and no
 //! stash: the worktree ends on the head with the change uncommitted, and the job's recorded base
-//! becomes that head, so the lead's collect commits onto it.
+//! becomes that head, so the lead's collect commits onto it. A submodule the change moved is
+//! replayed in its own repository onto the commit the head pins, and one with edits of its own is
+//! checked out there with them kept; a submodule the head moved is checked out at its new pin. A
+//! job in several repositories carries each onto its own head and gates once in the job directory.
 //!
 //! What the step decides is written as `settled.json` in the job's directory, which the job's row
 //! reads as its report: `DONE gated <sha>` on a pass, DONE with a note when the head fails the gate
@@ -82,21 +85,58 @@ pub struct Plan<'a> {
 
 /// The settle step of the job in `dir`, for a build whose session ended DONE with a change. Returns
 /// what it decided, also written as `settled.json`; `None` when the job is no build, its last
-/// session reported otherwise or left no change, and that session's own report stands. A job in
-/// several repositories is not settled.
+/// session reported otherwise or left no change, and that session's own report stands.
 ///
 /// # Errors
 /// The job's record cannot be read, or git fails in its worktree.
 pub fn settle(dir: &Path, plan: &Plan) -> Result<Option<Settled>, String> {
     let meta = job::meta(dir).ok_or_else(|| format!("{}: no job here", dir.display()))?;
-    if meta.role != "build" || !meta.parts.is_empty() {
+    if meta.role != "build" {
         return Ok(None);
     }
+    let tree = PathBuf::from(&meta.worktree);
+    let units = if meta.parts.is_empty() {
+        vec![Unit {
+            repo: None,
+            tree: tree.clone(),
+            base: meta.base.clone().unwrap_or_default(),
+            apart: Vec::new(),
+            prefix: String::new(),
+        }]
+    } else {
+        meta.parts
+            .iter()
+            .map(|p| {
+                let at = PathBuf::from(&p.worktree);
+                let rel = |o: &Path| {
+                    o.strip_prefix(&at)
+                        .ok()
+                        .filter(|r| !r.as_os_str().is_empty())
+                        .map(|r| r.display().to_string())
+                };
+                Unit {
+                    repo: Some(p.repo.clone()),
+                    base: p.base.clone(),
+                    apart: meta
+                        .parts
+                        .iter()
+                        .filter_map(|o| rel(Path::new(&o.worktree)))
+                        .collect(),
+                    prefix: at
+                        .strip_prefix(&tree)
+                        .map(|r| r.display().to_string())
+                        .unwrap_or_default(),
+                    tree: at,
+                }
+            })
+            .collect()
+    };
     let _marker = Marker::new(dir);
     let mut s = Step {
         dir,
         plan,
-        tree: PathBuf::from(&meta.worktree),
+        tree,
+        units,
         runner: meta.runner,
         model: meta.model,
         effort: meta.effort,
@@ -135,11 +175,58 @@ struct Failure {
     block: String,
 }
 
+/// One repository of a job: the job's worktree of it and the commit its change is taken against.
+struct Unit {
+    /// The repository as the item names it, for a job in several.
+    repo: Option<String>,
+    tree: PathBuf,
+    base: String,
+    /// The worktrees of the job's other repositories inside this one, which are not its change.
+    apart: Vec<String>,
+    /// Where `tree` sits in the job's directory, empty for its top.
+    prefix: String,
+}
+
+impl Unit {
+    /// `path`, a path in this repository, as it reads from the job's directory.
+    fn in_job(&self, path: &str) -> String {
+        if self.prefix.is_empty() {
+            path.to_string()
+        } else {
+            format!("{}/{path}", self.prefix)
+        }
+    }
+}
+
+/// What carrying every repository's change onto its head came to.
+enum Heads {
+    /// The step ends here with this.
+    Decided(Settled),
+    /// The change conflicts with the head, named first, in these files, now in the worktrees.
+    Conflicts(String, Vec<String>),
+    /// Every change is on its head, or its head had not moved.
+    Carried,
+}
+
+/// One repository's change worked out to be carried onto its head, nothing written yet.
+struct Carry {
+    unit: usize,
+    head: String,
+    /// The tree of the head with the change merged in.
+    merged: String,
+    /// Each submodule's worktree with the tree and the commit it ends on.
+    inside: Vec<(PathBuf, String, String)>,
+    /// The files the change conflicts with the head in, from the job's directory.
+    files: Vec<String>,
+}
+
 /// One job's settle step under way.
 struct Step<'a> {
     dir: &'a Path,
     plan: &'a Plan<'a>,
+    /// The job's directory of worktrees, or its one worktree.
     tree: PathBuf,
+    units: Vec<Unit>,
     runner: String,
     model: String,
     effort: Option<String>,
@@ -158,9 +245,17 @@ impl Step<'_> {
             if !matches!(said, Some(Report::Done(_))) {
                 return Ok(None);
             }
-            let mut base = row.base.clone().ok_or("the job records no base")?;
-            let snap = snapshot(&self.tree, &base)?;
-            if tree_of(&self.tree, &snap)? == tree_of(&self.tree, &base)? {
+            if self.units.iter().any(|u| u.base.is_empty()) {
+                return Err("the job records no base".into());
+            }
+            let mut snaps = Vec::new();
+            let mut changed_any = false;
+            for u in &self.units {
+                let snap = snapshot(&u.tree, &u.base, &u.apart)?;
+                changed_any |= tree_of(&u.tree, &snap)? != tree_of(&u.tree, &u.base)?;
+                snaps.push(snap);
+            }
+            if !changed_any {
                 return Ok(None);
             }
             if row.message.is_none() {
@@ -173,38 +268,38 @@ impl Step<'_> {
                 self.resume(&no_message())?;
                 continue;
             }
-            let head = self
-                .head(&base)
-                .filter(|h| *h != base && !pins_move(&self.tree, &base, h, &snap));
-            if let Some(head) = head {
-                let (merged, files) = crate::replay::merge_tree(&self.tree, &base, &head, &snap)?;
-                if !files.is_empty() && !self.can_resume() {
-                    return Ok(Some(self.decided(
-                        format!(
-                            "FAILED the change conflicts with the head {} in {}",
-                            short(&head),
-                            files.join(", ")
-                        ),
-                        None,
-                    )));
-                }
-                put(&self.tree, &merged, &head)?;
-                job::set_base(self.dir, &head)?;
-                base = head;
-                if !files.is_empty() {
-                    self.resume(&conflicts(&base, &files))?;
+            match self.carry_heads(&snaps)? {
+                Heads::Decided(d) => return Ok(Some(d)),
+                Heads::Conflicts(head, files) => {
+                    self.resume(&conflicts(&head, &files))?;
                     continue;
                 }
+                Heads::Carried => {}
             }
-            let paths = changed(&self.tree, &base)?;
+            let mut paths = Vec::new();
+            for u in &self.units {
+                for p in changed(&u.tree, &u.base, &u.apart)? {
+                    paths.push(u.in_job(&p));
+                }
+            }
+            let base = self.units[0].base.clone();
             let Err(failure) = self.gate(&base, &paths) else {
-                let tree = tree_of(&self.tree, &snapshot(&self.tree, &base)?)?;
+                let tree = tree_of(
+                    &self.tree,
+                    &snapshot(&self.tree, &base, &self.units[0].apart)?,
+                )?;
                 let mut settled = self.decided(format!("DONE gated {}", short(&base)), Some(base));
                 settled.tree = Some(tree);
                 return Ok(Some(settled));
             };
-            if self.head_checked.as_deref() != Some(base.as_str()) {
-                self.head_checked = Some(base.clone());
+            let bases = self
+                .units
+                .iter()
+                .map(|u| u.base.as_str())
+                .collect::<Vec<_>>()
+                .join(" ");
+            if self.head_checked.as_deref() != Some(bases.as_str()) {
+                self.head_checked = Some(bases);
                 if self.head_fails(&base, &paths)? {
                     return Ok(Some(self.decided(
                         format!(
@@ -229,6 +324,47 @@ impl Step<'_> {
         }
     }
 
+    /// Each repository whose head moved carried onto it, or what stops that.
+    fn carry_heads(&mut self, snaps: &[String]) -> Result<Heads, String> {
+        let mut carries = Vec::new();
+        for (i, u) in self.units.iter().enumerate() {
+            let Some(head) = self.head(u).filter(|h| *h != u.base) else {
+                continue;
+            };
+            match self.plan_carry(i, &head, &snaps[i])? {
+                Ok(c) => carries.push(c),
+                Err(files) => {
+                    return Ok(Heads::Decided(self.decided(
+                        format!(
+                            "FAILED the change to a submodule conflicts with the head {} in {}",
+                            short(&head),
+                            files.join(", ")
+                        ),
+                        None,
+                    )));
+                }
+            }
+        }
+        let files: Vec<String> = carries.iter().flat_map(|c| c.files.clone()).collect();
+        if !files.is_empty() && !self.can_resume() {
+            return Ok(Heads::Decided(self.decided(
+                format!(
+                    "FAILED the change conflicts with the head {} in {}",
+                    short(&carries[0].head),
+                    files.join(", ")
+                ),
+                None,
+            )));
+        }
+        for c in &carries {
+            self.apply(c)?;
+        }
+        Ok(match carries.first() {
+            Some(c) if !files.is_empty() => Heads::Conflicts(c.head.clone(), files),
+            _ => Heads::Carried,
+        })
+    }
+
     fn decided(&self, report: String, gated: Option<String>) -> Settled {
         Settled {
             report,
@@ -240,8 +376,8 @@ impl Step<'_> {
 
     /// The newest head this machine was given: the work branch's when named, else the shared head
     /// that holds `base` and was committed last.
-    fn head(&self, base: &str) -> Option<String> {
-        let tree = &self.tree;
+    fn head(&self, unit: &Unit) -> Option<String> {
+        let (tree, base) = (&unit.tree, unit.base.as_str());
         if let Some(work) = self.plan.work {
             return commit(tree, &head_ref(work));
         }
@@ -363,26 +499,161 @@ impl Step<'_> {
         })
     }
 
-    /// Whether `head` fails the gate on its own on `paths`: the change set aside in a commit, the
-    /// worktree reset to the head with its ignored files kept, gated, and the change put back.
+    /// Whether the heads fail the gate on their own on `paths`: each change set aside in a commit,
+    /// each worktree and submodule reset to its head with ignored files kept, gated, and the
+    /// changes put back.
     fn head_fails(&mut self, head: &str, paths: &[String]) -> Result<bool, String> {
-        let snap = snapshot(&self.tree, head)?;
-        git(&self.tree, &["reset", "--hard", "--quiet", head])?;
-        git(&self.tree, &["clean", "-fdq"])?;
+        let mut aside = Vec::new();
+        for u in &self.units {
+            aside.push(Aside::of(u)?);
+        }
+        for (u, a) in self.units.iter().zip(&aside) {
+            git(&u.tree, &["reset", "--hard", "--quiet", &u.base])?;
+            git(&u.tree, &["clean", "-fdq"])?;
+            for (inside, _, _) in &a.subs {
+                let rel = inside.strip_prefix(&u.tree).unwrap_or(inside);
+                let links = job::gitlinks(&u.tree, &["ls-tree", "-r", "-z", &u.base], 2)?;
+                if let Some((_, pin)) = links.iter().find(|(p, _)| Path::new(p) == rel) {
+                    put(inside, &tree_of(inside, pin)?, pin)?;
+                }
+            }
+        }
         let fails = self.gate(head, paths).is_err();
-        put(&self.tree, &tree_of(&self.tree, &snap)?, head)?;
+        for (u, a) in self.units.iter().zip(&aside) {
+            put(&u.tree, &tree_of(&u.tree, &a.snap)?, &u.base)?;
+            for (inside, was, snap) in &a.subs {
+                put(inside, &tree_of(inside, snap)?, was)?;
+            }
+        }
         Ok(fails)
+    }
+
+    /// `unit`'s change worked out to be carried onto `head`: each submodule the change moved
+    /// replayed in its own repository onto the commit the head pins, and the commit each
+    /// submodule's worktree ends on, with its edits kept. The files of a submodule's own conflict
+    /// instead when its replay conflicts.
+    fn plan_carry(
+        &self,
+        i: usize,
+        head: &str,
+        snap: &str,
+    ) -> Result<Result<Carry, Vec<String>>, String> {
+        let u = &self.units[i];
+        let checkout = machine_checkout(&u.tree);
+        for (path, pin) in job::gitlinks(&u.tree, &["ls-tree", "-r", "-z", head], 2)? {
+            let inside = u.tree.join(&path);
+            if job::is_repository(&inside) {
+                let from = checkout.as_ref().map(|c| c.join(&path));
+                job::fetch_pin(&inside, &pin, from.as_deref())
+                    .map_err(|e| format!("{path}: {e}"))?;
+            }
+        }
+        let prepared =
+            match crate::replay::prepare(&u.tree, &u.tree, &u.base, snap, head, "settle")? {
+                Ok(p) => p,
+                Err(files) => return Ok(Err(files)),
+            };
+        let (merged, parent_files) =
+            crate::replay::merge_tree(&u.tree, &prepared.from, head, &prepared.carried)?;
+        let mut files: Vec<String> = parent_files.iter().map(|f| u.in_job(f)).collect();
+        let mut inside = Vec::new();
+        for (path, pin) in job::gitlinks(&u.tree, &["ls-tree", "-r", "-z", &merged], 2)? {
+            let at = u.tree.join(&path);
+            if !job::is_repository(&at) {
+                continue;
+            }
+            let was = git(&at, &["rev-parse", "HEAD"])?;
+            let edits = snapshot(&at, &was, &[])?;
+            let dirty = tree_of(&at, &edits)? != tree_of(&at, &was)?;
+            if !dirty && was == pin {
+                continue;
+            }
+            let tree = if dirty {
+                let (t, f) = crate::replay::merge_tree(&at, &was, &pin, &edits)?;
+                files.extend(f.iter().map(|f| u.in_job(&format!("{path}/{f}"))));
+                t
+            } else {
+                tree_of(&at, &pin)?
+            };
+            inside.push((at, tree, pin));
+        }
+        Ok(Ok(Carry {
+            unit: i,
+            head: head.to_string(),
+            merged,
+            inside,
+            files,
+        }))
+    }
+
+    /// `c` written: the worktree on the head with the change uncommitted, each submodule on its
+    /// commit with its edits, and the head recorded as the base.
+    fn apply(&mut self, c: &Carry) -> Result<(), String> {
+        let u = &mut self.units[c.unit];
+        put(&u.tree, &c.merged, &c.head)?;
+        for (at, tree, pin) in &c.inside {
+            git(at, &["checkout", "--quiet", "--detach"])?;
+            put(at, tree, pin)?;
+        }
+        match &u.repo {
+            Some(repo) => job::set_part_base(self.dir, repo, &c.head)?,
+            None => job::set_base(self.dir, &c.head)?,
+        }
+        u.base.clone_from(&c.head);
+        Ok(())
     }
 }
 
+/// A repository's worktree and each submodule's set aside as commits, to be put back.
+struct Aside {
+    snap: String,
+    /// Each submodule's worktree, its commit and a commit of its worktree on that.
+    subs: Vec<(PathBuf, String, String)>,
+}
+
+impl Aside {
+    fn of(u: &Unit) -> Result<Self, String> {
+        let mut subs = Vec::new();
+        for (path, _) in job::gitlinks(&u.tree, &["ls-tree", "-r", "-z", &u.base], 2)? {
+            let at = u.tree.join(path);
+            if job::is_repository(&at) {
+                let was = git(&at, &["rev-parse", "HEAD"])?;
+                let snap = snapshot(&at, &was, &[])?;
+                subs.push((at, was, snap));
+            }
+        }
+        Ok(Self {
+            snap: snapshot(&u.tree, &u.base, &u.apart)?,
+            subs,
+        })
+    }
+}
+
+/// The checkout of the repository a worktree belongs to, which holds the commits the lander shares.
+fn machine_checkout(tree: &Path) -> Option<PathBuf> {
+    git(
+        tree,
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+    )
+    .ok()
+    .and_then(|common| Path::new(&common).parent().map(Path::to_path_buf))
+}
+
 /// What the worktree holds, tracked and untracked files alike, as a commit on `parent`, read through
-/// an index of its own so the job's index is left as it is.
-fn snapshot(tree: &Path, parent: &str) -> Result<String, String> {
+/// an index of its own so the job's index is left as it is. The worktrees of `apart` inside it
+/// belong to other repositories and are left out.
+fn snapshot(tree: &Path, parent: &str, apart: &[String]) -> Result<String, String> {
     let index = scratch("index");
     let at = Some(index.as_path());
+    let mut add = vec!["add".to_string(), "-A".into(), "--".into(), ".".into()];
+    add.extend(apart.iter().map(|a| format!(":(exclude,literal){a}")));
     let made = (|| {
         index_git(tree, at, &["read-tree", "HEAD"])?;
-        index_git(tree, at, &["add", "-A", "--", "."])?;
+        index_git(
+            tree,
+            at,
+            &add.iter().map(String::as_str).collect::<Vec<_>>(),
+        )?;
         index_git(tree, at, &["write-tree"])
     })();
     let _ = fs::remove_file(&index);
@@ -418,30 +689,12 @@ fn throwaway(dir: &Path, tree: &str, parent: &str) -> Result<String, String> {
 }
 
 /// The paths the worktree's change touches against `base`.
-fn changed(tree: &Path, base: &str) -> Result<Vec<String>, String> {
-    let snap = snapshot(tree, base)?;
+fn changed(tree: &Path, base: &str, apart: &[String]) -> Result<Vec<String>, String> {
+    let snap = snapshot(tree, base, apart)?;
     Ok(git(tree, &["diff", "--name-only", base, &snap])?
         .lines()
         .map(str::to_string)
         .collect())
-}
-
-/// Whether carrying the change onto `head` would move a submodule: the head or the change pins
-/// one anew, or a submodule checked out here holds edits of its own. The carry resets only this
-/// repository's files, so such a change is gated where it was made, on its own base.
-fn pins_move(tree: &Path, base: &str, head: &str, snap: &str) -> bool {
-    let links = |rev: &str| job::gitlinks(tree, &["ls-tree", "-r", "-z", rev], 2).ok();
-    let (Some(at_base), Some(at_head), Some(at_snap)) = (links(base), links(head), links(snap))
-    else {
-        return true;
-    };
-    at_base != at_head
-        || at_base != at_snap
-        || at_base.iter().any(|(path, _)| {
-            let inside = tree.join(path);
-            job::is_repository(&inside)
-                && git(&inside, &["status", "--porcelain"]).is_ok_and(|s| !s.is_empty())
-        })
 }
 
 fn tree_of(dir: &Path, commit: &str) -> Result<String, String> {

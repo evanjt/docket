@@ -912,7 +912,7 @@ pub fn prune_job_branches(dirs: &[PathBuf], stale: &[StaleBranch]) -> Vec<String
 
 /// # Errors
 /// The project has no root on this machine, or the server refuses.
-pub fn stale(ctx: &mut Ctx, open_only: bool, prune: bool) -> Result<i32> {
+pub fn citations(ctx: &mut Ctx, open_only: bool) -> Result<i32> {
     let slug = ctx.project()?;
     let project = ctx.project_row(&slug)?;
     let roots: Vec<String> = ctx
@@ -987,6 +987,16 @@ pub fn stale(ctx: &mut Ctx, open_only: bool, prune: bool) -> Result<i32> {
     let closed = closed_off_integration(ctx, &slug, &project)?;
     print_stale(ctx, &found_none, &gone, search.len());
     print_closed(ctx, &closed);
+    Ok(0)
+}
+
+/// List the job and kept branches nothing needs; with `prune`, delete those holding no unlanded work.
+///
+/// # Errors
+/// The server refuses.
+pub fn stale(ctx: &mut Ctx, prune: bool) -> Result<i32> {
+    let slug = ctx.project()?;
+    let project = ctx.project_row(&slug)?;
     job_branches(ctx, &slug, &project, prune)?;
     Ok(0)
 }
@@ -1023,7 +1033,7 @@ fn job_branches(ctx: &mut Ctx, slug: &str, project: &Value, prune: bool) -> Resu
             named.insert(r.branch);
         }
     }
-    kept_branches(&dirs, prune, ctx.json);
+    kept_branches(&dirs, project["integration_ref"].as_str(), prune, ctx.json);
     let stale = stale_job_branches(
         &dirs,
         project["integration_ref"].as_str(),
@@ -1067,12 +1077,23 @@ fn job_branches(ctx: &mut Ctx, slug: &str, project: &Value, prune: bool) -> Resu
 /// The days a kept branch stays before `--prune` removes it.
 const KEPT_DAYS: i64 = 14;
 
-/// The `kept/*` branches a discard left, listed with their age; with `prune`, those older than
-/// [`KEPT_DAYS`] days are deleted.
-fn kept_branches(dirs: &[PathBuf], prune: bool, json: bool) {
+/// A `kept/*` branch a discard left.
+#[derive(Debug, PartialEq, Eq)]
+pub struct KeptBranch {
+    pub name: String,
+    /// Whole days since its last commit.
+    pub age: i64,
+    /// Commits on it whose patch is not on the work ref, or `None` when git could not compare.
+    pub unique: Option<usize>,
+}
+
+/// The `kept/*` branches in these directories, once each, with their age and how many commits
+/// each holds that the work ref lacks.
+#[must_use]
+pub fn kept_job_branches(dirs: &[PathBuf], work_ref: Option<&str>) -> Vec<KeptBranch> {
     let now = i64::try_from(crate::job::now()).unwrap_or(i64::MAX);
-    let mut seen: HashSet<String> = HashSet::new();
-    let mut rows: Vec<(String, i64, bool)> = Vec::new();
+    let target = work_ref.filter(|r| !r.is_empty()).unwrap_or("HEAD");
+    let mut rows: Vec<KeptBranch> = Vec::new();
     for d in dirs {
         let listed = local::git(
             &[
@@ -1087,22 +1108,41 @@ fn kept_branches(dirs: &[PathBuf], prune: bool, json: bool) {
             let Some((name, at)) = line.rsplit_once(' ') else {
                 continue;
             };
-            let age = (now - at.parse::<i64>().unwrap_or(now)) / 86_400;
-            if !seen.insert(name.to_string()) {
+            if rows.iter().any(|b| b.name == name) {
                 continue;
             }
-            let removed =
-                prune && age > KEPT_DAYS && local::git(&["branch", "-D", name], d).is_some();
-            rows.push((name.to_string(), age, removed));
+            let unique = local::git(&["cherry", target, name], d)
+                .map(|o| o.lines().filter(|l| l.starts_with('+')).count());
+            rows.push(KeptBranch {
+                name: name.to_string(),
+                age: (now - at.parse::<i64>().unwrap_or(now)) / 86_400,
+                unique,
+            });
         }
     }
+    rows
+}
+
+/// List the `kept/*` branches; with `prune`, delete those older than [`KEPT_DAYS`] days.
+fn kept_branches(dirs: &[PathBuf], work_ref: Option<&str>, prune: bool, json: bool) {
+    let rows = kept_job_branches(dirs, work_ref);
     if rows.is_empty() || json {
         return;
     }
     println!("\nKept branches of discarded jobs:");
-    for (name, age, removed) in rows {
+    for b in rows {
+        let held = match b.unique {
+            Some(0) => "no commits the work ref lacks".to_string(),
+            Some(n) => format!("{n} commits the work ref lacks"),
+            None => "the work ref is not in its repository".to_string(),
+        };
+        let removed = prune
+            && b.age > KEPT_DAYS
+            && dirs
+                .iter()
+                .any(|d| local::git(&["branch", "-D", &b.name], d).is_some());
         let done = if removed { ", removed" } else { "" };
-        println!("  {name}  {age} days old{done}");
+        println!("  {}  {} days old; {held}{done}", b.name, b.age);
     }
     if !prune {
         println!("docket stale --prune removes those older than {KEPT_DAYS} days.");

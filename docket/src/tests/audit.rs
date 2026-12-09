@@ -361,3 +361,26 @@ fn test_prune_keeps_a_job_branch_in_a_repository_without_the_work_ref() {
     let left = git_in(&second, &["branch", "--format=%(refname:short)"]);
     assert!(left.lines().any(|l| l == "lead/x9-1"));
 }
+
+#[test]
+fn test_kept_branches_report_commits_the_work_ref_lacks() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    git_in(dir, &["init", "-b", "main"]);
+    commit_file(dir, "base", "base");
+    git_in(dir, &["checkout", "-b", "kept/a1-100"]);
+    let landed = commit_file(dir, "one", "1");
+    git_in(dir, &["checkout", "main"]);
+    git_in(dir, &["cherry-pick", &landed]);
+    git_in(dir, &["checkout", "-b", "kept/a2-200"]);
+    commit_file(dir, "two", "2");
+    git_in(dir, &["checkout", "main"]);
+
+    let rows = kept_job_branches(&[dir.to_path_buf()], Some("main"));
+    let summary: Vec<(&str, Option<usize>)> =
+        rows.iter().map(|b| (b.name.as_str(), b.unique)).collect();
+    assert_eq!(
+        summary,
+        [("kept/a1-100", Some(0)), ("kept/a2-200", Some(1))]
+    );
+}

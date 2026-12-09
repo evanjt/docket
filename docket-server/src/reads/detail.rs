@@ -257,7 +257,7 @@ struct Citation {
     kind: String,
 }
 
-/// Every path an item of the project cites with its line and link kind, once per item, for `docket stale` to resolve on its host.
+/// Every path an item of the project cites with its line and link kind, once per item, for `docket citations` to resolve on its host.
 ///
 /// # Errors
 /// 404 for an unknown project.
@@ -300,7 +300,7 @@ struct OpenBody {
     body: String,
 }
 
-/// The id and body of every open item of the project, for `docket stale` to find the branches they name.
+/// The id and body of every open item of the project, for `docket citations` to find the branches they name.
 ///
 /// # Errors
 /// 404 for an unknown project.

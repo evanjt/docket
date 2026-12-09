@@ -6,7 +6,7 @@ use crate::item::Refused;
 use crate::text::quoted;
 
 /// Every fact a project carries, in the order `docket skills` prints them, with its one-line meaning.
-pub const FACTS: [(&str, &str); 34] = [
+pub const FACTS: &[(&str, &str)] = &[
     ("owner", "the owner's name, as the skills address them"),
     (
         "worktree",
@@ -141,7 +141,7 @@ pub const FACTS: [(&str, &str); 34] = [
 
 /// Facts the old fleet loop read, gone with it: machines and the `models` fact took their place. A
 /// stored value stays in the database and is no longer shown.
-pub const RETIRED: [&str; 23] = [
+pub const RETIRED: &[&str] = &[
     "remote",
     "mirror_exclude",
     "remote_prepare",
@@ -177,11 +177,10 @@ pub const DEFAULT_MODELS: &str = "high=claude:default medium=claude:default low=
 
 /// The facts that describe the owner's runners and pace, not the project: each resolves from the
 /// project's value, then the owner-level value held on the server, then the built-in default.
-pub const AGENT_SETTINGS: [&str; 5] =
-    ["models", "job_timeout", "stale_claim", "lead_lapse", "mode"];
+pub const AGENT_SETTINGS: &[&str] = &["models", "job_timeout", "stale_claim", "lead_lapse", "mode"];
 
 /// The value a fact takes when neither the project nor the owner sets one.
-pub const DEFAULTS: [(&str, &str); 16] = [
+pub const DEFAULTS: &[(&str, &str)] = &[
     ("models", DEFAULT_MODELS),
     ("owner", "the owner"),
     ("checkout", "."),
@@ -201,10 +200,10 @@ pub const DEFAULTS: [(&str, &str); 16] = [
 ];
 
 /// Facts docket writes itself, never set by hand.
-pub const WRITTEN: [&str; 2] = ["flow", "releases"];
+pub const WRITTEN: &[&str] = &["flow", "releases"];
 
 /// Facts without which a lead cannot dispatch: the models its jobs run on.
-pub const NEEDED: [&str; 1] = ["models"];
+pub const NEEDED: &[&str] = &["models"];
 
 #[must_use]
 pub fn meaning(key: &str) -> Option<&'static str> {
@@ -394,14 +393,14 @@ pub fn known(skills: &BTreeMap<String, String>) -> BTreeMap<String, String> {
 }
 
 /// The values a fact may take, checked when it is set so the loop never reads a typo.
-pub const CHOICES: [(&str, &[&str]); 3] = [
+pub const CHOICES: &[(&str, &[&str])] = &[
     ("mode", &["run", "drain", "pause"]),
     ("dispatch_overlap", &["hold", "allow"]),
     ("land_bisect", &["on", "off"]),
 ];
 
 /// Facts that hold a whole number above 0.
-pub const COUNTS: [&str; 11] = [
+pub const COUNTS: &[&str] = &[
     "stale_claim",
     "job_timeout",
     "job_gate_tries",
@@ -416,13 +415,13 @@ pub const COUNTS: [&str; 11] = [
 ];
 
 /// The keys a `models` entry may name: a build's complexity, then the audit, plan and lead roles.
-pub const MODEL_KEYS: [&str; 7] = ["high", "medium", "low", "unrated", "audit", "plan", "lead"];
+pub const MODEL_KEYS: &[&str] = &["high", "medium", "low", "unrated", "audit", "plan", "lead"];
 
 /// The runners a job can run on.
-pub const RUNNERS: [&str; 2] = crate::machine::RUNNERS;
+pub const RUNNERS: &[&str] = &crate::machine::RUNNERS;
 
 /// What `docket skills KEY` also answers, worked out rather than set, for scripts.
-pub const COMPUTED: [(&str, &str); 3] = [
+pub const COMPUTED: &[(&str, &str)] = &[
     ("root", "the project's root on this host"),
     ("slug", "the project's slug"),
     (

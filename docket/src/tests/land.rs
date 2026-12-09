@@ -120,6 +120,61 @@ fn test_the_failed_gate_note_is_the_logs_last_lines() {
     assert_eq!(got, "line 28\nline 29\nline 30");
 }
 
+fn numbered(n: usize) -> String {
+    (1..=n)
+        .map(|n| format!("line {n}"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[test]
+fn test_a_failed_gate_note_carries_the_summary_capped_and_names_the_whole_log() {
+    let whole = numbered(500);
+    let block = "FAIL widget\n  expected 3, got 4";
+    let note = gate_note(
+        "exit status: 1",
+        &whole,
+        Some(block),
+        80,
+        "box:/r/logs/b.log",
+    );
+    assert!(note.contains("box:/r/logs/b.log"), "{note}");
+    assert!(note.contains(block), "{note}");
+    assert!(!note.contains("line 500"), "{note}");
+    let long = gate_note("s", &whole, Some(&numbered(400)), 80, "m:p");
+    assert!(
+        long.contains("line 300") && !long.contains("line 301"),
+        "{long}"
+    );
+}
+
+#[test]
+fn test_a_failed_gate_note_without_a_summary_carries_the_last_lines_fact() {
+    let whole = numbered(500);
+    let note = gate_note("s", &whole, None, 80, "m:p");
+    assert!(
+        note.contains("line 421") && note.contains("line 500"),
+        "{note}"
+    );
+    assert!(!note.contains("line 420"), "{note}");
+    assert_eq!(
+        gate_note("s", &whole, Some("  \n"), 3, "m:p"),
+        gate_note("s", &whole, None, 3, "m:p")
+    );
+}
+
+#[test]
+fn test_a_run_log_is_pruned_only_past_both_the_count_and_the_age() {
+    let day = 86_400;
+    let logs: Vec<(String, u64)> = (0..60)
+        .map(|i| (format!("b{i}"), if i < 55 { 100 } else { 20 * day }))
+        .collect();
+    let pruned = prunable(&logs, 50, 14 * day);
+    assert_eq!(pruned, ["b55", "b56", "b57", "b58", "b59"]);
+    let young: Vec<(String, u64)> = (0..60).map(|i| (format!("b{i}"), day)).collect();
+    assert_eq!(prunable(&young, 50, 14 * day).len(), 0);
+}
+
 #[test]
 fn test_gating_builds_here_are_queued_again_only_while_the_checkout_lock_is_free() {
     let rows = [

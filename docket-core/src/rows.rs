@@ -200,6 +200,12 @@ pub struct Row {
     pub opened_at: String,
     #[serde(default)]
     pub updated_at: String,
+    /// `/next` only: the claimed or queued item that cites a file this one cites, which holds it back.
+    #[serde(default)]
+    pub overlap_id: Option<String>,
+    /// `/next` only: the file they both cite.
+    #[serde(default)]
+    pub overlap_file: Option<String>,
     /// The search routes only: the matched words in brackets.
     #[serde(default)]
     pub snip: Option<String>,

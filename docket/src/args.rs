@@ -745,9 +745,9 @@ pub enum Cmd {
         /// give one build of a failed gate run back and queue the rest of its batch again
         #[arg(long, num_args = 2, value_names = ["ID", "WHY"], conflicts_with_all = ["ids", "log"])]
         back: Vec<String>,
-        /// print the current or last gate run's log
-        #[arg(long, conflicts_with = "ids")]
-        log: bool,
+        /// print a gate run's whole log: the last gate run of the build ID, or the newest run's
+        #[arg(long, num_args = 0..=1, default_missing_value = "", value_name = "ID", conflicts_with = "ids")]
+        log: Option<String>,
         /// be the gate run, on this work branch, as docket land starts it
         #[arg(long, hide = true, value_name = "BRANCH")]
         run: Option<String>,

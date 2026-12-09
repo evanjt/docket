@@ -6,7 +6,7 @@ use crate::item::Refused;
 use crate::text::quoted;
 
 /// Every fact a project carries, in the order `docket skills` prints them, with its one-line meaning.
-pub const FACTS: [(&str, &str); 30] = [
+pub const FACTS: [(&str, &str); 32] = [
     ("owner", "the owner's name, as the skills address them"),
     (
         "worktree",
@@ -55,7 +55,7 @@ pub const FACTS: [(&str, &str); 30] = [
     ),
     (
         "gate",
-        "the shell command docket land runs in a batch's worktree, whose exit 0 lets the batch land; unset, docket land refuses. The worktree is kept between batches with its ignored files, so build caches stay warm; DOCKET_LAND_BASE names the head the batch merged onto, and a commit the gate makes lands with the batch",
+        "the shell command docket land runs in a batch's worktree, whose exit 0 lets the batch land; unset, docket land refuses. The worktree is kept between batches with its ignored files, so build caches stay warm; DOCKET_LAND_BASE names the head the batch merged onto, and a commit the gate makes lands with the batch. DOCKET_LAND_SUMMARY names a file the gate may write its failing blocks to; a failed build carries that file's first 300 lines, else the last land_log_lines lines of the log, and the whole log is kept under the run's directory",
     ),
     (
         "land_resolve",
@@ -64,6 +64,10 @@ pub const FACTS: [(&str, &str); 30] = [
     (
         "land_batch",
         "the most finished builds docket land merges and gates in one run",
+    ),
+    (
+        "land_log_lines",
+        "the last lines of a failed gate's log a build carries when the gate wrote no DOCKET_LAND_SUMMARY file; default 80",
     ),
     (
         "land_bisect",
@@ -100,6 +104,10 @@ pub const FACTS: [(&str, &str); 30] = [
     (
         "stall_after",
         "minutes a free slot with a ready item, or a build waiting to land with no gate run, may sit idle before status and next print a Stall line",
+    ),
+    (
+        "dispatch_overlap",
+        "hold, the default, keeps a ready item back while an item that is claimed or queued to land cites a file it cites; allow dispatches it anyway, for a project that prefers the throughput",
     ),
     (
         "owner_limit",
@@ -165,7 +173,7 @@ pub const AGENT_SETTINGS: [&str; 5] =
     ["models", "job_timeout", "stale_claim", "lead_lapse", "mode"];
 
 /// The value a fact takes when neither the project nor the owner sets one.
-pub const DEFAULTS: [(&str, &str); 13] = [
+pub const DEFAULTS: [(&str, &str); 15] = [
     ("models", DEFAULT_MODELS),
     ("owner", "the owner"),
     ("checkout", "."),
@@ -174,10 +182,12 @@ pub const DEFAULTS: [(&str, &str); 13] = [
     ("stale_claim", "120"),
     ("lead_lapse", "10"),
     ("stall_after", "15"),
+    ("dispatch_overlap", "hold"),
     ("owner_limit", "20"),
     ("failure_limit", "2"),
     ("sendback_limit", "2"),
     ("land_batch", "6"),
+    ("land_log_lines", "80"),
     ("land_bisect", "on"),
 ];
 
@@ -331,6 +341,15 @@ pub fn land_batch(skills: &BTreeMap<String, String>) -> usize {
         .unwrap_or(6)
 }
 
+/// The log lines a failed build carries without a gate summary: the `land_log_lines` fact.
+#[must_use]
+pub fn land_log_lines(skills: &BTreeMap<String, String>) -> usize {
+    effective(skills, "land_log_lines")
+        .and_then(|v| v.parse().ok())
+        .filter(|n| *n > 0)
+        .unwrap_or(80)
+}
+
 /// Whether a failed batch is split and gated again to find its failing build: the `land_bisect`
 /// fact, on by default.
 #[must_use]
@@ -357,13 +376,14 @@ pub fn known(skills: &BTreeMap<String, String>) -> BTreeMap<String, String> {
 }
 
 /// The values a fact may take, checked when it is set so the loop never reads a typo.
-pub const CHOICES: [(&str, &[&str]); 2] = [
+pub const CHOICES: [(&str, &[&str]); 3] = [
     ("mode", &["run", "drain", "pause"]),
+    ("dispatch_overlap", &["hold", "allow"]),
     ("land_bisect", &["on", "off"]),
 ];
 
 /// Facts that hold a whole number above 0.
-pub const COUNTS: [&str; 9] = [
+pub const COUNTS: [&str; 10] = [
     "stale_claim",
     "job_timeout",
     "lead_lapse",
@@ -372,6 +392,7 @@ pub const COUNTS: [&str; 9] = [
     "failure_limit",
     "sendback_limit",
     "land_batch",
+    "land_log_lines",
     "job_clean_below",
 ];
 

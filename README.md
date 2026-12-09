@@ -146,7 +146,7 @@ docket skills set job_clean_below 100         # only while the slot's disk has u
 
 `collect` clears the job as soon as its change is committed here, before `land` queues it, and
 `collect --discard` clears a failed or lost job the same way: the gate builds in its own worktree,
-so the slot's output is not needed past that point. With `job_clean` alone, every slot a cleared
+so the slot's output is not needed past that point. A discard first commits any change the job left onto `kept/<id>-<job>` in the lead's checkout; `docket stale` lists those branches and `--prune` removes them after 14 days. With `job_clean` alone, every slot a cleared
 job frees is cleaned. With `job_clean_below` as well, a
 slot is cleaned only while its disk is that short, whether it is being freed or reused, and the
 gate run's kept worktree is cleaned between batches on the same terms. A watermark keeps the caches
@@ -156,7 +156,7 @@ its outcome goes to `clean.log` beside the project's jobs.
 ```bash
 docket land [T14 ...]                # queue finished builds; default: every claim reading to land
 docket land --back T14 "why"         # give one build of a failed gate run back, requeue the rest
-docket land --log                    # the current or last gate run's log
+docket land --log [T14]              # a gate run's whole log: the build's last run, or the newest
 ```
 
 `land` runs in the project checkout on the branch the work lands on. It collects an ended job's
@@ -169,10 +169,10 @@ the sha of the merge that brought it in, and removes the branches and the worktr
 of more than one build splits the batch in two halves, each gated in turn on the work branch's head
 under a batch named from the one it came from (`land gating` events): a passing half lands, a
 failing half is split again, until one build fails alone, which is sent back as `land --back` does,
-with the log's tail on its item; the other builds land. A batch of one goes back at once. With
-`land_bisect` off, a failed gate keeps its builds out with the log's tail on each and the rest of
+with the gate's summary or the log's last lines on its item; the other builds land. A batch of one goes back at once. With
+`land_bisect` off, a failed gate keeps its builds out with the gate's summary or the log's last lines on each and the rest of
 the queue goes on. It never pushes. With no `gate` fact, `land` refuses. The gate run's directory sits beside the project's
-jobs, as `.land-` and the checkout's path: its lock, pid, exit code, stderr and `gate.log`.
+jobs, as `.land-` and the checkout's path: its lock, pid, exit code, stderr and `logs/<batch>.log`, the whole log of every gate run (the last 50 runs or 14 days, whichever keeps more). The gate gets `DOCKET_LAND_SUMMARY`, a file path; a gate that writes its failing blocks there has the first 300 lines carried on a failed item in place of the log's last `land_log_lines` lines (80 by default), and the item names the whole log as `MACHINE:PATH`.
 
 ## Private names
 

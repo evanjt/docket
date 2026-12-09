@@ -1023,6 +1023,7 @@ fn job_branches(ctx: &mut Ctx, slug: &str, project: &Value, prune: bool) -> Resu
             named.insert(r.branch);
         }
     }
+    kept_branches(&dirs, prune, ctx.json);
     let stale = stale_job_branches(
         &dirs,
         project["integration_ref"].as_str(),
@@ -1061,6 +1062,51 @@ fn job_branches(ctx: &mut Ctx, slug: &str, project: &Value, prune: bool) -> Resu
         println!("docket stale --prune removes those with no commits the work ref lacks.");
     }
     Ok(())
+}
+
+/// The days a kept branch stays before `--prune` removes it.
+const KEPT_DAYS: i64 = 14;
+
+/// The `kept/*` branches a discard left, listed with their age; with `prune`, those older than
+/// [`KEPT_DAYS`] days are deleted.
+fn kept_branches(dirs: &[PathBuf], prune: bool, json: bool) {
+    let now = i64::try_from(crate::job::now()).unwrap_or(i64::MAX);
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut rows: Vec<(String, i64, bool)> = Vec::new();
+    for d in dirs {
+        let listed = local::git(
+            &[
+                "for-each-ref",
+                "--format=%(refname:short) %(committerdate:unix)",
+                "refs/heads/kept",
+            ],
+            d,
+        )
+        .unwrap_or_default();
+        for line in listed.lines() {
+            let Some((name, at)) = line.rsplit_once(' ') else {
+                continue;
+            };
+            let age = (now - at.parse::<i64>().unwrap_or(now)) / 86_400;
+            if !seen.insert(name.to_string()) {
+                continue;
+            }
+            let removed =
+                prune && age > KEPT_DAYS && local::git(&["branch", "-D", name], d).is_some();
+            rows.push((name.to_string(), age, removed));
+        }
+    }
+    if rows.is_empty() || json {
+        return;
+    }
+    println!("\nKept branches of discarded jobs:");
+    for (name, age, removed) in rows {
+        let done = if removed { ", removed" } else { "" };
+        println!("  {name}  {age} days old{done}");
+    }
+    if !prune {
+        println!("docket stale --prune removes those older than {KEPT_DAYS} days.");
+    }
 }
 
 /// The done work items whose closing sha is not on the integration branch, with where it is.

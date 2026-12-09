@@ -55,6 +55,16 @@ pub fn dispatch(ctx: &mut Ctx, ask: &Ask) -> Result<i32> {
         )));
     }
     let ready = ready_row(ctx, &id)?;
+    if let Some(line) = ready
+        .as_ref()
+        .map(crate::row::row_of)
+        .and_then(|r| crate::row::overlap_line(&r))
+        .filter(|_| !ask.force)
+    {
+        return Err(Fail::refused(format!(
+            "{id} {line}: let it land, or --force"
+        )));
+    }
     let role = role_for(ready.as_ref(), ask.role, &id).map_err(Fail::refused)?;
     unserved_repos(&item).map_err(Fail::refused)?;
     let named = repos_named(&item);
@@ -481,6 +491,7 @@ pub fn collect(
         .map(str::to_string)
         .collect();
     let ran = Ran {
+        id: &id,
         via: &via,
         slug: &slug,
         name,
@@ -578,8 +589,12 @@ fn land_one(
     let repo = lead_repo(ctx, slug, named)?;
     let same = *via == Via::Here && same_repo(&repo, Path::new(&checkout));
     let committed = if discard {
+        let kept = match row["base"].as_str() {
+            Some(base) => keep_discarded(ran, &repo, base)?,
+            None => None,
+        };
         remove(via, slug, name, same)?;
-        None
+        kept
     } else if let Some(base) = row["base"].as_str() {
         take(ctx, ran, &repo, same, row, base)?
     } else {
@@ -602,6 +617,67 @@ fn land_one(
         _ => Vec::new(),
     };
     Ok((committed, commits_past_head(&repo, branch)?, conflicts))
+}
+
+/// The change a discarded job holds, committed in `repo` on the branch `kept/<id>-<job>` so the
+/// discard loses nothing; `None` when the job holds no change. The private-name check and the
+/// proposed message are not required: the branch is a safety copy, not a landing.
+fn keep_discarded(ran: &Ran, repo: &Path, base: &str) -> Result<Option<String>> {
+    let said = ran
+        .via
+        .docket(&strings(&[
+            "-p", ran.slug, "job", "diff", ran.name, "--json",
+        ]))
+        .map_err(Fail::refused)?;
+    let change = read_change(&said);
+    if change.is_empty() {
+        return Ok(None);
+    }
+    let message = format!("Discarded job {} kept", ran.name);
+    let made = commit_change(repo, base, &change, &message, ran.via).map_err(|why| {
+        Fail::refused(format!(
+            "{}'s change was not kept here, and the job stays on {}: {why}",
+            ran.name, ran.on
+        ))
+    })?;
+    let kept = format!("kept/{}-{}", ran.id.to_lowercase(), ran.name);
+    made.keep(repo, &kept).map_err(Fail::refused)?;
+    Ok(Some(kept))
+}
+
+/// The changes a discarded job holds in several repositories, each committed in the lead's
+/// repository of it on `kept/<id>-<job>`; the branch name when any repository held a change.
+fn keep_discarded_several(ran: &Ran, sides: &[Side]) -> Result<Option<String>> {
+    let said = ran
+        .via
+        .docket(&strings(&[
+            "-p", ran.slug, "job", "diff", ran.name, "--json",
+        ]))
+        .map_err(Fail::refused)?;
+    let Ok(job::Diff::Several(changes)) = serde_json::from_str::<job::Diff>(&said) else {
+        return Ok(None);
+    };
+    let kept = format!("kept/{}-{}", ran.id.to_lowercase(), ran.name);
+    let message = format!("Discarded job {} kept", ran.name);
+    let mut any = false;
+    for side in sides {
+        let Some(c) = changes
+            .iter()
+            .find(|c| c.repo == side.repo && !c.change.is_empty())
+        else {
+            continue;
+        };
+        let made =
+            commit_change(&side.local, &c.base, &c.change, &message, ran.via).map_err(|why| {
+                Fail::refused(format!(
+                    "{}'s change in {} was not kept here, and the job stays on {}: {why}",
+                    ran.name, side.repo, ran.on
+                ))
+            })?;
+        made.keep(&side.local, &kept).map_err(Fail::refused)?;
+        any = true;
+    }
+    Ok(any.then_some(kept))
 }
 
 /// What a landing returns: the short sha(s) committed, the commits the branch holds past HEAD, and
@@ -673,8 +749,9 @@ fn land_several(
     let sides = sides_of(ctx, ran, repos)?;
     let same = sides.iter().any(|s| s.same);
     if discard {
+        let kept = keep_discarded_several(ran, &sides)?;
         remove(via, slug, name, same)?;
-        return Ok((None, String::new(), Vec::new()));
+        return Ok((kept, String::new(), Vec::new()));
     }
     let landings = commit_all(ctx, ran, &sides, row)?;
     move_all(ran, &landings)?;
@@ -941,6 +1018,7 @@ fn record_limits(ctx: &Ctx, rows: &[Value]) {
 
 /// A job that ended, as a collect reaches it.
 struct Ran<'a> {
+    id: &'a str,
     via: &'a Via,
     slug: &'a str,
     name: &'a str,
@@ -1063,6 +1141,7 @@ impl Collected<'_> {
         }
         println!("{id}: {branch} from {on}, job {name}");
         match self.committed {
+            Some(kept) if self.discard => println!("discarded: change kept on {kept}"),
             Some(sha) => println!("committed here as {sha}"),
             None if self.discard => println!("discarded: nothing committed"),
             None if row["base"].is_string() => println!("no change to commit"),

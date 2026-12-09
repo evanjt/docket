@@ -63,3 +63,21 @@ fn test_item_json_orders_columns_extras_and_derived() {
          \"superseded_by\": null, \"priority\": null, \"snippet\": \"s\"}"
     ));
 }
+
+#[test]
+fn test_fmt_row_names_the_claimed_item_and_file_that_hold_it() {
+    let r = Row {
+        id: "T5".into(),
+        word: "ready".into(),
+        priority: "normal".into(),
+        title: "Next".into(),
+        state: "open".into(),
+        overlap_id: Some("T4".into()),
+        overlap_file: Some("lib/shared.rs".into()),
+        ..Row::default()
+    };
+    assert_eq!(
+        fmt_row(&r, None),
+        "T5     ready    Next\n       is waiting on T4, which cites lib/shared.rs"
+    );
+}

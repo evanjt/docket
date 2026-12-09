@@ -196,7 +196,7 @@ fn run_lead(ctx: &mut Ctx, cmd: &Cmd) -> Result<i32> {
                 &land::Ask {
                     ids,
                     back: back.as_ref().map(|(id, why)| (*id, why.as_str())),
-                    log: *log,
+                    log: log.as_deref(),
                     run: run.as_deref(),
                 },
             )

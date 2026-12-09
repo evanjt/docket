@@ -22,8 +22,13 @@ use crate::fail::{Fail, Result};
 use crate::job;
 use crate::row::rows_of;
 
-/// The lines of a failed gate's log its items carry.
-const TAIL: usize = 20;
+/// The most lines of a gate's summary file its items carry.
+const SUMMARY_LINES: usize = 300;
+
+/// Gate run logs kept regardless of age, and the age in seconds past which one beyond that count
+/// is removed: the count or the age, whichever keeps more.
+const KEEP_LOGS: usize = 50;
+const KEEP_SECS: u64 = 14 * 86_400;
 
 /// Merges and commits in the batch's worktree run no hooks. A kept worktree has whatever hooks its
 /// gate installed, and a hook on every merge would run the gate once per build.
@@ -34,7 +39,8 @@ pub struct Ask<'a> {
     pub ids: &'a [String],
     /// The build sent back out of a failed gate run, and why.
     pub back: Option<(&'a str, &'a str)>,
-    pub log: bool,
+    /// Print a gate run's log: the last gate run of this build's, or the newest when empty.
+    pub log: Option<&'a str>,
     /// Run the gate loop itself on this work branch, as `docket land` starts it.
     pub run: Option<&'a str>,
 }
@@ -47,8 +53,8 @@ pub fn land(ctx: &mut Ctx, ask: &Ask) -> Result<i32> {
     refuse_in_job("land")?;
     let slug = ctx.project()?;
     let here = checkout(ctx, &slug)?;
-    if ask.log {
-        return print_log(&here);
+    if let Some(id) = ask.log {
+        return print_log(ctx, &here, id);
     }
     if let Some(work) = ask.run {
         return lander(ctx, &slug, &here, work);
@@ -85,7 +91,7 @@ pub fn land(ctx: &mut Ctx, ask: &Ask) -> Result<i32> {
         let out = serde_json::json!({
             "queued": queued, "refused": refused, "started": started,
             "queue": waiting.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
-            "log": here.dir.join("gate.log"),
+            "log": here.logs(),
         });
         println!("{out}");
     } else {
@@ -111,16 +117,20 @@ fn say(queued: &[String], refused: &[String], started: Option<bool>, waiting: &[
         let ids: Vec<&str> = waiting.iter().map(|r| r.id.as_str()).collect();
         println!("to gate: {}", ids.join(", "));
     }
-    println!(
-        "log: docket land --log, or {}",
-        here.dir.join("gate.log").display()
-    );
+    println!("log: docket land --log [ID], or {}", here.logs().display());
 }
 
 /// The checkout a gate run lands in: its repository and its gate run's directory.
 struct Here {
     repo: PathBuf,
     dir: PathBuf,
+}
+
+impl Here {
+    /// The directory holding every kept gate run's log, `<batch>.log`.
+    fn logs(&self) -> PathBuf {
+        self.dir.join("logs")
+    }
 }
 
 /// The main worktree of the repository `dir` is in, which a linked worktree shares: the checkout
@@ -337,18 +347,41 @@ fn lock(dir: &Path) -> Result<Option<fs::File>> {
     Ok(taken.then_some(file))
 }
 
-/// The current or last gate run's log.
-fn print_log(here: &Here) -> Result<i32> {
-    match fs::read_to_string(here.dir.join("gate.log")) {
-        Ok(text) => {
+/// The log of the last gate run of build `id`, or the newest run's when `id` is empty.
+fn print_log(ctx: &mut Ctx, here: &Here, id: &str) -> Result<i32> {
+    let path = if id.is_empty() {
+        newest_log(&here.logs())
+    } else {
+        let rows = rows_of(&ctx.read("/wip", &[])?);
+        let batch = rows
+            .iter()
+            .find(|r| r.id.eq_ignore_ascii_case(id))
+            .and_then(|r| r.claim_land.as_ref())
+            .and_then(|l| l.batch.clone())
+            .ok_or_else(|| Fail::refused(format!("{id} has no gate run to show")))?;
+        Some(here.logs().join(format!("{batch}.log")))
+    };
+    match path.as_ref().map(fs::read_to_string) {
+        Some(Ok(text)) => {
             print!("{text}");
             Ok(0)
         }
-        Err(_) => Err(Fail::refused(format!(
-            "no gate run has logged in {} yet",
-            here.repo.display()
+        _ => Err(Fail::refused(format!(
+            "no gate run log is kept in {} for that",
+            here.logs().display()
         ))),
     }
+}
+
+/// The most recently written `.log` in a directory.
+fn newest_log(dir: &Path) -> Option<PathBuf> {
+    fs::read_dir(dir)
+        .ok()?
+        .filter_map(std::result::Result::ok)
+        .filter(|e| e.path().extension().is_some_and(|x| x == "log"))
+        .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
+        .max()
+        .map(|(_, p)| p)
 }
 
 /// The gate run: batches taken oldest first until none is queued, holding the checkout's lock. The
@@ -385,6 +418,7 @@ fn lander(ctx: &mut Ctx, slug: &str, here: &Here, work: &str) -> Result<i32> {
             work,
             gate: &gate,
             bisect,
+            lines: fact::land_log_lines(&skills),
             resolve: resolve.as_deref(),
             clean: job::Clean::of(&skills),
         };
@@ -402,6 +436,8 @@ struct Run<'a> {
     work: &'a str,
     gate: &'a str,
     bisect: bool,
+    /// The `land_log_lines` fact: the log lines an item carries when the gate wrote no summary.
+    lines: usize,
     /// The `land_resolve` fact's command, run on a conflicting merge.
     resolve: Option<&'a str>,
     /// The `job_clean` facts: the kept worktree is cleaned between batches only while the disk is
@@ -462,7 +498,13 @@ impl Run<'_> {
     /// The batch gated and, when the gate passes, landed and closed. A failed gate splits the batch
     /// when `land_bisect` is on, and keeps its builds out as failed when it is off.
     fn batch(&self, ctx: &mut Ctx, picked: &[Row]) -> Result<()> {
-        let name = format!("{}-{}", job::name_of(self.work), job::now());
+        let stem = format!("{}-{}", job::name_of(self.work), job::now());
+        let mut name = stem.clone();
+        let mut again = 1;
+        while self.here.logs().join(format!("{name}.log")).exists() {
+            again += 1;
+            name = format!("{stem}-{again}");
+        }
         match self.gate_set(ctx, picked, &name)? {
             Gated::Empty => {}
             Gated::Passed {
@@ -570,7 +612,7 @@ impl Run<'_> {
                     r.members.clone_from(&members);
                 })?;
             }
-            if let Err(log) = self.gate(&base) {
+            if let Err(log) = self.gate(&base, name) {
                 eprintln!("the gate failed for {}", members.join(", "));
                 return Ok(Gated::Failed { merged, log });
             }
@@ -715,9 +757,16 @@ impl Run<'_> {
     }
 
     /// The `gate` command run in the batch's worktree with `DOCKET_LAND_BASE` set to the head the
-    /// batch merged onto, its output the log; the log's tail when it does not exit 0.
-    fn gate(&self, base: &str) -> std::result::Result<(), String> {
-        let path = self.here.dir.join("gate.log");
+    /// batch merged onto and `DOCKET_LAND_SUMMARY` to a file the gate may write its failing blocks
+    /// to. Its output is the run's whole log, kept as `logs/<name>.log`; when it does not exit 0
+    /// the error is the status, where the log is, and the summary or the log's last lines.
+    fn gate(&self, base: &str, name: &str) -> std::result::Result<(), String> {
+        let logs = self.here.logs();
+        fs::create_dir_all(&logs).map_err(|e| format!("{}: {e}", logs.display()))?;
+        prune_logs(&logs);
+        let path = logs.join(format!("{name}.log"));
+        let summary = logs.join(format!("{name}.summary"));
+        let _ = fs::remove_file(&summary);
         let log = fs::File::create(&path).map_err(|e| format!("{}: {e}", path.display()))?;
         let err = log.try_clone().map_err(|e| e.to_string())?;
         let status = Command::new("sh")
@@ -725,16 +774,27 @@ impl Run<'_> {
             .arg(self.gate)
             .current_dir(self.tree())
             .env("DOCKET_LAND_BASE", base)
+            .env("DOCKET_LAND_SUMMARY", &summary)
             .stdin(Stdio::null())
             .stdout(log)
             .stderr(err)
             .status()
             .map_err(|e| format!("the gate could not start: {e}"))?;
         if status.success() {
+            let _ = fs::remove_file(&summary);
             return Ok(());
         }
         let text = fs::read_to_string(&path).unwrap_or_default();
-        Err(format!("{status}\n{}", log_tail(&text, TAIL)))
+        let block = fs::read_to_string(&summary).ok();
+        let _ = fs::remove_file(&summary);
+        let at = format!("{}:{}", machine(), path.display());
+        Err(gate_note(
+            &status.to_string(),
+            &text,
+            block.as_deref(),
+            self.lines,
+            &at,
+        ))
     }
 
     /// The checkout's work branch moved to the batch's tip, which holds its head.
@@ -1052,6 +1112,64 @@ pub fn run_dir(root: &Path, slug: &str, checkout: &Path) -> PathBuf {
         ".land-{}",
         job::name_of(&checkout.display().to_string())
     ))
+}
+
+/// What a failed gate leaves on its builds: the exit status, where the whole log is, and the
+/// gate's summary (the first 300 lines) or, with none, the log's last `lines` lines.
+#[must_use]
+pub fn gate_note(status: &str, log: &str, summary: Option<&str>, lines: usize, at: &str) -> String {
+    let body = match summary.filter(|t| !t.trim().is_empty()) {
+        Some(t) => t.lines().take(SUMMARY_LINES).collect::<Vec<_>>().join("\n"),
+        None => log_tail(log, lines),
+    };
+    format!("{status}\nthe whole log is at {at}\n{body}")
+}
+
+/// The names of the logs to remove: those beyond the newest `keep` that are also older than
+/// `max_age` seconds. `logs` is each log's name and age in seconds.
+#[must_use]
+pub fn prunable(logs: &[(String, u64)], keep: usize, max_age: u64) -> Vec<String> {
+    let mut sorted: Vec<&(String, u64)> = logs.iter().collect();
+    sorted.sort_by_key(|(_, age)| *age);
+    sorted
+        .into_iter()
+        .skip(keep)
+        .filter(|(_, age)| *age > max_age)
+        .map(|(name, _)| name.clone())
+        .collect()
+}
+
+/// Old gate run logs removed from `dir`, as `prunable` decides.
+fn prune_logs(dir: &Path) {
+    let now = std::time::SystemTime::now();
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let logs: Vec<(String, u64)> = entries
+        .filter_map(std::result::Result::ok)
+        .filter(|e| e.path().extension().is_some_and(|x| x == "log"))
+        .filter_map(|e| {
+            let age = now
+                .duration_since(e.metadata().ok()?.modified().ok()?)
+                .ok()?;
+            Some((e.file_name().to_string_lossy().into_owned(), age.as_secs()))
+        })
+        .collect();
+    for name in prunable(&logs, KEEP_LOGS, KEEP_SECS) {
+        let _ = fs::remove_file(dir.join(name));
+    }
+}
+
+/// This machine's host name.
+fn machine() -> String {
+    let mut buf = [0u8; 256];
+    // SAFETY: gethostname writes at most `buf.len()` bytes into the buffer it is given.
+    let ok = unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len()) } == 0;
+    if !ok {
+        return "localhost".to_string();
+    }
+    let end = buf.iter().position(|b| *b == 0).unwrap_or(buf.len());
+    String::from_utf8_lossy(&buf[..end]).into_owned()
 }
 
 /// The last `n` lines of a log.

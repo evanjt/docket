@@ -210,15 +210,17 @@ opened: `docket --branch <branch> close Q7 "opened T22, T23"`.
 
 **WAITING Q\<n\>.** The job filed a question and the item waits on it. The
 wait already gave the claim back, so `unclaim` is refused: note the wait on the
-item and clear the job:
+item and clear the job (a change it left is kept on `kept/<id>-<job>`):
 
     docket collect T14 --discard
     docket --branch <the job's branch> edit T14 --append "waits on Q<n>"
 
 **FAILED, or lost, or no report.** Read why (`docket jobs`, and the job's log
 on its machine with `docket job log NAME`). Clear it with `docket collect T14
---discard`, give the claim back with the reason, and
-dispatch it once more. The server counts the failed attempts: at the project's
+--discard`; a change the job left is kept on the branch `kept/<id>-<job>`, which
+`collect` prints and `docket stale` lists, so the next job can start from it
+(`--prune` removes kept branches older than 14 days). Give the claim back with the
+reason, and dispatch it once more. The server counts the failed attempts: at the project's
 `failure_limit` (2 by default) the unclaim assigns the item to the owner.
 
     docket --branch <branch> unclaim T14 --outcome failed "failed on <runner>: <why>"

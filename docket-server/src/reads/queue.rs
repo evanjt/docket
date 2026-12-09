@@ -324,6 +324,7 @@ async fn shaped(
     let rows = items_where(db, slug, &tail, rids).await?;
     let by_rid: HashMap<i64, _> = rows.into_iter().map(|r| (r.rid, r)).collect();
     let counts = member_counts(db, slug).await.map_err(|e| internal(&e))?;
+    let overlaps = overlaps_of(db, slug, &picked).await?;
     let mut out = Vec::with_capacity(picked.len());
     for ranked in picked {
         let Some(row) = by_rid.get(&ranked.rid) else {
@@ -344,11 +345,66 @@ async fn shaped(
         .map_err(|e| internal(&e))?;
         row.insert("role".into(), json!(ranked.role.job()));
         row.insert("unblocks".into(), json!(ranked.unblocks));
+        let (by, file) = match overlaps.get(&ranked.rid) {
+            Some((by, file)) => (json!(by), json!(file)),
+            None => (Value::Null, Value::Null),
+        };
+        row.insert("overlap_id".into(), by);
+        row.insert("overlap_file".into(), file);
         if ranked.role == Role::Audit {
             let runs = runner_counts(db, board, ranked.rid).await?;
             row.insert("audit_runners".into(), json!(runs));
         }
         out.push(Value::Object(row));
+    }
+    Ok(out)
+}
+
+#[derive(FromQueryResult)]
+struct Overlap {
+    rid: i64,
+    id: String,
+    path: String,
+}
+
+/// For each picked item that cites a file another item with an open claim cites, the first such
+/// claimed item and file. The claim covers a build queued to land, which stays claimed until it
+/// lands. Empty when the project's `dispatch_overlap` fact is `allow`.
+async fn overlaps_of(
+    db: &DatabaseConnection,
+    slug: &str,
+    picked: &[Ranked],
+) -> Result<HashMap<i64, (String, String)>, Failure> {
+    let skills = docket_core::fact::merged(
+        &crate::facts::stored(db, slug).await.map_err(lift)?,
+        &crate::facts::owner(db).await.map_err(lift)?,
+    );
+    let allowed =
+        docket_core::fact::effective(&skills, "dispatch_overlap").as_deref() == Some("allow");
+    if allowed || picked.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let mut values: Vec<sea_orm::Value> = vec![slug.into()];
+    values.extend(picked.iter().map(|r| sea_orm::Value::from(r.rid)));
+    let found = Overlap::find_by_statement(sql(
+        &format!(
+            "SELECT l1.rid, i.key || i.num::text AS id, l1.to_path AS path FROM links l1 \
+             JOIN links l2 ON l2.to_path=l1.to_path AND l2.rid<>l1.rid \
+              AND l2.kind IN ('cites_file','cites_test') \
+             JOIN items i ON i.rid=l2.rid AND i.project=? \
+             JOIN assignments a ON a.rid=l2.rid AND a.kind='claim' AND a.ended_at IS NULL \
+             WHERE l1.kind IN ('cites_file','cites_test') AND l1.rid IN ({}) \
+             ORDER BY l1.rid, a.id, l1.to_path",
+            marks(picked.len())
+        ),
+        values,
+    ))
+    .all(db)
+    .await
+    .map_err(|e| internal(&e))?;
+    let mut out = HashMap::new();
+    for o in found {
+        out.entry(o.rid).or_insert((o.id, o.path));
     }
     Ok(out)
 }

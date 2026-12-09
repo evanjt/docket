@@ -110,6 +110,14 @@ pub fn fmt_row(r: &Row, flag: Option<&str>) -> String {
     line
 }
 
+/// Why a ready item is held back: the claimed or queued item that cites a file it cites.
+#[must_use]
+pub fn overlap_line(r: &Row) -> Option<String> {
+    let by = r.overlap_id.as_deref().filter(|b| !b.is_empty())?;
+    let file = r.overlap_file.as_deref().unwrap_or_default();
+    Some(format!("is waiting on {by}, which cites {file}"))
+}
+
 fn tail_lines(r: &Row, flag: Option<&str>) -> Vec<String> {
     let mut tail = Vec::new();
     if let Some(branch) = r.claim_branch.as_deref().filter(|b| !b.is_empty()) {
@@ -132,6 +140,9 @@ fn tail_lines(r: &Row, flag: Option<&str>) -> Vec<String> {
             let _ = write!(held, "  [{f}]");
         }
         tail.push(held);
+    }
+    if let Some(line) = overlap_line(r) {
+        tail.push(line);
     }
     let (wref, wsince) = (
         or_none(r.wait_ref.as_deref()),

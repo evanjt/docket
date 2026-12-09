@@ -718,6 +718,25 @@ fn test_a_discarded_job_is_cleared_and_nothing_is_committed() {
 }
 
 #[test]
+fn test_a_discarded_jobs_change_is_kept_on_a_branch_and_listed_as_stale() {
+    let mut w = World::new();
+    w.says = "FAILED a step was refused".into();
+    assert!(w.lead(&["dispatch", "T2", "--on", "beta"]).status.success());
+    let job = w.show("T2")["claim_job"].as_str().unwrap().to_string();
+    let _ = w.lead(&["jobs", "--wait", "--every", "1"]);
+    let out = w.lead(&["collect", "T2", "--discard"]);
+    assert!(out.status.success(), "{}", text(&out));
+    let kept = format!("kept/t2-{job}");
+    assert!(text(&out).contains(&kept), "{}", text(&out));
+    let alpha = w.home("alpha").join("src/p");
+    let files = sh(&alpha, &format!("git diff --name-only HEAD {kept}"));
+    assert!(!files.trim().is_empty(), "the kept commit holds the change");
+    assert_parked(&w.home("beta").join("src/p"));
+    let stale = w.lead(&["stale"]);
+    assert!(text(&stale).contains(&kept), "{}", text(&stale));
+}
+
+#[test]
 fn test_a_change_without_a_message_is_refused_and_the_job_kept() {
     let mut w = World::new();
     w.says = "NOTE wrote it\\nDONE".into();
@@ -1300,6 +1319,39 @@ fn test_a_failed_gate_keeps_its_batch_out_and_a_later_build_lands_in_the_next() 
 }
 
 #[test]
+fn test_a_failed_gate_keeps_every_runs_whole_log_and_sends_back_its_summary() {
+    let w = World::new();
+    hand_branch(&w, "T4", "hand/t4", "four.txt", "four");
+    hand_branch(&w, "T5", "hand/t5", "five.txt", "five");
+    set_fact(&w, "land_bisect", "off");
+    set_fact(
+        &w,
+        "gate",
+        "echo run $$; i=1; while [ $i -le 500 ]; do echo \"out $i\"; i=$((i+1)); done; \
+         echo 'FAIL the widget block' > \"$DOCKET_LAND_SUMMARY\"; false",
+    );
+    let out = w.lead(&["land", "T4"]);
+    assert!(out.status.success(), "{}", text(&out));
+    until(&w, "T4", "failed its gate", |s| stage(s) == "gate_failed");
+    let note = w.show("T4")["claim_land"]["note"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    assert!(note.contains("FAIL the widget block"), "{note}");
+    assert!(note.contains("/logs/") && note.contains(".log"), "{note}");
+    assert!(!note.contains("out 500"), "{note}");
+
+    let out = w.lead(&["land", "T5"]);
+    assert!(out.status.success(), "{}", text(&out));
+    until(&w, "T5", "failed its gate", |s| stage(s) == "gate_failed");
+    let first = w.lead(&["land", "--log", "T4"]);
+    let second = w.lead(&["land", "--log", "T5"]);
+    assert!(text(&first).contains("out 1\n"), "{}", text(&first));
+    assert_eq!(text(&first).lines().count(), 501, "{}", text(&first));
+    assert_ne!(text(&first), text(&second));
+}
+
+#[test]
 fn test_a_branch_that_conflicts_with_its_batch_is_left_out_naming_its_files() {
     let w = World::new();
     hand_branch(&w, "T4", "hand/t4", "notes.txt", "four");
@@ -1514,4 +1566,66 @@ fn test_a_merge_hook_in_the_repository_does_not_run_on_the_gate_trees_merges() {
     let out = w.lead(&["land", "T4"]);
     assert!(out.status.success(), "{}", text(&out));
     until(&w, "T4", "closed", |s| s["state"] == "done");
+}
+
+fn cite(w: &World, id: &str, file: &str) {
+    let out = w.lead(&["edit", id, "--append", &format!("Touches `{file}`.")]);
+    assert!(out.status.success(), "{}", text(&out));
+}
+
+fn kill_job_of(w: &World, id: &str, on: &str) {
+    let job = w.show(id)["claim_job"].as_str().unwrap().to_string();
+    let _ = w.docket(
+        on,
+        &w.home(on).join("src/p"),
+        &["-p", "o/p", "job", "kill", &job],
+    );
+}
+
+#[test]
+fn test_an_item_citing_a_file_a_claimed_item_cites_is_held_until_forced() {
+    let mut w = World::new();
+    w.does = "sleep 30".into();
+    cite(&w, "T4", "lib/shared.rs");
+    cite(&w, "T5", "lib/shared.rs");
+    cite(&w, "T6", "lib/other.rs");
+    let first = w.lead(&["dispatch", "T4", "--on", "beta"]);
+    assert!(first.status.success(), "{}", text(&first));
+
+    let next = text(&w.lead(&["next", "--role", "work"]));
+    assert!(
+        next.contains("is waiting on T4") && next.contains("lib/shared.rs"),
+        "{next}"
+    );
+    let refused = w.lead(&["dispatch", "T5", "--on", "beta"]);
+    assert!(!refused.status.success(), "{}", text(&refused));
+    assert!(
+        text(&refused).contains("is waiting on T4") && text(&refused).contains("lib/shared.rs"),
+        "{}",
+        text(&refused)
+    );
+    assert!(w.show("T5")["claim_branch"].is_null());
+
+    let disjoint = w.lead(&["dispatch", "T6", "--on", "alpha"]);
+    assert!(disjoint.status.success(), "{}", text(&disjoint));
+    let forced = w.lead(&["dispatch", "T5", "--on", "alpha", "--force"]);
+    assert!(forced.status.success(), "{}", text(&forced));
+    kill_job_of(&w, "T4", "beta");
+    kill_job_of(&w, "T5", "alpha");
+    kill_job_of(&w, "T6", "alpha");
+}
+
+#[test]
+fn test_the_dispatch_overlap_fact_set_to_allow_dispatches_an_overlapping_item() {
+    let mut w = World::new();
+    w.does = "sleep 30".into();
+    cite(&w, "T4", "lib/shared.rs");
+    cite(&w, "T5", "lib/shared.rs");
+    set_fact(&w, "dispatch_overlap", "allow");
+    let first = w.lead(&["dispatch", "T4", "--on", "beta"]);
+    assert!(first.status.success(), "{}", text(&first));
+    let second = w.lead(&["dispatch", "T5", "--on", "alpha"]);
+    assert!(second.status.success(), "{}", text(&second));
+    kill_job_of(&w, "T4", "beta");
+    kill_job_of(&w, "T5", "alpha");
 }

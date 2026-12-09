@@ -707,3 +707,48 @@ async fn test_metrics_of_the_project_serve_areas_and_days() {
     assert_eq!(m["areas"][0]["name"], "general");
     assert!(m["progress"]["total"].as_u64().unwrap() >= 10, "{m}");
 }
+
+const OVERLAP_SEED: &str = "INSERT INTO projects (slug, skills, created_at, updated_at) VALUES \
+     ('o/h', '{}', 'c', 'u'), ('o/a', '{\"dispatch_overlap\":\"allow\"}', 'c', 'u'); \
+     INSERT INTO items (rid, project, key, num, title, state, body, type, opened_at, updated_at) VALUES \
+       (300, 'o/h', 'T', 1, 'Held', 'open', 'x', 'task', '2026-01-01T00:00:00Z', 'u'), \
+       (301, 'o/h', 'T', 2, 'Overlaps', 'open', 'x', 'task', '2026-01-02T00:00:00Z', 'u'), \
+       (302, 'o/h', 'T', 3, 'Elsewhere', 'open', 'x', 'task', '2026-01-03T00:00:00Z', 'u'), \
+       (303, 'o/h', 'T', 4, 'No files', 'open', 'x', 'task', '2026-01-04T00:00:00Z', 'u'), \
+       (310, 'o/a', 'T', 1, 'Held', 'open', 'x', 'task', '2026-01-01T00:00:00Z', 'u'), \
+       (311, 'o/a', 'T', 2, 'Overlaps', 'open', 'x', 'task', '2026-01-02T00:00:00Z', 'u'); \
+     INSERT INTO assignments (rid, assignee, kind, started_at, branch, host) VALUES \
+       (300, 'agent', 'claim', 'c', 'b', 'h'), (310, 'agent', 'claim', 'c', 'b', 'h'); \
+     INSERT INTO links (rid, kind, to_path) VALUES \
+       (300, 'cites_file', 'lib/shared.rs'), (301, 'cites_file', 'lib/shared.rs'), \
+       (302, 'cites_file', 'lib/own.rs'), (310, 'cites_file', 'lib/shared.rs'), \
+       (311, 'cites_test', 'lib/shared.rs');";
+
+#[tokio::test]
+async fn test_next_names_the_claimed_item_and_file_that_hold_an_overlapping_item() {
+    let s = Seeded::new().await;
+    s.db.seed(OVERLAP_SEED).await;
+    let rows = s.ok("/next?project=o/h").await;
+    let by = |id: &str| {
+        rows.as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["id"] == id)
+            .cloned()
+    };
+    let held = by("T2").unwrap();
+    assert_eq!(held["overlap_id"], "T1");
+    assert_eq!(held["overlap_file"], "lib/shared.rs");
+    assert!(by("T3").unwrap()["overlap_id"].is_null());
+    assert!(by("T4").unwrap()["overlap_id"].is_null());
+    assert!(by("T1").is_none());
+}
+
+#[tokio::test]
+async fn test_the_allow_fact_turns_the_overlap_hold_off() {
+    let s = Seeded::new().await;
+    s.db.seed(OVERLAP_SEED).await;
+    let rows = s.ok("/next?project=o/a").await;
+    assert_eq!(rows.as_array().unwrap().len(), 1);
+    assert!(rows[0]["overlap_id"].is_null());
+}

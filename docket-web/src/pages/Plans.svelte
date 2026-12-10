@@ -3,13 +3,21 @@
   import { remainingHref } from '../lib/filter';
   import { releaseOf } from '../lib/releases';
   import { at, go, withParams } from '../lib/router.svelte';
-  import { GROUPINGS, byId, planWord, plans, tally } from '../lib/flow';
+  import { api } from '../lib/api';
+  import { GROUPINGS, board, byId, planWord, plans, tally } from '../lib/flow';
+  import { live, resource } from '../lib/live.svelte';
   import Bar from '../components/Bar.svelte';
   import Word from '../components/Word.svelte';
 
   const ctx = project();
   let unfolded = $state(new Set<string>());
   let showClosed = $state(false);
+  /** The board leaves closed items out: the tree reads every item while closed ones are asked for. */
+  const whole = resource(
+    () => (showClosed ? api.graph(ctx.slug, true) : null),
+    () => live.graph,
+  );
+  const shownBoard = $derived(showClosed && whole.data?.project === ctx.slug ? board(whole.data) : ctx.board);
 
   const text = $derived((at.params.get('q') ?? '').trim().toLowerCase());
   const release = $derived(at.params.get('release') ?? '');
@@ -39,7 +47,7 @@
   const DEEPEST = 4;
 
   function under(id: string) {
-    const b = ctx.board!;
+    const b = shownBoard!;
     const ids = b.children.get(id) ?? [];
     return ids
       .map((i) => b.nodes.get(i)!)
@@ -53,7 +61,7 @@
   {#if kids.length}
     <ul class="kids">
       {#each kids as k (k.id)}
-        {@const t = tally(ctx.board!, k.id)}
+        {@const t = tally(shownBoard!, k.id)}
         {@const foldable = t.total > 0 && depth < DEEPEST}
         <li>
           <div class="kid">

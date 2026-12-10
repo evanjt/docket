@@ -4,17 +4,17 @@
   import { MOVE_KINDS } from '../lib/flow';
   import { resource } from '../lib/live.svelte';
   import { day, epoch, stamp } from '../lib/time';
-  import type { EventRow } from '../lib/types';
+  import type { MoveRow } from '../lib/types';
 
   const ctx = project();
   const PAGE = 200;
   let n = $state(PAGE);
   let movesOnly = $state(true);
 
-  const events = resource(() => api.events(ctx.slug, n, movesOnly ? MOVE_KINDS : undefined));
+  const events = resource(() => api.moves(ctx.slug, n, movesOnly ? MOVE_KINDS : undefined));
 
   const days = $derived.by(() => {
-    const out: [string, EventRow[]][] = [];
+    const out: [string, MoveRow[]][] = [];
     for (const e of events.data ?? []) {
       const t = epoch(e.at);
       const d = t === null ? '' : day(t);
@@ -40,12 +40,11 @@
       <h2>{full(d)}</h2>
       <ol>
         {#each list as e (e.seq)}
-          {@const node = typeof e.rid === 'number' ? ctx.board?.byRid.get(e.rid) : undefined}
           <li>
             <span class="time" title={e.at}>{stamp(e.at).slice(-5)}</span>
             <span class="verb">{e.kind}</span>
             <span class="what">
-              {#if node}<a class="id" href={ctx.item(node.id)}>{node.id}</a> <span class="title">{node.title}</span>{/if}
+              <a class="id" href={ctx.item(e.id)}>{e.id}</a> <span class="title">{e.title}</span>
               {#if e.note}<span class="note">{e.note}</span>{/if}
             </span>
             <span class="who faint">{host(e.host)}{e.branch ? ` ${e.branch}` : ''}</span>

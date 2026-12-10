@@ -6,7 +6,8 @@ use sea_orm::entity::prelude::*;
 #[crudcrate(
     api_struct = "Item",
     description = "An item as stored",
-    generate_router
+    generate_router,
+    read::one::body = crate::store::api_item
 )]
 pub struct Model {
     #[sea_orm(primary_key)]
@@ -42,7 +43,9 @@ pub struct Model {
     pub item_type: String,
     #[crudcrate(filterable)]
     pub priority: String,
-    #[crudcrate(exclude(list))]
+    /// Kept in `item_bodies`: filled by the reads that select it, empty in the others.
+    #[sea_orm(ignore)]
+    #[crudcrate(non_db_attr, exclude(list))]
     pub body: String,
     #[crudcrate(sortable)]
     pub opened_at: String,

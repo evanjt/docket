@@ -135,3 +135,16 @@ fn test_principle_refs_skip_a_longer_id() {
     assert_eq!(principle_refs(text, "A1"), vec![2, 10]);
     assert_eq!(principle_refs("A1# none", "A1").len(), 0);
 }
+
+#[test]
+fn test_principle_cites_name_every_plan_a_body_cites() {
+    let text = "serves A1#2 and Q7#10, not BA1#3 or ABCD5#1 or 9A4#2; A1#2 again, A1#x none";
+    assert_eq!(
+        principle_cites(text),
+        vec![
+            ("A1".to_string(), 2),
+            ("BA1".to_string(), 3),
+            ("Q7".to_string(), 10)
+        ]
+    );
+}

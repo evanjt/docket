@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { concerns, paced, parse, settled } from './sse';
+import { concerns, named, statusReads, paced, parse, settled } from './sse';
 
 describe('parse', () => {
   it('reads named events and keeps an unfinished one', () => {
@@ -101,5 +101,28 @@ describe('settled', () => {
       vi.advanceTimersByTime(100);
     }
     expect(fire).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('named', () => {
+  it('reads the projects a change names', () => {
+    expect(named('{"n":1,"projects":["o/a"]}')).toEqual(['o/a']);
+  });
+
+  it('is null for a change naming none or unreadable', () => {
+    expect(named('{"n":1,"projects":[]}')).toBeNull();
+    expect(named('x')).toBeNull();
+  });
+});
+
+describe('statusReads', () => {
+  const held = ['o/a', 'o/b', 'o/c'];
+  it('reads only the named held projects', () => {
+    expect(statusReads(held, ['o/a'])).toEqual(['o/a']);
+  });
+
+  it('reads every held project for null or a project not held', () => {
+    expect(statusReads(held, null)).toEqual(held);
+    expect(statusReads(held, ['o/a', 'o/z'])).toEqual(held);
   });
 });

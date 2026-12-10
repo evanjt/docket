@@ -34,6 +34,14 @@ mod m20261007_073521_events_close_index;
 mod m20261009_073000_project_rename;
 mod m20261029_090535_job_report;
 mod m20261029_092904_assignment_land;
+mod m20261210_021341_search_vector_only;
+mod m20261210_040000_drop_unread_state;
+mod m20261210_043000_read_indexes;
+mod m20261210_044500_principle_links;
+mod m20261210_044920_board_versions;
+mod m20261210_045000_links_path_lower;
+mod m20261210_045005_item_bodies;
+mod m20261210_050000_related_both_ways;
 pub mod parents;
 #[cfg(any(test, feature = "scratch"))]
 pub mod scratch;
@@ -56,6 +64,41 @@ pub const IDENTITIES: &[(&str, &str)] = &[
 
 /// The advisory lock held while migrating, so two servers starting together migrate one at a time.
 const MIGRATING: i64 = 0x646f_636b_6574;
+
+/// The search vector of an item as SQL over four expressions: title, id, files, then body weighted
+/// A to D. The characters the text parser would join into a path, address, URL or markup tag are read
+/// as spaces, so each part of `src/a.rs:4` is found on its own.
+#[must_use]
+pub fn search_vector(title: &str, id: &str, files: &str, body: &str) -> String {
+    let part =
+        |text: &str, weight: &str| format!("setweight(to_tsvector('simple', {text}), '{weight}')");
+    let read = |column: &str| format!("translate({column}, '/:<>@?=&#%~+', '            ')");
+    [
+        part(&read(title), "A"),
+        part(id, "B"),
+        part(&read(files), "C"),
+        part(&read(body), "D"),
+    ]
+    .join(" || ")
+}
+
+/// Writes one item's search row from its `items` row and its body, the cited files bound as the
+/// first value and the rid as the second.
+#[must_use]
+pub fn index_item() -> String {
+    format!(
+        "INSERT INTO search (rid, files, doc) SELECT rid, files, {} \
+         FROM (SELECT items.rid, ? AS files, id, title, COALESCE(b.body, '') AS body \
+         FROM items LEFT JOIN item_bodies b ON b.rid = items.rid WHERE items.rid = ?) i \
+         ON CONFLICT (rid) DO UPDATE SET files = EXCLUDED.files, doc = EXCLUDED.doc",
+        search_vector("title", "id", "files", "body")
+    )
+}
+
+/// Writes or replaces one item's body in `item_bodies`, the rid bound as the first value and the body
+/// as the second. Every write of a body goes through it.
+pub const WRITE_BODY: &str = "INSERT INTO item_bodies (rid, body) VALUES (?, ?) \
+    ON CONFLICT (rid) DO UPDATE SET body = EXCLUDED.body";
 
 pub struct Migrator;
 
@@ -93,14 +136,28 @@ impl MigratorTrait for Migrator {
             Box::new(m20261009_073000_project_rename::Migration),
             Box::new(m20261029_090535_job_report::Migration),
             Box::new(m20261029_092904_assignment_land::Migration),
+            Box::new(m20261210_021341_search_vector_only::Migration),
+            Box::new(m20261210_040000_drop_unread_state::Migration),
+            Box::new(m20261210_043000_read_indexes::Migration),
+            Box::new(m20261210_044500_principle_links::Migration),
+            Box::new(m20261210_044920_board_versions::Migration),
+            Box::new(m20261210_045000_links_path_lower::Migration),
+            Box::new(m20261210_045005_item_bodies::Migration),
+            Box::new(m20261210_050000_related_both_ways::Migration),
         ]
     }
 }
 
-/// Applies every migration not yet applied, in one transaction, and names those it applied.
+/// The migrations that leave a table to be rewritten once they commit, with the statement that
+/// rewrites it: `VACUUM` refuses to run inside the transaction that migrates.
+const COMPACT_AFTER: &[(&str, &str)] = &[("m20261210_045005_item_bodies", "VACUUM FULL items")];
+
+/// Applies every migration not yet applied, in one transaction, and names those it applied. A table a
+/// migration it applied left to be rewritten is compacted after the commit.
 ///
 /// # Errors
-/// The database refuses a migration; none of them is kept.
+/// The database refuses a migration; none of them is kept. Or it refuses the compaction that
+/// follows, and the migrations stand.
 pub async fn migrate(db: &DatabaseConnection) -> Result<Vec<String>, DbErr> {
     let tx = db.begin().await?;
     tx.execute_unprepared(&format!("SELECT pg_advisory_xact_lock({MIGRATING})"))
@@ -112,7 +169,31 @@ pub async fn migrate(db: &DatabaseConnection) -> Result<Vec<String>, DbErr> {
         .collect();
     Migrator::up(&tx, None).await?;
     tx.commit().await?;
+    for (name, statement) in COMPACT_AFTER {
+        if pending.iter().any(|p| p == name) {
+            db.execute_unprepared(statement).await?;
+        }
+    }
     Ok(pending)
+}
+
+/// Moves the board version of each project in `slugs`, or of every project when `slugs` is empty,
+/// inside the writing transaction, so a read that follows the commit builds its boards again.
+///
+/// # Errors
+/// The database refuses.
+pub async fn bump_boards<C: ConnectionTrait>(c: &C, slugs: &[String]) -> Result<(), DbErr> {
+    let (filter, values) = if slugs.is_empty() {
+        ("", vec![])
+    } else {
+        (" WHERE slug = ANY(?)", vec![slugs.to_vec().into()])
+    };
+    c.execute_raw(statement(
+        &format!("UPDATE projects SET board_version=nextval('board_versions'){filter}"),
+        values,
+    ))
+    .await?;
+    Ok(())
 }
 
 /// Moves each identity past the highest key its table holds, so the next row written gets a new one.

@@ -150,11 +150,23 @@ impl Standing {
     }
 }
 
+/// The standing of a project: its open items, every item an open item's dependency names, and the
+/// successors of those that were dropped, followed while they are. A dependency on any other item is
+/// satisfied, so no rule reads one.
 pub async fn standing<C: ConnectionTrait>(c: &C, slug: &str) -> Result<Standing, DbErr> {
     let rows = c
         .query_all_raw(sql(
-            &format!("SELECT {} FROM items WHERE project=?", *STANDING),
-            vec![slug.into()],
+            &format!(
+                "WITH RECURSIVE held(rid) AS ( \
+                   SELECT rid FROM items WHERE project=? AND state='open' \
+                   UNION SELECT d.on_rid FROM dependencies d JOIN items i ON i.rid=d.rid \
+                   WHERE i.project=? AND i.state='open' \
+                   UNION SELECT s.superseded_by FROM items s JOIN held ON s.rid=held.rid \
+                   WHERE s.state='dropped' AND s.superseded_by IS NOT NULL) \
+                 SELECT {} FROM items WHERE rid = ANY(ARRAY(SELECT rid FROM held))",
+                *STANDING
+            ),
+            vec![slug.into(), slug.into()],
         ))
         .await?;
     let mut out = Standing::empty();
@@ -365,24 +377,33 @@ async fn dependants_of<C: ConnectionTrait>(
     c: &C,
     slug: &str,
     target: i64,
-    st: &Standing,
 ) -> Result<Vec<i64>, DbErr> {
-    let out: BTreeSet<i64> = open_dependencies(c, slug)
-        .await?
-        .into_iter()
-        .filter(|(_, on)| docket_core::stall::passes(*on, target, &st.targets))
-        .map(|(rid, _)| rid)
-        .collect();
-    Ok(out.into_iter().collect())
+    let rows = c
+        .query_all_raw(sql(
+            "WITH RECURSIVE reach(rid) AS ( \
+               SELECT CAST(? AS BIGINT) \
+               UNION SELECT s.rid FROM items s JOIN reach ON s.superseded_by=reach.rid \
+               WHERE s.project=? AND s.state='dropped') \
+             SELECT DISTINCT d.rid FROM dependencies d JOIN items i ON i.rid=d.rid \
+             WHERE i.project=? AND i.state='open' AND d.on_rid IN (SELECT rid FROM reach) \
+             ORDER BY d.rid",
+            vec![target.into(), slug.into(), slug.into()],
+        ))
+        .await?;
+    let mut out = Vec::with_capacity(rows.len());
+    for r in rows {
+        out.push(r.try_get_by_index(0)?);
+    }
+    Ok(out)
 }
 
 /// Refuse reopening `r`, already written open in `tx`, when what holds it, what it holds, or its
-/// plan would close a cycle through it, naming the path.
+/// plan would close a cycle through it, naming the path. Returns the standing it read, with `r` open.
 pub async fn refuse_reopen_cycle<C: ConnectionTrait>(
     c: &C,
     p: &ProjectRow,
     r: &Item,
-) -> Result<(), Failure> {
+) -> Result<Standing, Failure> {
     let st = standing(c, &p.rules.slug).await?;
     let holds = holds_of(c, p, &st).await?;
     for h in holds.get(&r.rid).into_iter().flatten() {
@@ -396,7 +417,7 @@ pub async fn refuse_reopen_cycle<C: ConnectionTrait>(
             )));
         }
     }
-    Ok(())
+    Ok(st)
 }
 
 /// Refuse dropping `r` for `s` when every dependency on `r` passing to what holds `s` would put a
@@ -410,7 +431,7 @@ pub async fn refuse_successor(
 ) -> Result<(), Failure> {
     let slug = &p.rules.slug;
     let st = standing(&tx.conn, slug).await?;
-    let dependants = dependants_of(&tx.conn, slug, r.rid, &st).await?;
+    let dependants = dependants_of(&tx.conn, slug, r.rid).await?;
     let mut after = standing_before(&st, r);
     after
         .targets
@@ -470,12 +491,15 @@ pub async fn release_waiters(
     how: &str,
 ) -> Result<Vec<Item>, Failure> {
     let slug = p.rules.slug.clone();
-    let st = standing(&tx.conn, &slug).await?;
-    let before = standing_before(&st, was);
+    let dependants = dependants_of(&tx.conn, &slug, target.rid).await?;
+    if dependants.is_empty() {
+        return Ok(Vec::new());
+    }
+    let before = standing_before(&standing(&tx.conn, &slug).await?, was);
     let abandoned = how == "dropped" && target.superseded_by.is_none();
     let why = format!("{} {how}", target.id);
     let mut out = Vec::new();
-    for rid in dependants_of(&tx.conn, &slug, target.rid, &st).await? {
+    for rid in dependants {
         let w = tx.fresh(rid).await?;
         let held = before.wait(&dependencies_of(&tx.conn, rid).await?);
         match rewait(tx, &slug, &w, held.as_ref(), &why).await? {
@@ -506,17 +530,18 @@ pub async fn release_waiters(
 }
 
 /// Every open, unclaimed item with a dependency on target waits on it again, once it is open again.
-/// `was` is target as it stood before it reopened.
+/// `st` is the standing with target open, and `was` is target as it stood before it reopened.
 pub async fn hold_waiters(
     tx: &mut Tx,
     p: &ProjectRow,
+    st: &Standing,
     was: &Item,
     target: &Item,
 ) -> Result<(), Failure> {
     let slug = p.rules.slug.clone();
-    let st = standing(&tx.conn, &slug).await?;
-    let before = standing_before(&st, was);
-    for rid in dependants_of(&tx.conn, &slug, target.rid, &st).await? {
+    let dependants = dependants_of(&tx.conn, &slug, target.rid).await?;
+    let before = standing_before(st, was);
+    for rid in dependants {
         let w = tx.fresh(rid).await?;
         if w.claim().is_some() {
             continue;

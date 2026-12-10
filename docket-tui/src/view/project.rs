@@ -12,7 +12,6 @@ use crate::doc::{Doc, Listing, Route, Seg, Target, seg, spot, wrap};
 use crate::filter::Filter;
 use crate::page::ProjectData;
 use crate::style;
-use docket_core::board::Board;
 
 /// The narrowest screen the sidebar stands beside the main pane on.
 const WIDE: usize = 120;
@@ -30,23 +29,26 @@ const NEXT: usize = 5;
 const SPARK: &[char] = &['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
 const MOVES: usize = 5;
 
+/// What a page shows while its first read is out.
 #[must_use]
-pub fn doc(board: &Board, data: Option<&ProjectData>, width: usize, all_moves: bool) -> Doc {
+pub fn reading() -> Doc {
+    let mut d = Doc::default();
+    d.plain("  reading...", style::dim());
+    d
+}
+
+#[must_use]
+pub fn doc(data: Option<&ProjectData>, width: usize, all_moves: bool) -> Doc {
     let Some(data) = data else {
-        let mut d = Doc::default();
-        d.plain("  reading...", style::dim());
-        return d;
+        return reading();
     };
     if width >= WIDE {
         let main_width = width - SIDE - GAP;
-        beside(
-            sidebar(board, data, SIDE),
-            main(board, data, main_width, all_moves),
-        )
+        beside(sidebar(data, SIDE), main(data, main_width, all_moves))
     } else {
-        let mut d = sidebar(board, data, width);
+        let mut d = sidebar(data, width);
         d.blank();
-        d.lines.extend(main(board, data, width, all_moves).lines);
+        d.lines.extend(main(data, width, all_moves).lines);
         d
     }
 }
@@ -92,10 +94,12 @@ fn cut(text: &str, room: usize) -> String {
     text.chars().take(room).collect()
 }
 
-fn item_spot(board: &Board, id: &str, pad: usize) -> Vec<Seg> {
-    let tone = board
-        .word_of(id)
-        .map_or_else(Style::default, |w| style::word(&w));
+fn item_spot(id: &str, word: &str, pad: usize) -> Vec<Seg> {
+    let tone = if word.is_empty() {
+        Style::default()
+    } else {
+        style::word(word)
+    };
     vec![
         spot(id, tone, Target::Item(id.to_string())),
         seg(" ".repeat(pad.saturating_sub(id.len())), Style::default()),
@@ -104,9 +108,9 @@ fn item_spot(board: &Board, id: &str, pad: usize) -> Vec<Seg> {
 
 // ---- the sidebar ----
 
-fn sidebar(board: &Board, data: &ProjectData, width: usize) -> Doc {
+fn sidebar(data: &ProjectData, width: usize) -> Doc {
     let mut d = Doc::default();
-    progress_section(&mut d, board, data, width);
+    progress_section(&mut d, data, width);
     d.blank();
     releases(&mut d, data, width);
     d.blank();
@@ -114,22 +118,22 @@ fn sidebar(board: &Board, data: &ProjectData, width: usize) -> Doc {
     d.blank();
     lead(&mut d, data, width);
     d.blank();
-    claimed(&mut d, board, &data.wip, data.now, width);
+    claimed(&mut d, &data.wip, data.now, width);
     d.blank();
     machines(&mut d, data, width);
     d.blank();
-    yours(&mut d, board, width);
+    yours(&mut d, data, width);
     d.blank();
-    due(&mut d, board, width);
+    due(&mut d, data, width);
     d.blank();
     get_going(&mut d, width);
     d.blank();
-    lists(&mut d, board, width);
+    lists(&mut d, data, width);
     d
 }
 
 /// PROGRESS: closed of everything in the flow, the forecast, and the open counts, each a hot spot.
-fn progress_section(d: &mut Doc, board: &Board, data: &ProjectData, width: usize) {
+fn progress_section(d: &mut Doc, data: &ProjectData, width: usize) {
     d.plain("PROGRESS", style::bold());
     let (closed, all) = (data.progress.done, data.progress.counted);
     d.plain(
@@ -144,9 +148,8 @@ fn progress_section(d: &mut Doc, board: &Board, data: &ProjectData, width: usize
             d.plain(cut(&format!(" {line}"), width), Style::default());
         }
     }
-    let trend = trend(&data.trend);
-    if !trend.is_empty() {
-        d.plain(cut(&format!(" {trend}"), width), Style::default());
+    for line in trend(&data.trend) {
+        d.plain(cut(&format!(" {line}"), width), Style::default());
     }
     let mut segs = vec![seg(" ", Style::default())];
     let shown = FLOW
@@ -163,7 +166,7 @@ fn progress_section(d: &mut Doc, board: &Board, data: &ProjectData, width: usize
         ));
     }
     d.line(fit(segs, width));
-    let plans = board.plan_count();
+    let plans = data.plans.plan_count;
     d.plain(
         cut(
             &format!(" Plans: {} open, {} audit due", plans.open, plans.audit_due),
@@ -221,7 +224,7 @@ fn releases(d: &mut Doc, data: &ProjectData, width: usize) {
 
 /// CHECKS: the count of each kind of problem `check` finds, a hot spot to the items it names.
 fn checks(d: &mut Doc, data: &ProjectData, width: usize) {
-    let problems = serde_json::Value::Array(data.problems.clone());
+    let problems = serde_json::Value::Array(data.plans.problems.clone());
     let counts = docket_core::check::counts(&problems);
     d.plain("CHECKS", style::bold());
     if counts.is_empty() {
@@ -241,9 +244,9 @@ fn checks(d: &mut Doc, data: &ProjectData, width: usize) {
 }
 
 /// Opened and closed per day as two sparklines, oldest day first.
-fn trend(days: &[(u64, u64)]) -> String {
+fn trend(days: &[(u64, u64)]) -> Vec<String> {
     if days.is_empty() {
-        return String::new();
+        return Vec::new();
     }
     let peak = days.iter().map(|(o, c)| (*o).max(*c)).max().unwrap_or(0);
     let line = |pick: fn(&(u64, u64)) -> u64| -> String {
@@ -258,12 +261,15 @@ fn trend(days: &[(u64, u64)]) -> String {
             })
             .collect()
     };
-    format!(
-        "{}d opened [{}] closed [{}]",
-        days.len(),
-        line(|d| d.0),
-        line(|d| d.1)
-    )
+    vec![
+        format!("{}d opened [{}]", days.len(), line(|d| d.0)),
+        format!(
+            "{:>w$} closed [{}]",
+            "",
+            line(|d| d.1),
+            w = days.len().to_string().len() + 1
+        ),
+    ]
 }
 
 /// LEAD: who leads the project and when the claim was last renewed, or that it lapsed or is free.
@@ -339,7 +345,7 @@ pub fn claim_text(r: &Row, now: i64) -> String {
     format!("{branch} on {host}  {since}{runner}{land}")
 }
 
-fn claimed(d: &mut Doc, board: &Board, wip: &[Row], now: i64, width: usize) {
+fn claimed(d: &mut Doc, wip: &[Row], now: i64, width: usize) {
     d.line(vec![spot(
         format!("CLAIMED NOW  {}", wip.len()),
         style::bold(),
@@ -350,7 +356,7 @@ fn claimed(d: &mut Doc, board: &Board, wip: &[Row], now: i64, width: usize) {
     }
     for r in wip.iter().take(ROWS) {
         let mut segs = vec![seg(" ", Style::default())];
-        segs.extend(item_spot(board, &r.id, 7));
+        segs.extend(item_spot(&r.id, &r.word, 7));
         segs.push(seg(claim_text(r, now), Style::default()));
         d.line(fit(segs, width));
     }
@@ -358,13 +364,8 @@ fn claimed(d: &mut Doc, board: &Board, wip: &[Row], now: i64, width: usize) {
 }
 
 /// YOURS: what waits on the owner, a hot spot to the owner's queue.
-fn yours(d: &mut Doc, board: &Board, width: usize) {
-    let mut rows: Vec<_> = board
-        .items
-        .iter()
-        .filter(|i| i.state == "open" && i.turn.as_deref() == Some("user"))
-        .collect();
-    rows.sort_by(|a, b| (&a.key, a.num).cmp(&(&b.key, b.num)));
+fn yours(d: &mut Doc, data: &ProjectData, width: usize) {
+    let rows = &data.yours;
     d.line(vec![spot(
         format!("YOURS  {}", rows.len()),
         style::word("waiting on owner"),
@@ -373,28 +374,28 @@ fn yours(d: &mut Doc, board: &Board, width: usize) {
     if rows.is_empty() {
         d.plain(" nothing waits on you", style::dim());
     }
-    for i in rows.iter().take(ROWS) {
-        titled(d, board, &i.id, &i.title, width);
+    for r in rows.iter().take(ROWS) {
+        titled(d, &r.id, &r.word, &r.title, width);
     }
     more(d, rows.len());
 }
 
 /// AUDITS DUE: the plans whose tickets are all closed and that nobody audits yet.
-fn due(d: &mut Doc, board: &Board, width: usize) {
-    let rows = board.due_audits();
+fn due(d: &mut Doc, data: &ProjectData, width: usize) {
+    let rows = &data.plans.due;
     d.plain(format!("AUDITS DUE  {}", rows.len()), style::bold());
     if rows.is_empty() {
         d.plain(" no plan is due", style::dim());
     }
     for p in rows.iter().take(ROWS) {
-        titled(d, board, &p.id, &p.title, width);
+        titled(d, &p.id, "audit due", &p.title, width);
     }
     more(d, rows.len());
 }
 
-fn titled(d: &mut Doc, board: &Board, id: &str, title: &str, width: usize) {
+fn titled(d: &mut Doc, id: &str, word: &str, title: &str, width: usize) {
     let mut segs = vec![seg(" ", Style::default())];
-    segs.extend(item_spot(board, id, 7));
+    segs.extend(item_spot(id, word, 7));
     segs.push(seg(title.to_string(), Style::default()));
     d.line(fit(segs, width));
 }
@@ -420,12 +421,12 @@ fn get_going(d: &mut Doc, width: usize) {
 }
 
 /// The list routes, each a hot spot, wrapped to the width.
-fn lists(d: &mut Doc, board: &Board, width: usize) {
+fn lists(d: &mut Doc, data: &ProjectData, width: usize) {
     let mut line = vec![seg("LISTS", style::bold())];
     let mut used = 5;
     for r in Route::ALL.iter().copied() {
         let text = match r {
-            Route::Questions => format!("questions {}", board.undecided()),
+            Route::Questions => format!("questions {}", data.questions),
             _ => r.name().to_string(),
         };
         if used + 1 + text.len() > width {
@@ -445,17 +446,17 @@ fn lists(d: &mut Doc, board: &Board, width: usize) {
 
 // ---- the main pane ----
 
-fn main(board: &Board, data: &ProjectData, width: usize, all_moves: bool) -> Doc {
+fn main(data: &ProjectData, width: usize, all_moves: bool) -> Doc {
     let mut d = Doc::default();
-    next(&mut d, board, &data.next, width);
+    next(&mut d, &data.next, width);
     d.blank();
-    plans(&mut d, board, width);
+    plans(&mut d, data, width);
     d.blank();
     moves(&mut d, data, all_moves);
     d
 }
 
-fn next(d: &mut Doc, board: &Board, rows: &[Row], width: usize) {
+fn next(d: &mut Doc, rows: &[Row], width: usize) {
     if rows.is_empty() {
         d.plain(
             "NEXT  nothing ready: what is blocked or waits on the owner holds the rest",
@@ -470,7 +471,7 @@ fn next(d: &mut Doc, board: &Board, rows: &[Row], width: usize) {
     )]);
     for r in rows.iter().take(NEXT) {
         let mut segs = vec![seg(" ", Style::default())];
-        segs.extend(item_spot(board, &r.id, 7));
+        segs.extend(item_spot(&r.id, &r.word, 7));
         let pri = if r.priority == "normal" {
             ""
         } else {
@@ -495,23 +496,23 @@ pub fn bar(part: u64, whole: u64) -> String {
 }
 
 /// PLANS: those with tickets being worked, then the nearest done.
-fn plans(d: &mut Doc, board: &Board, width: usize) {
-    let all = board.plans_under_way();
+fn plans(d: &mut Doc, data: &ProjectData, width: usize) {
+    let all = &data.plans.plans;
     if all.is_empty() {
         d.plain("PLANS  none under way", style::bold());
         return;
     }
     d.plain(format!("PLANS  {} under way", all.len()), style::bold());
-    for (p, g) in all.iter().take(ROWS) {
+    for p in all.iter().take(ROWS) {
         let mut segs = vec![seg(" ", Style::default())];
-        segs.extend(item_spot(board, &p.id, 7));
+        segs.extend(item_spot(&p.id, "under way", 7));
         segs.push(seg(
             format!(
                 "{}  {:>3}/{:<3}{:>4}  {}",
-                bar(g.done, g.counted),
-                g.done,
-                g.counted,
-                g.live,
+                bar(p.done, p.total),
+                p.done,
+                p.total,
+                p.live,
                 p.title
             ),
             Style::default(),

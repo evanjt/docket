@@ -4,11 +4,11 @@
 use std::collections::BTreeMap;
 use std::sync::Mutex;
 
-use docket_core::api::{LeadState, Machines};
+use docket_core::api::{DuePlan, LeadState, Machines, PlanTally, PlanUnderWay, Summary};
 use docket_core::flow::tally;
 use docket_core::machine::Machine;
 use docket_core::member::{Edge, Tie};
-use docket_core::metrics::{ReleaseRow, Whole};
+use docket_core::metrics::{Cadence, ReleaseRow, Step, Whole};
 use docket_core::release::{Listed, Release};
 use docket_core::rows::{Derived, EventRow, ItemRow, Progress, ProjectRow, Row, Shown, Status};
 use docket_core::word::Kind;
@@ -155,6 +155,16 @@ pub struct Fixture {
     pub releases: Mutex<Vec<ReleaseRow>>,
     /// The owner-level agent settings every project reads.
     pub owner: Mutex<Vec<(String, String)>>,
+    /// How many reads of projects and boards were asked for.
+    pub reads: std::sync::atomic::AtomicUsize,
+    /// How many whole boards were read.
+    pub boards: std::sync::atomic::AtomicUsize,
+    /// How long each read of a project page waits before it answers.
+    pub delay: Mutex<std::time::Duration>,
+    /// How many `status` reads were asked for.
+    pub statuses: std::sync::atomic::AtomicUsize,
+    /// Every cadence read asked for, in order: the step and the days.
+    pub cadences: Mutex<Vec<(Step, u32)>>,
 }
 
 impl Default for Fixture {
@@ -183,11 +193,21 @@ impl Default for Fixture {
                 },
             ]),
             owner: Mutex::new(Vec::new()),
+            reads: std::sync::atomic::AtomicUsize::new(0),
+            boards: std::sync::atomic::AtomicUsize::new(0),
+            delay: Mutex::new(std::time::Duration::ZERO),
+            statuses: std::sync::atomic::AtomicUsize::new(0),
+            cadences: Mutex::new(Vec::new()),
         }
     }
 }
 
 impl Fixture {
+    fn nap(&self) {
+        let delay = *self.delay.lock().unwrap();
+        std::thread::sleep(delay);
+    }
+
     pub fn board_now(&self) -> Board {
         Board::new(
             project("o/p", &[]),
@@ -243,6 +263,7 @@ impl Fixture {
 
 impl Source for Fixture {
     fn lead(&self, slug: &str) -> Result<LeadState> {
+        self.nap();
         Ok(LeadState {
             project: slug.into(),
             lead: self.lead.lock().unwrap().clone(),
@@ -256,6 +277,7 @@ impl Source for Fixture {
     }
 
     fn whole(&self, _slug: &str, _days: u32) -> Result<Whole> {
+        self.nap();
         Ok(Whole {
             progress: Progress {
                 done: 2,
@@ -268,7 +290,40 @@ impl Source for Fixture {
         })
     }
 
+    fn cadence(&self, _slug: &str, step: Step, days: u32) -> Result<Cadence> {
+        self.cadences.lock().unwrap().push((step, days));
+        let buckets = match step {
+            Step::Hour => (days.min(31) * 24) as usize,
+            Step::Day => days as usize,
+        };
+        let mut closed = vec![0; buckets];
+        closed[buckets - 1] = 7;
+        closed[buckets - 2] = 3;
+        let mut running = vec![0; buckets];
+        running[buckets - 1] = 2;
+        let mut by_machine = BTreeMap::new();
+        by_machine.insert("kiln".to_string(), running.clone());
+        Ok(Cadence {
+            step: step.word().into(),
+            closed,
+            open: vec![11; buckets],
+            ready: vec![4; buckets],
+            waiting: vec![2; buckets],
+            claimed: vec![1; buckets],
+            landed: vec![5; buckets],
+            sent_back: vec![1; buckets],
+            failed: vec![0; buckets],
+            claim_close_p50: vec![1800; buckets],
+            claim_close_p90: vec![5400; buckets],
+            gate_p50: vec![600; buckets],
+            running,
+            running_by_machine: by_machine,
+            ..Cadence::default()
+        })
+    }
+
     fn releases(&self, _slug: &str) -> Result<Vec<ReleaseRow>> {
+        self.nap();
         Ok(self.releases.lock().unwrap().clone())
     }
 
@@ -276,7 +331,50 @@ impl Source for Fixture {
         Ok(vec![serde_json::json!({ "kind": "cycle", "id": "B1" })])
     }
 
+    fn summary(&self, _slug: &str) -> Result<Summary> {
+        self.nap();
+        let b = self.board_now();
+        let count = b.plan_count();
+        Ok(Summary {
+            plan_count: PlanTally {
+                open: count.open,
+                audit_due: count.audit_due,
+            },
+            plans: b
+                .plans_under_way()
+                .into_iter()
+                .map(|(p, g)| PlanUnderWay {
+                    id: p.id.clone(),
+                    title: p.title.clone(),
+                    done: g.done,
+                    total: g.counted,
+                    live: g.live,
+                })
+                .collect(),
+            due: b
+                .due_audits()
+                .into_iter()
+                .map(|p| DuePlan {
+                    id: p.id.clone(),
+                    title: p.title.clone(),
+                })
+                .collect(),
+            problems: self.problems("")?,
+        })
+    }
+
+    fn ids_of(&self, _slug: &str, rids: &[i64]) -> Result<std::collections::BTreeMap<i64, String>> {
+        Ok(self
+            .board_now()
+            .items
+            .iter()
+            .filter(|i| rids.contains(&i.rid))
+            .map(|i| (i.rid, i.id.clone()))
+            .collect())
+    }
+
     fn machines(&self) -> Result<Machines> {
+        self.nap();
         let machine = |name: &str, slots: i64| Machine {
             name: name.into(),
             slots,
@@ -309,6 +407,7 @@ impl Source for Fixture {
     }
 
     fn projects(&self) -> Result<Vec<ProjectRow>> {
+        self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let run = [("mode", "run"), ("models", "medium=claude:m lead=claude:m")];
         let facts = self.facts.lock().unwrap().clone();
         let facts: Vec<(&str, &str)> = facts
@@ -319,6 +418,9 @@ impl Source for Fixture {
     }
 
     fn status(&self, slug: &str) -> Result<Status> {
+        self.nap();
+        self.statuses
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let b = self.board_now();
         let words: Vec<(String, Kind, String)> = b
             .items
@@ -340,6 +442,7 @@ impl Source for Fixture {
     }
 
     fn next(&self, _: &str, n: usize, filter: &Filter) -> Result<Vec<Row>> {
+        self.nap();
         let b = self.board_now();
         let held = filter
             .under
@@ -360,6 +463,7 @@ impl Source for Fixture {
     }
 
     fn list(&self, route: &str, _: &str) -> Result<Vec<Row>> {
+        self.nap();
         Ok(match route {
             "todo" => self.rows(|_, i| i.state == "open" && i.turn.as_deref() == Some("user")),
             "questions" => self.rows(|b, i| b.kind(i) == Kind::Decision && i.state == "open"),
@@ -417,6 +521,9 @@ impl Source for Fixture {
     }
 
     fn board(&self, slug: &str) -> Result<Board> {
+        self.boards
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let mut b = self.board_now();
         b.project = self
             .projects()?
@@ -440,6 +547,7 @@ impl Source for Fixture {
     }
 
     fn recent(&self, _: &str) -> Result<Vec<EventRow>> {
+        self.nap();
         let event = |seq: i64, rid: i64, at: &str, kind: &str| EventRow {
             seq,
             project: "o/p".into(),

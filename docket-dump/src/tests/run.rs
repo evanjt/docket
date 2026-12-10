@@ -71,6 +71,7 @@ fn page(cursor: i64, full: bool, items: Vec<ItemDump>, events: Vec<EventDump>) -
         projects: vec![project()],
         items,
         events,
+        machines: vec![],
     }
 }
 
@@ -108,7 +109,7 @@ fn test_pass_without_cursor_writes_every_row_then_follows_the_cursor() {
     ]);
     let first = run_pass(&source, &repo, false);
     assert_eq!(first.commit.unwrap().1, "Sync dump (testhost)");
-    assert_eq!(first.written, 3);
+    assert_eq!(first.written, 4);
     let second = run_pass(&source, &repo, false);
     assert_eq!(second.commit.unwrap().1, "Close T1");
     assert_eq!(second.written, 2);
@@ -201,6 +202,7 @@ fn rename_page(cursor: i64, item_state: &str) -> DumpPage {
             ..item("T1", item_state)
         }],
         events: vec![renamed],
+        machines: vec![],
     }
 }
 

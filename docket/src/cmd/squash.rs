@@ -7,6 +7,7 @@
 //! commits. Nothing is pushed.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::ops::Bound;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -47,6 +48,9 @@ struct Inner {
     /// The commits on the branch past the work tip's pin, oldest first, carried over with their
     /// trees onto the squashed ones.
     tail: Vec<String>,
+    /// The lines the messages file gives this submodule's new commits, one per entry of `new`;
+    /// empty when it has no section, and the groups' own lines are used.
+    lines: Vec<String>,
 }
 
 /// What the work branch's snapshots since the start landed.
@@ -72,13 +76,7 @@ struct Setup {
 fn setup(ctx: &mut Ctx) -> Result<Setup> {
     let slug = ctx.project()?;
     let project = ctx.project_row(&slug)?;
-    let facts = ctx.api.get("/facts", &[("project", slug.clone())])?;
-    let skills: BTreeMap<String, String> = facts["skills"]
-        .as_object()
-        .into_iter()
-        .flatten()
-        .filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_string())))
-        .collect();
+    let skills = ctx.facts()?.skills;
     let Some(target) = publish(&skills) else {
         return Err(Fail::refused(
             "this project does not squash: docket skills set publish \"origin/main\"",
@@ -119,7 +117,7 @@ struct Plan {
 fn plan(ctx: &mut Ctx, s: &Setup, cap: Option<usize>) -> Result<Plan> {
     let tip = rev(&s.repo, &format!("refs/heads/{}", s.work))
         .ok_or_else(|| Fail::refused(format!("{} is no branch in this checkout", s.work)))?;
-    let listed = publications(ctx, &s.slug)?;
+    let listed = publications(ctx)?;
     let start = start_of(&s.repo, &s.target, &tip, &listed)?;
     let landings = landings(ctx, &s.slug, &s.repo, &start.work, &tip)?;
     let groups = cut(&landings.snapshots, &landings.open, cap);
@@ -131,13 +129,48 @@ fn plan(ctx: &mut Ctx, s: &Setup, cap: Option<usize>) -> Result<Plan> {
     })
 }
 
-fn publications(ctx: &mut Ctx, slug: &str) -> Result<Vec<Publication>> {
-    let listed: Publications = serde_json::from_value(
-        ctx.api
-            .get("/publications", &[("project", slug.to_string())])?,
-    )
-    .map_err(|e| Fail::refused(format!("/publications: {e}")))?;
-    Ok(listed.publications)
+/// The plans the landings above the next squash's start finish, and the commit time of the oldest
+/// of those landings; an error when nothing is above the start. The server names the closed plans
+/// no publication covers, and a plan is finished here when one of its items closed on a commit the
+/// landings brought in.
+pub fn pending(ctx: &mut Ctx) -> Result<(i64, Vec<String>)> {
+    let s = setup(ctx)?;
+    let tip = rev(&s.repo, &format!("refs/heads/{}", s.work))
+        .ok_or_else(|| Fail::refused(format!("{} is no branch in this checkout", s.work)))?;
+    let listed = ctx.publications()?;
+    let start = start_of(&s.repo, &s.target, &tip, &listed.publications)?;
+    let (snapshots, brought) = walk(&s.repo, &start.work, &tip)?;
+    let first = snapshots
+        .first()
+        .ok_or_else(|| Fail::refused("nothing to publish"))?;
+    let oldest = git(&s.repo, &["log", "-1", "--format=%ct", &first.sha])
+        .ok()
+        .and_then(|t| t.trim().parse().ok())
+        .ok_or_else(|| Fail::refused("the oldest landing has no date"))?;
+    let landed: BTreeSet<&str> = brought.iter().flatten().map(String::as_str).collect();
+    let on_landing = |sha: &str| {
+        landed
+            .range::<str, _>((Bound::Included(sha), Bound::Unbounded))
+            .next()
+            .is_some_and(|full| full.starts_with(sha))
+    };
+    let plans = listed
+        .uncovered
+        .iter()
+        .filter(|p| {
+            p.resolutions
+                .iter()
+                .any(|r| shas(r).iter().any(|sha| on_landing(sha)))
+        })
+        .map(|p| p.id.clone())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    Ok((oldest, plans))
+}
+
+fn publications(ctx: &mut Ctx) -> Result<Vec<Publication>> {
+    Ok(ctx.publications()?.publications)
 }
 
 /// # Errors
@@ -154,6 +187,7 @@ pub fn squash(ctx: &mut Ctx, messages: Option<&str>, cap: Option<usize>) -> Resu
             );
         } else {
             print_proposals(&p.landings, &p.groups);
+            print_submodules(&s, &p)?;
         }
         return Ok(0);
     };
@@ -192,20 +226,43 @@ struct Made {
 /// work branch moved onto them, the checkouts on it kept in step, and the publications recorded
 /// with the commits each replaces.
 fn write(ctx: &mut Ctx, s: &Setup, p: &Plan, file: &str) -> Result<Made> {
-    let lines = message_lines(file, p.groups.len())?;
+    let Messages { lines, sections } = message_lines(file, p.groups.len())?;
     let look = read(ctx)?;
-    let repos: Vec<String> = s.project["repos"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|r| r.as_str().map(str::to_string))
-        .collect();
-    let checkout = s.skills.get("checkout").map_or(".", String::as_str);
-    let mut inners = Vec::new();
-    for path in submodule_paths(&repos, checkout) {
-        inners.extend(inner(&s.repo, s, &path, &p.groups, &p.start.parent)?);
+    let mut inners = submodules(s, p)?;
+    for path in sections.keys() {
+        if !inners.iter().any(|i| &i.path == path) {
+            return Err(Fail::refused(format!(
+                "{file} has a section for {path}, which has no commit to squash: nothing written"
+            )));
+        }
+    }
+    for i in &mut inners {
+        if let Some(own) = sections.get(&i.path) {
+            if own.len() != i.new.len() {
+                return Err(Fail::refused(format!(
+                    "{file} has {} line{} for {}, and its squash has {} commit{}: nothing written",
+                    own.len(),
+                    if own.len() == 1 { "" } else { "s" },
+                    i.path,
+                    i.new.len(),
+                    if i.new.len() == 1 { "" } else { "s" }
+                )));
+            }
+            i.lines.clone_from(own);
+        }
     }
     guard(&look, &s.repo, &p.start, &p.groups, &lines)?;
+    let own: Vec<String> = sections.values().flatten().cloned().collect();
+    let mut hits = Vec::new();
+    for (i, line) in own.iter().enumerate() {
+        hits.extend(look.message_hits(&format!("submodule message {}", i + 1), line));
+    }
+    if !hits.is_empty() {
+        return Err(Fail::refused(format!(
+            "the submodule messages carry private names, nothing written:\n  {}",
+            hits.join("\n  ")
+        )));
+    }
     guard_inners(&look, &inners)?;
     let built = tree_of(&s.repo, &p.groups[p.groups.len() - 1].end)?;
     tips_match(&built, &tree_of(&s.repo, &p.tip)?)?;
@@ -235,12 +292,29 @@ fn write(ctx: &mut Ctx, s: &Setup, p: &Plan, file: &str) -> Result<Made> {
             replaces,
         };
         let _: Publications = ctx.api.post("publication", &req)?;
+        ctx.refresh();
     }
     Ok(Made {
         commits,
         head: parent,
         inners,
     })
+}
+
+/// What squashing each submodule the project names takes, those with a group end pinning one.
+fn submodules(s: &Setup, p: &Plan) -> Result<Vec<Inner>> {
+    let repos: Vec<String> = s.project["repos"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|r| r.as_str().map(str::to_string))
+        .collect();
+    let checkout = s.skills.get("checkout").map_or(".", String::as_str);
+    let mut inners = Vec::new();
+    for path in submodule_paths(&repos, checkout) {
+        inners.extend(inner(&s.repo, s, &path, &p.groups, &p.start.parent)?);
+    }
+    Ok(inners)
 }
 
 /// The commits each group replaces: every commit its snapshots brought in.
@@ -366,7 +440,7 @@ pub fn pushed(ctx: &mut Ctx, reference: &str, range: &str) -> Result<i32> {
         .lines()
         .map(str::to_string)
         .collect();
-    let listed = publications(ctx, &s.slug)?;
+    let listed = publications(ctx)?;
     let bad = unpublished(&adds, &listed);
     let Some(first) = bad.last() else {
         return Ok(0);
@@ -443,9 +517,8 @@ fn start_of(
         .map_err(|e| Fail::refused(e.0))
 }
 
-/// The first-parent snapshots after `from`, each with the commits and the items whose close sha it
-/// brought in.
-fn landings(ctx: &mut Ctx, slug: &str, repo: &Path, from: &str, tip: &str) -> Result<Landings> {
+/// The first-parent snapshots after `from`, oldest first, and the commits each brought in.
+fn walk(repo: &Path, from: &str, tip: &str) -> Result<(Vec<Snapshot>, Vec<Vec<String>>)> {
     let range = format!("{from}..{tip}");
     let listed = git(
         repo,
@@ -467,18 +540,27 @@ fn landings(ctx: &mut Ctx, slug: &str, repo: &Path, from: &str, tip: &str) -> Re
             items: Vec::new(),
         });
     }
-    let mut at: HashMap<String, usize> = HashMap::new();
     let mut brought = Vec::new();
     let mut before = from.to_string();
-    for (i, s) in snapshots.iter().enumerate() {
+    for s in &snapshots {
         let these: Vec<String> = git(repo, &["rev-list", &format!("{before}..{}", s.sha)])
             .map_err(Fail::refused)?
             .lines()
             .map(str::to_string)
             .collect();
-        at.extend(these.iter().map(|l| (l.clone(), i)));
         brought.push(these);
         before.clone_from(&s.sha);
+    }
+    Ok((snapshots, brought))
+}
+
+/// The first-parent snapshots after `from`, each with the commits and the items whose close sha it
+/// brought in.
+fn landings(ctx: &mut Ctx, slug: &str, repo: &Path, from: &str, tip: &str) -> Result<Landings> {
+    let (mut snapshots, brought) = walk(repo, from, tip)?;
+    let mut at: HashMap<String, usize> = HashMap::new();
+    for (i, these) in brought.iter().enumerate() {
+        at.extend(these.iter().map(|l| (l.clone(), i)));
     }
     let rows = ctx
         .api
@@ -567,15 +649,55 @@ fn print_proposals(l: &Landings, groups: &[Group]) {
     );
 }
 
-/// The non-blank lines of the messages file, one per group.
-fn message_lines(file: &str, groups: usize) -> Result<Vec<String>> {
+/// Each submodule's proposed commits, with the group each pin first appears in.
+fn print_submodules(s: &Setup, p: &Plan) -> Result<()> {
+    for i in submodules(s, p)? {
+        println!("[{}]", i.path);
+        for (pin, n) in &i.new {
+            let subject = git(&i.dir, &["log", "-1", "--format=%s", pin]).unwrap_or_default();
+            println!("  {pin}  group {}  {}", n + 1, subject.trim());
+        }
+        println!(
+            "{} commit{}: a [{}] section of the messages file, one line each, oldest first",
+            i.new.len(),
+            if i.new.len() == 1 { "" } else { "s" },
+            i.path
+        );
+    }
+    Ok(())
+}
+
+/// The messages file: the parent's lines, one per group, then a section per submodule, a line
+/// `[path]` followed by that submodule's lines, oldest first.
+struct Messages {
+    lines: Vec<String>,
+    sections: BTreeMap<String, Vec<String>>,
+}
+
+/// The non-blank lines of the messages file, one per group, and its submodule sections.
+fn message_lines(file: &str, groups: usize) -> Result<Messages> {
     let text = std::fs::read_to_string(file).map_err(|e| Fail::refused(format!("{file}: {e}")))?;
-    let lines: Vec<String> = text
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty())
-        .map(str::to_string)
-        .collect();
+    let mut lines: Vec<String> = Vec::new();
+    let mut sections: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut open: Option<String> = None;
+    for line in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        if let Some(path) = line.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
+            let path = path.trim().to_string();
+            if sections.insert(path.clone(), Vec::new()).is_some() {
+                return Err(Fail::refused(format!(
+                    "{file} has two sections for {path}: nothing written"
+                )));
+            }
+            open = Some(path);
+        } else if let Some(path) = &open {
+            sections
+                .entry(path.clone())
+                .or_default()
+                .push(line.to_string());
+        } else {
+            lines.push(line.to_string());
+        }
+    }
     if lines.len() != groups {
         return Err(Fail::refused(format!(
             "{file} has {} message line{}, and the squash has {groups} commit{}: nothing written",
@@ -584,7 +706,7 @@ fn message_lines(file: &str, groups: usize) -> Result<Vec<String>> {
             if groups == 1 { "" } else { "s" }
         )));
     }
-    Ok(lines)
+    Ok(Messages { lines, sections })
 }
 
 /// Runs the private guard over every message and every diff the squashed commits would carry.
@@ -759,6 +881,7 @@ fn inner(
         new,
         pins,
         tail,
+        lines: Vec::new(),
     }))
 }
 
@@ -830,10 +953,11 @@ fn squash_inner(i: &mut Inner, lines: &[String], stamp: &str) -> Result<()> {
     }
     let mut parent = i.base.clone();
     let mut rewritten: HashMap<String, String> = HashMap::new();
-    for (pin, n) in &i.new {
+    for (k, (pin, n)) in i.new.iter().enumerate() {
         let date = git(&i.dir, &["log", "-1", "--format=%cI", pin]).map_err(Fail::refused)?;
         let tree = tree_of(&i.dir, pin)?;
-        parent = commit(&i.dir, &tree, &parent, &lines[*n], &date)?;
+        let line = i.lines.get(k).unwrap_or(&lines[*n]);
+        parent = commit(&i.dir, &tree, &parent, line, &date)?;
         i.by_tree.insert(tree, parent.clone());
         rewritten.insert(pin.clone(), parent.clone());
     }

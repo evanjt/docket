@@ -1,6 +1,8 @@
 use axum::Router;
 use axum::body::{Body, to_bytes};
 use axum::http::{Request, StatusCode, header::AUTHORIZATION};
+use std::sync::Arc;
+
 use serde_json::{Value, json};
 use tower::ServiceExt;
 
@@ -85,7 +87,13 @@ INSERT INTO links (rid, kind, to_rid) VALUES (1, 'related', 15), (3, 'origin', 2
 INSERT INTO links (rid, kind, to_path, to_line) VALUES (17, 'cites_file', 'src/sync.py', 3);
 INSERT INTO events (uid, project, rid, at, host, kind, note, data) VALUES
   ('e1', 'o/p', 1, 'e01', 'devbox', 'decided', 'chose X', '{"derived": "CID2"}');
-INSERT INTO search (rid, id, title, body, files) VALUES
+INSERT INTO events (uid, project, rid, at, host, branch, kind, note) VALUES
+  ('m1', 'o/p', 1, '2026-10-02T08:59:50Z', 'devbox', NULL, 'opened', NULL),
+  ('m2', 'o/p', 5, '2026-10-02T09:00:10Z', 'devbox', 'main', 'closed', 'done at abc'),
+  ('m3', 'o/p', 11, '2026-10-02T09:00:20Z', 'devbox', 'b', 'claimed', NULL),
+  ('m4', 'o/p', 17, '2026-10-02T09:00:40Z', 'devbox', NULL, 'closed', NULL),
+  ('m5', 'o/p', 17, '2026-10-02T09:00:50Z', 'devbox', NULL, 'edited', NULL);
+INSERT INTO search_text (rid, id, title, body, files) VALUES
   (1, 'T1', 'Plain fix thing', '', ''),
   (8, 'Q1', 'Open lantern choice', '', ''),
   (9, 'Q2', 'Decided lantern choice', '', ''),
@@ -101,6 +109,23 @@ INSERT INTO items (rid, project, key, num, title, state, resolution, body, opene
   (500, 'o/a', 'T', 1, 'Fold the tail', 'open', NULL, '', 'o50', 'u50', 2),
   (501, 'o/a', 'T', 2, 'Tie the string', 'done', 'ok', '', 'o51', 'u51', 2),
   (502, 'o/a', 'T', 3, 'Trim the wick', 'open', NULL, '', 'o52', 'u52', 1);
+INSERT INTO projects (slug, skills, created_at, updated_at) VALUES ('o/f', '{}', 'c', 'u');
+INSERT INTO areas (id, project, name, description, position, priority) VALUES
+  (21, 'o/f', 'Kites', 'Things that fly', 1, NULL), (22, 'o/f', 'ropes', 'Things that tie', 2, NULL);
+INSERT INTO items (rid, project, key, num, title, state, resolution, body, opened_at, updated_at, area_id, priority) VALUES
+  (700, 'o/f', 'T', 1, 'Patch the sail', 'done', 'ok', '', 'o2', 'u3', 21, 'normal'),
+  (701, 'o/f', 'T', 2, 'Splice the line', 'done', 'ok', '', 'o3', 'u2', 22, 'high'),
+  (702, 'o/f', 'Q', 1, 'Which spool', 'done', 'ok', '', 'o1', 'u1', 21, 'normal'),
+  (703, 'o/f', 'T', 3, 'Blocker', 'open', NULL, '', 'o4', 'u4', 21, 'normal'),
+  (704, 'o/f', 'T', 4, 'Waits first', 'open', NULL, '', 'o5', 'u5', 21, 'normal'),
+  (705, 'o/f', 'T', 5, 'Waits second', 'open', NULL, '', 'o6', 'u6', 22, 'high');
+INSERT INTO dependencies (rid, on_rid, created_at) VALUES (704, 703, 'w1'), (705, 703, 'w2');
+INSERT INTO projects (slug, skills, created_at, updated_at) VALUES ('o/j', '{}', 'c', 'u');
+INSERT INTO items (rid, project, key, num, title, state, opened_at, updated_at) VALUES
+  (800, 'o/j', 'T', 1, 'Run one', 'open', 'o1', 'u1'), (801, 'o/j', 'T', 2, 'Run two', 'open', 'o2', 'u2');
+INSERT INTO assignments (rid, assignee, kind, started_at, branch, host, machine, job) VALUES
+  (800, 'agent', 'claim', 'c80', 'jb', 'h', 'alpha', 'job-a'), (801, 'agent', 'claim', 'c81', 'jb2', 'h', 'beta', NULL);
+UPDATE assignments SET machine='alpha', job='job-p' WHERE rid=11;
 UPDATE items SET priority='high' WHERE rid IN (2, 130);
 UPDATE items SET priority='critical' WHERE rid=6;
 UPDATE items SET priority='low' WHERE rid=132;
@@ -238,7 +263,10 @@ async fn test_owner_lists_todo_questions_research() {
 
 #[tokio::test]
 async fn test_questions_carry_the_nearest_decided_question() {
-    let (_, rows) = get("/questions").await;
+    let (_, plain) = get("/questions").await;
+    assert_eq!(plain[0]["id"], "Q1");
+    assert!(plain[0].get("close_to").is_none(), "{}", plain[0]);
+    let (_, rows) = get("/questions?close_to=true").await;
     assert_eq!(rows[0]["id"], "Q1");
     assert_eq!(rows[0]["close_to"]["id"], "Q2");
     assert_eq!(
@@ -292,6 +320,28 @@ async fn test_state_lists_waiting_wip_done_dropped_groups() {
 }
 
 #[tokio::test]
+async fn test_job_claims_of_every_project_come_in_one_answer() {
+    let (status, rows) = get("/jobs/claims").await;
+    assert_eq!(status, StatusCode::OK, "{rows}");
+    let seen: Vec<(String, String, String)> = rows
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| {
+            let text = |k: &str| r[k].as_str().unwrap().to_string();
+            (text("project"), text("id"), text("claim_on"))
+        })
+        .collect();
+    assert_eq!(
+        seen,
+        [
+            ("o/j".into(), "T1".into(), "alpha".into()),
+            ("o/p".into(), "T7".into(), "alpha".into())
+        ]
+    );
+}
+
+#[tokio::test]
 async fn test_done_and_dropped_filter_by_release_before_the_page_is_cut() {
     let done = |release: &str, n: u32| format!("/done?project=o/r&release={release}&n={n}");
     assert_eq!(ids(&done("1.2", 20)).await.len(), 5);
@@ -304,6 +354,35 @@ async fn test_done_and_dropped_filter_by_release_before_the_page_is_cut() {
         get("/done?project=o/r&release=9.9").await.0,
         StatusCode::BAD_REQUEST
     );
+}
+
+#[tokio::test]
+async fn test_stored_lists_take_area_priority_sort_and_offset() {
+    let list = |route: &str, query: &str| format!("/{route}?project=o/f&{query}");
+    assert_eq!(ids(&list("done", "")).await, ["T1", "T2", "Q1"]);
+    assert_eq!(ids(&list("done", "area=kites")).await, ["T1", "Q1"]);
+    assert_eq!(ids(&list("done", "priority=high")).await, ["T2"]);
+    assert_eq!(ids(&list("done", "priority=normal")).await.len(), 3);
+    assert_eq!(ids(&list("done", "sort=id&n=1&offset=1")).await, ["T1"]);
+    assert_eq!(
+        ids(&list("done", "sort=priority")).await,
+        ["T2", "T1", "Q1"]
+    );
+    assert_eq!(ids(&list("done", "sort=opened")).await, ["Q1", "T1", "T2"]);
+    assert_eq!(ids(&list("done", "offset=2")).await, ["Q1"]);
+    assert_eq!(ids(&list("dropped", "area=ropes")).await.len(), 0);
+    assert_eq!(
+        get(&list("done", "sort=size")).await.0,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        get(&list("done", "priority=urgent")).await.0,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(ids(&list("waiting", "")).await, ["T4", "T5"]);
+    assert_eq!(ids(&list("waiting", "n=1&offset=1")).await, ["T5"]);
+    assert_eq!(ids(&list("waiting", "area=kites")).await, ["T4"]);
+    assert_eq!(ids(&list("waiting", "priority=high")).await, ["T5"]);
 }
 
 #[tokio::test]
@@ -409,6 +488,29 @@ async fn test_search_ranks_with_snippets_and_refuses_bad_queries() {
     );
 }
 
+#[tokio::test]
+async fn test_search_cuts_its_snippets_without_ts_headline() {
+    let mut scratch = Scratch::new(2).await;
+    scratch.seed(SEED).await;
+    scratch.seed(crate::tests::TYPES_BY_KEY).await;
+    let headlines = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let seen = headlines.clone();
+    scratch.db.set_metric_callback(move |info| {
+        if info.statement.sql.contains("ts_headline") {
+            seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    });
+    let app = app(&scratch.db, Keys::parse("devbox agent secret").unwrap());
+    let req = Request::builder()
+        .uri("/search?project=o/p&q=sync")
+        .header(AUTHORIZATION, "Bearer secret")
+        .body(Body::empty())
+        .unwrap();
+    let resp = app.oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(headlines.load(std::sync::atomic::Ordering::SeqCst), 0);
+}
+
 const SEARCH_SEED: &str = r"
 INSERT INTO projects (slug, skills, created_at, updated_at) VALUES ('o/q', '{}', 'c', 'u');
 INSERT INTO areas (id, project, name, description, position, priority) VALUES
@@ -425,7 +527,7 @@ UPDATE items SET release_id=12, area_id=12, priority='high', complexity='high' W
 UPDATE items SET priority='critical' WHERE rid=603;
 UPDATE items SET state='done', resolution='ok' WHERE rid=603;
 INSERT INTO assignments (rid, assignee, kind, started_at, branch, host) VALUES (602, 'agent', 'claim', 'c', 'b', 'h');
-INSERT INTO search (rid, id, title, body, files) VALUES
+INSERT INTO search_text (rid, id, title, body, files) VALUES
   (600, 'T3', 'Plain third', '', ''),
   (601, 'T4', 'A lantern for the garden', 'see T3', ''),
   (602, 'T5', 'Lantern wick', 'T3 first', ''),
@@ -530,7 +632,7 @@ async fn test_search_finds_each_part_of_a_path_a_hyphenated_word_and_text_in_bra
     db.seed(
         "INSERT INTO items (rid, project, key, num, title, state, body, opened_at, updated_at) \
          VALUES (30, 'o/p', 'T', 30, 'Parts', 'open', 'x', 'o30', 'u30'); \
-         INSERT INTO search (rid, id, title, body, files) VALUES (30, 'T30', 'Parts', \
+         INSERT INTO search_text (rid, id, title, body, files) VALUES (30, 'T30', 'Parts', \
          'Reads `web/src/a.rs:4`, the Content-Range header and <b>bold words</b> at user@host.', 'web/src/a.rs')",
     )
     .await;
@@ -752,4 +854,628 @@ INSERT INTO assignments (rid, assignee, kind, started_at, host) VALUES
         .await
         .unwrap();
     assert_eq!(firsts, vec![(601, 1_578_009_600)]);
+}
+
+#[tokio::test]
+async fn test_changelog_reads_one_releases_rows_without_bodies() {
+    use std::sync::{Arc, Mutex};
+    let mut s = Scratch::new(2).await;
+    s.seed(
+        "INSERT INTO projects (slug, skills, created_at, updated_at) VALUES ('o/c', '{}', 'c', 'u'); \
+         INSERT INTO areas (id, project, name, description, position, priority) VALUES \
+           (90, 'o/c', 'core', '', 0, 'normal'); \
+         INSERT INTO releases (id, project, name, position) VALUES \
+           (91, 'o/c', '2.0', 0), (92, 'o/c', '2.1', 1); \
+         INSERT INTO items (rid, project, key, num, title, state, resolution, body, opened_at, updated_at, area_id, release_id) \
+           SELECT 9000 + n, 'o/c', 'T', n, 'Closed item ' || n, 'done', 'ok', 'body', 'o', 'u' || n, 90, \
+                  CASE WHEN n <= 3 THEN 91 ELSE 92 END \
+           FROM generate_series(1, 43) AS n;",
+    )
+    .await;
+    let statements = Arc::new(Mutex::new(Vec::<String>::new()));
+    let seen = statements.clone();
+    s.db.set_metric_callback(move |info| {
+        seen.lock().unwrap().push(info.statement.sql.clone());
+    });
+    let app = app(&s.db, Keys::parse("devbox agent secret").unwrap());
+    let req = Request::builder()
+        .uri("/changelog?project=o/c&release=2.0")
+        .header(AUTHORIZATION, "Bearer secret")
+        .body(Body::empty())
+        .unwrap();
+    let resp = app.oneshot(req).await.unwrap();
+    let status = resp.status();
+    let bytes = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "{}",
+        String::from_utf8_lossy(&bytes)
+    );
+    let body: Value = serde_json::from_slice(&bytes).unwrap();
+    let listed = body["sections"].to_string();
+    assert_eq!(listed.matches("Closed item").count(), 3, "{listed}");
+    let item_reads: Vec<String> = statements
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|q| q.contains("FROM items"))
+        .cloned()
+        .collect();
+    assert_eq!(item_reads.len(), 1, "{item_reads:?}");
+    assert!(!item_reads[0].contains("body"), "{}", item_reads[0]);
+    assert!(item_reads[0].contains("release_id"), "{}", item_reads[0]);
+}
+
+/// Scenario: two projects where one slug is a prefix of the other.
+/// Expected behaviour: a single-project filter on a resource route matches that project exactly.
+#[tokio::test]
+async fn test_resource_filters_match_a_project_exactly() {
+    let s = Scratch::new(2).await;
+    s.seed(
+        r"
+INSERT INTO projects (slug, skills, created_at, updated_at) VALUES ('acme/tool', '{}', 'c', 'u'),
+  ('acme/tool-web', '{}', 'c', 'u');
+INSERT INTO items (rid, project, key, num, title, state, body, opened_at, updated_at) VALUES
+  (701, 'acme/tool', 'T', 1, 'In tool', 'open', '', 'o1', 'u1'),
+  (702, 'acme/tool-web', 'T', 1, 'In web', 'open', '', 'o2', 'u2');
+INSERT INTO events (uid, project, rid, at, host, kind) VALUES
+  ('x1', 'acme/tool', 701, 'a', 'h', 'opened'),
+  ('x2', 'acme/tool-web', 702, 'a', 'h', 'opened');
+",
+    )
+    .await;
+    let app = app(&s.db, Keys::parse("devbox agent secret").unwrap());
+    let rows = |path: &'static str, filter: &'static str| {
+        let app = app.clone();
+        async move {
+            let req = Request::builder()
+                .uri(format!("{path}?filter={filter}"))
+                .header(AUTHORIZATION, "Bearer secret")
+                .body(Body::empty())
+                .unwrap();
+            let resp = app.oneshot(req).await.unwrap();
+            let bytes = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+            serde_json::from_slice::<Value>(&bytes).unwrap()
+        }
+    };
+    let exact = "%7B%22project%22:%22acme/tool%22%7D";
+    let items = rows("/items", exact).await;
+    assert_eq!(items.as_array().unwrap().len(), 1, "{items}");
+    assert_eq!(items[0]["rid"], 701);
+    let events = rows("/events", exact).await;
+    assert_eq!(events.as_array().unwrap().len(), 1, "{events}");
+    assert_eq!(events[0]["uid"], "x1");
+    let upper = "%7B%22project%22:%22ACME/TOOL%22%7D";
+    assert_eq!(rows("/items", upper).await, json!([]));
+    assert_eq!(rows("/events", upper).await, json!([]));
+}
+
+fn ago(minutes: i64) -> String {
+    format!(
+        "to_char((now() at time zone 'utc') - interval '{minutes} minutes', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"')"
+    )
+}
+
+#[tokio::test]
+async fn test_metrics_cadence_by_hour_reads_events_claims_and_gate_runs_of_the_window() {
+    let s = Scratch::new(2).await;
+    s.seed(&format!(
+        r#"
+INSERT INTO projects (slug, skills, created_at, updated_at) VALUES ('o/m', '{{}}', 'c', 'u');
+INSERT INTO items (rid, project, key, num, title, state, resolution, body, opened_at, updated_at) VALUES
+  (500, 'o/m', 'T', 1, 'Opened before any event', 'open', NULL, '', '2020-01-01T00:00:00Z', '2020-01-01T00:00:00Z'),
+  (501, 'o/m', 'T', 2, 'Shipped in the window', 'done', 'ok', '', {opened}, {closed}),
+  (502, 'o/m', 'T', 3, 'Dropped in the window', 'done', 'dropped', '', {opened}, {dropped});
+INSERT INTO events (uid, project, rid, at, host, kind, data) VALUES
+  ('c1', 'o/m', 501, {first_gate}, 'devbox', 'land_gating', '{{"batch":"b1"}}'),
+  ('c2', 'o/m', 501, {second_gate}, 'devbox', 'land_gating', '{{"batch":"b2"}}'),
+  ('c3', 'o/m', 501, {closed}, 'devbox', 'closed', NULL),
+  ('c4', 'o/m', 502, {dropped}, 'devbox', 'dropped', NULL);
+INSERT INTO assignments (rid, assignee, kind, started_at, ended_at, outcome, host, runner, machine, job_started_at, job_ended_at) VALUES
+  (501, 'agent', 'claim', {claim_start}, {closed}, 'landed', 'devbox', 'claude', 'alpha', {claim_start}, {closed});
+"#,
+        opened = ago(300),
+        closed = ago(120),
+        dropped = ago(60),
+        first_gate = ago(240),
+        second_gate = ago(180),
+        claim_start = ago(200),
+    ))
+    .await;
+    s.seed(crate::tests::TYPES_BY_KEY).await;
+    let app = app(&s.db, Keys::parse("devbox agent secret").unwrap());
+    let req = Request::builder()
+        .uri("/metrics?project=o/m&scope=cadence&step=hour&days=2")
+        .header(AUTHORIZATION, "Bearer secret")
+        .body(Body::empty())
+        .unwrap();
+    let resp = app.oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let bytes = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+    let body: Value = serde_json::from_slice(&bytes).unwrap();
+    let sum = |name: &str| {
+        body[name]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_i64)
+            .sum::<i64>()
+    };
+    assert_eq!(body["step"], "hour");
+    assert_eq!(body["closed"].as_array().unwrap().len(), 48);
+    assert_eq!(sum("closed"), 1);
+    assert_eq!(sum("dropped"), 1);
+    assert_eq!(sum("opened"), 2);
+    assert_eq!(sum("landed"), 1);
+    assert_eq!(
+        body["open"][47], 1,
+        "the item opened before any event counts"
+    );
+    assert_eq!(sum("claim_close_p50"), 80 * 60);
+    let gates: Vec<i64> = body["gate_p50"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_i64)
+        .filter(|g| *g > 0)
+        .collect();
+    assert_eq!(
+        gates,
+        vec![3600, 3600],
+        "a batch gated twice gives two runs"
+    );
+    assert_eq!(
+        body["running_by_machine"]["alpha"]
+            .as_array()
+            .unwrap()
+            .len(),
+        48
+    );
+    let refused = |q: &'static str| async move { metrics_of(q).await.0 };
+    assert_eq!(
+        refused("scope=cadence&step=week").await,
+        StatusCode::BAD_REQUEST
+    );
+}
+
+/// Scenario: two releases and two areas, one item closed in each pairing.
+/// Expected behaviour: the cadence series counts the closes of the named release or area only; an
+/// unknown or doubled filter is refused.
+#[tokio::test]
+async fn test_metrics_cadence_reads_one_release_or_one_area() {
+    let s = Scratch::new(2).await;
+    s.seed(&format!(
+        r"
+INSERT INTO projects (slug, skills, created_at, updated_at) VALUES ('o/m', '{{}}', 'c', 'u');
+INSERT INTO releases (id, project, name, position) VALUES (71, 'o/m', 'r1', 0), (72, 'o/m', 'r2', 1);
+INSERT INTO areas (id, project, name, description, position, priority) VALUES
+  (81, 'o/m', 'a1', '', 0, 'normal'), (82, 'o/m', 'a2', '', 1, 'normal');
+INSERT INTO items (rid, project, key, num, title, state, resolution, body, opened_at, updated_at, release_id, area_id) VALUES
+  (700, 'o/m', 'T', 1, 'First', 'done', 'ok', '', {t}, {t}, 71, 81),
+  (701, 'o/m', 'T', 2, 'Second', 'done', 'ok', '', {t}, {t}, 72, 82);
+INSERT INTO events (uid, project, rid, at, host, kind, data) VALUES
+  ('f1', 'o/m', 700, {t}, 'devbox', 'closed', NULL),
+  ('f2', 'o/m', 701, {t}, 'devbox', 'closed', NULL);
+",
+        t = ago(30),
+    ))
+    .await;
+    s.seed(crate::tests::TYPES_BY_KEY).await;
+    let app = app(&s.db, Keys::parse("devbox agent secret").unwrap());
+    let read = |query: &'static str| {
+        let app = app.clone();
+        async move {
+            let req = Request::builder()
+                .uri(format!(
+                    "/metrics?project=o/m&scope=cadence&step=day&days=2{query}"
+                ))
+                .header(AUTHORIZATION, "Bearer secret")
+                .body(Body::empty())
+                .unwrap();
+            let resp = app.oneshot(req).await.unwrap();
+            let status = resp.status();
+            let bytes = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+            (
+                status,
+                serde_json::from_slice::<Value>(&bytes).unwrap_or(Value::Null),
+            )
+        }
+    };
+    let closed = |b: &Value| {
+        b["closed"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_i64)
+            .sum::<i64>()
+    };
+    assert_eq!(closed(&read("").await.1), 2);
+    assert_eq!(closed(&read("&release=r1").await.1), 1);
+    assert_eq!(closed(&read("&release=current").await.1), 1);
+    assert_eq!(closed(&read("&area=a2").await.1), 1);
+    assert_eq!(closed(&read("&release=r2&area=a2").await.1), 1);
+    assert_eq!(closed(&read("&release=r1&area=a2").await.1), 0);
+    assert_eq!(read("&release=nope").await.0, StatusCode::BAD_REQUEST);
+    assert_eq!(read("&area=nope").await.0, StatusCode::BAD_REQUEST);
+}
+
+/// Scenario: one item waits on another from day 1 until that one closes on day 2; a third is claimed
+/// on day 2.
+/// Expected behaviour: `waiting` reads 1, 0, 0 and `ready` the open count less claimed and waiting.
+#[tokio::test]
+async fn test_metrics_cadence_gives_waiting_and_ready_depth_from_dependencies() {
+    let s = Scratch::new(2).await;
+    let day = |n: i64| {
+        format!(
+            "to_char(date_trunc('day', now() at time zone 'utc') - interval '{} days' + interval '1 hour', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"')",
+            2 - n
+        )
+    };
+    s.seed(&format!(
+        r"
+INSERT INTO projects (slug, skills, created_at, updated_at) VALUES ('o/m', '{{}}', 'c', 'u');
+INSERT INTO items (rid, project, key, num, title, state, resolution, body, opened_at, updated_at) VALUES
+  (600, 'o/m', 'T', 1, 'Waits', 'open', NULL, '', {d0}, {d0}),
+  (601, 'o/m', 'T', 2, 'Awaited', 'done', 'ok', '', {d0}, {d1}),
+  (602, 'o/m', 'T', 3, 'Claimed', 'open', NULL, '', {d0}, {d0});
+INSERT INTO dependencies (rid, on_rid, created_at) VALUES (600, 601, {d0});
+INSERT INTO events (uid, project, rid, at, host, kind, data) VALUES
+  ('w1', 'o/m', 601, {d1}, 'devbox', 'closed', NULL);
+INSERT INTO assignments (rid, assignee, kind, started_at, host, runner) VALUES
+  (602, 'agent', 'claim', {d1}, 'devbox', 'claude');
+",
+        d0 = day(0),
+        d1 = day(1),
+    ))
+    .await;
+    s.seed(crate::tests::TYPES_BY_KEY).await;
+    let app = app(&s.db, Keys::parse("devbox agent secret").unwrap());
+    let req = Request::builder()
+        .uri("/metrics?project=o/m&scope=cadence&step=day&days=3")
+        .header(AUTHORIZATION, "Bearer secret")
+        .body(Body::empty())
+        .unwrap();
+    let resp = app.oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let bytes = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+    let body: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(body["waiting"], json!([1, 0, 0]), "{body}");
+    assert_eq!(body["open"], json!([3, 2, 2]), "{body}");
+    assert_eq!(body["ready"], json!([2, 1, 1]), "{body}");
+}
+
+/// Scenario: `/files` and `/search` over few and over many matching items.
+/// Expected behaviour: the statements a request issues do not grow with the rows it returns.
+#[tokio::test]
+async fn test_files_and_search_statements_do_not_grow_with_rows() {
+    use std::sync::{Arc, Mutex};
+    let mut s = Scratch::new(2).await;
+    s.seed(
+        "INSERT INTO projects (slug, skills, created_at, updated_at) VALUES ('o/f', '{}', 'c', 'u'); \
+         INSERT INTO areas (id, project, name, description, position, priority) VALUES \
+           (95, 'o/f', 'core', '', 0, 'normal'); \
+         INSERT INTO items (rid, project, key, num, title, state, body, opened_at, updated_at, area_id) \
+           SELECT 9500 + n, 'o/f', 'T', n, 'Kiln glaze ' || n, 'open', '', 'o', 'u', 95 \
+           FROM generate_series(1, 33) AS n; \
+         INSERT INTO links (rid, kind, to_path) \
+           SELECT 9500 + n, 'cites_file', 'src/a.rs' FROM generate_series(1, 33) AS n; \
+         INSERT INTO search_text (rid, id, title, body, files) \
+           SELECT 9500 + n, 'T' || n, 'Kiln glaze ' || n, '', 'src/a.rs' FROM generate_series(1, 33) AS n;",
+    )
+    .await;
+    let statements = Arc::new(Mutex::new(0usize));
+    let seen = statements.clone();
+    s.db.set_metric_callback(move |_| *seen.lock().unwrap() += 1);
+    let app = app(&s.db, Keys::parse("devbox agent secret").unwrap());
+    let count = |path: String| {
+        let app = app.clone();
+        let statements = statements.clone();
+        async move {
+            *statements.lock().unwrap() = 0;
+            let req = Request::builder()
+                .uri(path)
+                .header(AUTHORIZATION, "Bearer secret")
+                .body(Body::empty())
+                .unwrap();
+            let resp = app.oneshot(req).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            let bytes = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+            let rows = serde_json::from_slice::<Value>(&bytes).unwrap();
+            let n = *statements.lock().unwrap();
+            (n, rows.as_array().unwrap().len())
+        }
+    };
+    let (few, few_rows) = count("/files?project=o/f&prefix=src/&state=open".into()).await;
+    assert_eq!(few_rows, 33);
+    let (small, small_rows) = count("/search?project=o/f&q=kiln&n=3".into()).await;
+    let (large, large_rows) = count("/search?project=o/f&q=kiln&n=33".into()).await;
+    assert_eq!((small_rows, large_rows), (3, 33));
+    assert_eq!(small, large);
+    let (again, _) = count("/files?project=o/f&prefix=src/a&state=open".into()).await;
+    assert_eq!(few, again);
+    assert!(few < 40, "{few}");
+}
+
+#[tokio::test]
+async fn test_board_items_read_releases_and_areas_without_subplans() {
+    use sea_orm::ConnectionTrait;
+    let (_app, s) = seeded().await;
+    let text = format!("EXPLAIN (FORMAT JSON) {}", crate::reads::queue::BOARD_ITEMS);
+    let stmt = crate::store::sql(&text, vec!["o/r".into()]);
+    let row = s.db.query_one_raw(stmt).await.unwrap().unwrap();
+    let plan = row.try_get_by_index::<Value>(0).unwrap().to_string();
+    assert!(!plan.contains("SubPlan"), "{plan}");
+}
+
+#[tokio::test]
+async fn test_cadence_answer_is_kept_until_the_projects_newest_event_moves() {
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+    let mut s = Scratch::new(2).await;
+    s.seed(&format!(
+        r"
+INSERT INTO projects (slug, skills, created_at, updated_at) VALUES
+  ('kiln/a', '{{}}', 'c', 'u'), ('kiln/b', '{{}}', 'c', 'u');
+INSERT INTO items (rid, project, key, num, title, state, resolution, body, opened_at, updated_at) VALUES
+  (800, 'kiln/a', 'T', 1, 'Glaze a pot', 'open', NULL, '', {t}, {t}),
+  (801, 'kiln/a', 'T', 2, 'Fire the oven', 'open', NULL, '', {t}, {t}),
+  (802, 'kiln/b', 'T', 1, 'Sweep the shed', 'open', NULL, '', {t}, {t});
+INSERT INTO events (uid, project, rid, at, host, kind, data) VALUES
+  ('k1', 'kiln/a', 800, {t}, 'devbox', 'opened', NULL),
+  ('k2', 'kiln/b', 802, {t}, 'devbox', 'opened', NULL);
+",
+        t = ago(30),
+    ))
+    .await;
+    s.seed(crate::tests::TYPES_BY_KEY).await;
+    let on_cadence = Arc::new(AtomicUsize::new(0));
+    let total = Arc::new(AtomicUsize::new(0));
+    let (seen_cadence, seen_total) = (on_cadence.clone(), total.clone());
+    s.db.set_metric_callback(move |info| {
+        seen_total.fetch_add(1, SeqCst);
+        if info.statement.sql.contains("assignments") {
+            seen_cadence.fetch_add(1, SeqCst);
+        }
+    });
+    let app = app(&s.db, Keys::parse("devbox agent secret").unwrap());
+    let read = |project: &'static str| {
+        let app = app.clone();
+        async move {
+            let req = Request::builder()
+                .uri(format!(
+                    "/metrics?project={project}&scope=cadence&step=day&days=7"
+                ))
+                .header(AUTHORIZATION, "Bearer secret")
+                .body(Body::empty())
+                .unwrap();
+            let resp = app.oneshot(req).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            let bytes = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+            serde_json::from_slice::<Value>(&bytes).unwrap()
+        }
+    };
+    let opened = |body: &Value| {
+        body["opened"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_i64)
+            .sum::<i64>()
+    };
+
+    let first = read("kiln/a").await;
+    assert_eq!(opened(&first), 2);
+    assert!(
+        on_cadence.load(SeqCst) > 0,
+        "the first read runs the series"
+    );
+    on_cadence.store(0, SeqCst);
+    total.store(0, SeqCst);
+
+    let second = read("kiln/a").await;
+    assert_eq!(second, first);
+    assert_eq!(
+        on_cadence.load(SeqCst),
+        0,
+        "the second read runs no series SQL"
+    );
+    assert!(
+        total.load(SeqCst) <= 2,
+        "the second read runs the project and the seq lookups only"
+    );
+
+    on_cadence.store(0, SeqCst);
+    let other = read("kiln/b").await;
+    assert_eq!(
+        opened(&other),
+        1,
+        "another project is not served the first's answer"
+    );
+    assert!(on_cadence.load(SeqCst) > 0);
+
+    s.seed(&format!(
+        "INSERT INTO events (uid, project, rid, at, host, kind, data) VALUES \
+         ('k3', 'kiln/a', 801, {}, 'devbox', 'closed', NULL);",
+        ago(1)
+    ))
+    .await;
+    on_cadence.store(0, SeqCst);
+    let third = read("kiln/a").await;
+    assert!(
+        on_cadence.load(SeqCst) > 0,
+        "a new event brings the series back"
+    );
+    assert_ne!(third, second);
+}
+
+#[tokio::test]
+async fn test_show_finds_an_item_by_key_and_number_not_by_generated_id() {
+    let (_, mut scratch) = seeded().await;
+    let statements = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let seen = statements.clone();
+    scratch.db.set_metric_callback(move |info| {
+        seen.lock().unwrap().push(info.statement.sql.clone());
+    });
+    let app = app(&scratch.db, Keys::parse("devbox agent secret").unwrap());
+    let req = Request::builder()
+        .uri("/show/T2?project=o/p")
+        .header(AUTHORIZATION, "Bearer secret")
+        .body(Body::empty())
+        .unwrap();
+    let resp = app.oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let sql = statements.lock().unwrap().clone();
+    let fetches: Vec<_> = sql
+        .iter()
+        .filter(|s| s.contains("items") && s.contains("key=$") && s.contains("num=$"))
+        .collect();
+    assert!(!fetches.is_empty(), "no fetch by key and number in {sql:?}");
+    assert!(
+        sql.iter()
+            .all(|s| !s.contains("\"items\".\"id\" =") && !s.contains(" id=$")),
+        "{sql:?}"
+    );
+}
+
+#[tokio::test]
+async fn moves_group_the_newest_minutes_with_item_ids() {
+    let (status, body) = get("/moves?groups=6&kinds=opened,closed,claimed").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body,
+        json!([
+            { "at": "2026-10-02T09:00:40Z", "verbs": [["closed", ["T11", "T4"]], ["claimed", ["T7"]]] },
+            { "at": "2026-10-02T08:59:50Z", "verbs": [["opened", ["T1"]]] },
+        ])
+    );
+    let (_, one) = get("/moves?groups=1&kinds=opened,closed,claimed").await;
+    assert_eq!(one.as_array().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn moves_without_groups_page_events_newest_first_with_title_and_word() {
+    let (status, body) = get("/moves?kinds=closed,claimed&n=2").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let rows = body.as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0]["id"], "T11");
+    assert_eq!(rows[0]["title"], "Synced thing");
+    assert_eq!(rows[0]["word"], "done");
+    assert_eq!(rows[0]["kind"], "closed");
+    assert_eq!(rows[1]["id"], "T7");
+    assert_eq!(rows[1]["word"], "in progress");
+    assert_eq!(rows[1]["host"], "devbox");
+    let (_, older) = get("/moves?kinds=closed,claimed&n=2&offset=2").await;
+    assert_eq!(older[0]["id"], "T4");
+    assert_eq!(older[0]["note"], "done at abc");
+}
+
+#[tokio::test]
+async fn test_status_reads_the_queue_rows_once_with_joins() {
+    let mut scratch = Scratch::new(2).await;
+    scratch.seed(SEED).await;
+    let rows = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let seen = rows.clone();
+    scratch.db.set_metric_callback(move |info| {
+        if info.statement.sql.contains("FROM items LEFT JOIN releases") {
+            seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    });
+    let app = app(&scratch.db, Keys::parse("devbox agent secret").unwrap());
+    let req = Request::builder()
+        .uri("/status?project=o/p")
+        .header(AUTHORIZATION, "Bearer secret")
+        .body(Body::empty())
+        .unwrap();
+    let resp = app.oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(rows.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
+const AUDIT_PLAN_SEED: &str = r"
+INSERT INTO projects (slug, skills, created_at, updated_at) VALUES ('o/u', '{}', 'c', 'u');
+INSERT INTO items (rid, project, key, num, title, state, body, opened_at, updated_at) VALUES
+  (900, 'o/u', 'A', 1, 'Plan', 'open', E'- **Principles.**\n  1. First rule\n  2. Second rule\n', 'o', 'u'),
+  (901, 'o/u', 'T', 1, 'Cites the second', 'open', 'Serves A1#2.', 'o', 'u'),
+  (902, 'o/u', 'T', 2, 'Cites nothing', 'open', '', 'o', 'u'),
+  (903, 'o/u', 'T', 3, 'Also nothing', 'open', '', 'o', 'u');
+INSERT INTO links (rid, kind, to_rid, to_line) VALUES (901, 'cites_principle', 900, 2);
+UPDATE items SET parent_rid = 900 WHERE rid IN (901, 902, 903);
+";
+
+/// The statements a /audit read of the plan runs, and what it served.
+async fn audit_of_plan(extra: i64) -> (Vec<String>, Value) {
+    let mut s = Scratch::new(2).await;
+    s.seed(AUDIT_PLAN_SEED).await;
+    s.seed(crate::tests::TYPES_BY_KEY).await;
+    s.seed(&format!(
+        "INSERT INTO items (rid, project, key, num, title, state, body, parent_rid, opened_at, updated_at) \
+         SELECT 1000 + n, 'o/u', 'T', 10 + n, 'Member ' || n, 'open', '', 900, 'o', 'u' \
+         FROM generate_series(1, {extra}) AS n"
+    ))
+    .await;
+    let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sink = log.clone();
+    s.db.set_metric_callback(move |info| sink.lock().unwrap().push(info.statement.sql.clone()));
+    let app = app(&s.db, Keys::parse("devbox agent secret").unwrap());
+    let req = Request::builder()
+        .uri("/audit?project=o/u&id=A1")
+        .header(AUTHORIZATION, "Bearer secret")
+        .body(Body::empty())
+        .unwrap();
+    let resp = app.oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let bytes = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+    let body: Value = serde_json::from_slice(&bytes).unwrap();
+    let ran = log.lock().unwrap().clone();
+    (ran, body)
+}
+
+#[tokio::test]
+async fn test_audit_of_a_plan_finds_principle_citations_through_links_in_fixed_statements() {
+    let (few, body) = audit_of_plan(2).await;
+    assert_eq!(body["served"]["2"][0]["id"], "T1", "{body}");
+    assert_eq!(body["served"].as_object().unwrap().len(), 1, "{body}");
+    assert!(few.iter().all(|q| !q.contains("ILIKE")), "{few:?}");
+    let (many, _) = audit_of_plan(20).await;
+    assert_eq!(many.len(), few.len());
+}
+
+/// Scenario: `/files` with a prefix holding `_`, and with other letter case.
+/// Expected behaviour: `_` and `%` match themselves, and case is ignored.
+#[tokio::test]
+async fn test_files_prefix_escapes_wildcards_and_ignores_case() {
+    let s = Scratch::new(2).await;
+    s.seed(
+        "INSERT INTO projects (slug, skills, created_at, updated_at) VALUES ('o/w', '{}', 'c', 'u');
+         INSERT INTO items (rid, project, key, num, title, state, body, opened_at, updated_at) VALUES
+           (900, 'o/w', 'T', 1, 'First', 'open', '', 'o1', 'u1'),
+           (901, 'o/w', 'T', 2, 'Second', 'open', '', 'o2', 'u2');
+         INSERT INTO links (rid, kind, to_path, to_line) VALUES
+           (900, 'cites_file', 'src/a_b.rs', 1), (901, 'cites_file', 'src/axb.rs', 1);",
+    )
+    .await;
+    let app = app(&s.db, Keys::parse("devbox agent secret").unwrap());
+    for (prefix, want) in [
+        ("src/a_b", vec!["T1"]),
+        ("SRC/A_B", vec!["T1"]),
+        ("src/a", vec!["T1", "T2"]),
+        ("src/a%25", vec![]),
+    ] {
+        let req = Request::builder()
+            .uri(format!("/files?project=o/w&prefix={prefix}"))
+            .header(AUTHORIZATION, "Bearer secret")
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        let body: Value =
+            serde_json::from_slice(&to_bytes(resp.into_body(), usize::MAX).await.unwrap()).unwrap();
+        let got: Vec<&str> = body
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(got, want, "prefix {prefix}");
+    }
 }

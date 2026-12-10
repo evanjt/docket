@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
-use docket_core::api::{AskRequest, CloseRequest, Opened, Publications};
+use docket_core::api::{AskRequest, CloseRequest, Opened};
 use docket_core::cut::Group;
 use docket_core::fact::{Publish, publish};
 use docket_core::publication::{Publication, first_containing, push_title, squash_due};
@@ -35,12 +35,7 @@ fn contains(repo: &Path, commit: &str, snapshot: &str) -> bool {
 
 fn open(ctx: &mut Ctx) -> Option<Published> {
     let slug = ctx.project().ok()?;
-    let facts = ctx.api.get("/facts", &[("project", slug.clone())]).ok()?;
-    let skills = facts["skills"]
-        .as_object()?
-        .iter()
-        .filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_string())))
-        .collect();
+    let skills = ctx.facts().ok()?.skills;
     let target = publish(&skills)?;
     let project = ctx.project_row(&slug).ok()?;
     let work_ref = project["integration_ref"]
@@ -49,8 +44,7 @@ fn open(ctx: &mut Ctx) -> Option<Published> {
         .to_string();
     let cwd = std::env::current_dir().ok()?;
     let repo = PathBuf::from(git(&cwd, &["rev-parse", "--show-toplevel"]).ok()?);
-    let listed = ctx.api.get("/publications", &[("project", slug)]).ok()?;
-    let listed: Publications = serde_json::from_value(listed).ok()?;
+    let listed = ctx.publications().ok()?;
     Some(Published {
         repo,
         target,
@@ -63,8 +57,12 @@ fn open(ctx: &mut Ctx) -> Option<Published> {
 /// close sha.
 #[must_use]
 pub fn show_line(ctx: &mut Ctx, resolution: &str) -> Option<String> {
+    let named = shas(resolution);
+    if named.is_empty() {
+        return None;
+    }
     let p = open(ctx)?;
-    let closes: Vec<String> = shas(resolution)
+    let closes: Vec<String> = named
         .iter()
         .filter_map(|s| rev(&p.repo, &format!("{s}^{{commit}}")))
         .collect();
@@ -83,48 +81,18 @@ pub fn show_line(ctx: &mut Ctx, resolution: &str) -> Option<String> {
     ))
 }
 
-/// The line offering a squash when one is due: a plan closed that no publication covers, or the
-/// work ref well past the last one.
+/// The line offering a squash when one is due: the work branch has a landing above the start of
+/// the next squash, and a plan those landings close or the oldest of them is a day old. The start
+/// and the landings are the ones `docket squash` reads.
 #[must_use]
 pub fn offer(ctx: &mut Ctx) -> Option<String> {
-    let p = open(ctx)?;
-    let tip = rev(&p.repo, &format!("{}^{{commit}}", p.work_ref))?;
-    let from = match p.publications.first() {
-        Some(last) => last.work.clone(),
-        None => rev(&p.repo, &format!("{}^{{commit}}", p.target.remote))?,
-    };
-    let oldest: Option<i64> = git(
-        &p.repo,
-        &[
-            "log",
-            "--first-parent",
-            "--reverse",
-            "--format=%ct",
-            &format!("{from}..{tip}"),
-        ],
-    )
-    .ok()?
-    .lines()
-    .next()
-    .and_then(|t| t.trim().parse().ok());
+    let (oldest, unpublished) = crate::cmd::squash::pending(ctx).ok()?;
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .ok()?
         .as_secs();
     let now = i64::try_from(now).ok()?;
-    let slug = ctx.project().ok()?;
-    let filter = serde_json::json!({ "project": slug, "state": "done" });
-    let rows = ctx.api.every("/items", &filter).ok()?;
-    let covered: Vec<&String> = p.publications.iter().flat_map(|q| &q.plans).collect();
-    let unpublished: Vec<String> = rows
-        .as_array()?
-        .iter()
-        .filter(|r| r["item_type"] == "plan")
-        .filter_map(|r| r["id"].as_str())
-        .filter(|id| !covered.iter().any(|c| c.as_str() == *id))
-        .map(str::to_string)
-        .collect();
-    let why = squash_due(&unpublished, oldest, now)?;
+    let why = squash_due(&unpublished, Some(oldest), now)?;
     Some(format!("Squash: {why}: docket squash"))
 }
 

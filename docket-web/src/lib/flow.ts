@@ -1,5 +1,4 @@
-import type { EventRow, Graph, GraphNode, Kind, Progress } from './types';
-import { day, epoch } from './time';
+import type { Graph, GraphNode, Kind, Progress } from './types';
 
 /** The flow read left to right, then the words that sit beside it. */
 export const FLOW = ['ready', 'in progress', 'to land'] as const;
@@ -56,7 +55,6 @@ export interface Board {
   /** What each item spawned. */
   spawned: Map<string, string[]>;
   related: Map<string, string[]>;
-  cites: Map<string, string[]>;
 }
 
 function push(m: Map<string, string[]>, k: string, v: string) {
@@ -71,7 +69,7 @@ export function board(g: Graph): Board {
   const byRid = new Map<number, GraphNode>();
   for (const n of g.nodes) if (typeof n.rid === 'number') byRid.set(n.rid, n);
   const b: Board = {
-    nodes, byRid, children: new Map(), parents: new Map(), origins: new Map(), spawned: new Map(), related: new Map(), cites: new Map(),
+    nodes, byRid, children: new Map(), parents: new Map(), origins: new Map(), spawned: new Map(), related: new Map(),
   };
   for (const e of g.edges) {
     if (e.kind === 'parent') {
@@ -83,11 +81,19 @@ export function board(g: Graph): Board {
     } else if (e.kind === 'related') {
       push(b.related, e.from, e.to);
       push(b.related, e.to, e.from);
-    } else if (e.kind === 'cites') {
-      push(b.cites, e.from, e.to);
     }
   }
   return b;
+}
+
+/**
+ * Whether an id names an item of the project: one the board holds, or an id of a key the project's
+ * items carry, which the board leaves out once closed and `/show` answers.
+ */
+export function knownId(id: string, b: Board | undefined, keys: readonly string[]): boolean {
+  if (b?.nodes.has(id)) return true;
+  const key = /^([A-Z]+)\d+$/.exec(id)?.[1];
+  return key !== undefined && keys.includes(key);
 }
 
 /** What a bar draws: done of the items not dropped, and those claimed now. */
@@ -99,7 +105,7 @@ export interface Tally {
 
 const NONE: Tally = { done: 0, total: 0, live: 0 };
 
-function bar(p: Progress | null | undefined): Tally {
+export function bar(p: Progress | null | undefined): Tally {
   return p ? { done: p.done, total: p.counted, live: p.live } : NONE;
 }
 
@@ -148,33 +154,6 @@ export function byId(a: string, z: string): number {
   const [, ka, na] = /^([A-Z]+)(\d+)$/.exec(a) ?? [, a, '0'];
   const [, kz, nz] = /^([A-Z]+)(\d+)$/.exec(z) ?? [, z, '0'];
   return (ka ?? '').localeCompare(kz ?? '') || Number(na) - Number(nz);
-}
-
-export interface Move {
-  at: string;
-  verbs: [string, string[]][];
-}
-
-/** Events, newest first, gathered by the minute they fell in: each verb with the ids it moved. */
-export function moves(events: EventRow[], idOf: (rid: number) => string | undefined): Move[] {
-  const out: Move[] = [];
-  let current: { minute: number; at: string; verbs: Map<string, string[]> } | null = null;
-  for (const e of events) {
-    const t = epoch(e.at);
-    if (t === null || typeof e.rid !== 'number') continue;
-    const id = idOf(e.rid);
-    if (!id) continue;
-    const minute = Math.floor(t / 60);
-    if (!current || current.minute !== minute) {
-      if (current) out.push({ at: current.at, verbs: [...current.verbs] });
-      current = { minute, at: e.at, verbs: new Map() };
-    }
-    const ids = current.verbs.get(e.kind) ?? [];
-    if (!ids.includes(id)) ids.push(id);
-    current.verbs.set(e.kind, ids);
-  }
-  if (current) out.push({ at: current.at, verbs: [...current.verbs] });
-  return out;
 }
 
 /** The event kinds that move an item, as the TUI reads them. */

@@ -52,22 +52,16 @@ pub struct Read {
 /// The project cannot be resolved, or the server refuses.
 pub fn status(ctx: &mut Ctx) -> Result<i32> {
     crate::cmd::published::settle_push(ctx);
-    let status = ctx.read("/status", &[])?;
+    let status = ctx.read("/status", &[("full", Some("true".into()))])?;
     let total = counts(&status["by_word"]);
     let slug = ctx.project()?;
     let read = Read {
         total,
-        summary: ctx.read("/summary", &[])?,
-        metrics: ctx
-            .read("/metrics", &[("scope", Some("release".into()))])
-            .unwrap_or(Value::Null),
-        whole: ctx
-            .read("/metrics", &[("scope", Some("project".into()))])
-            .ok()
-            .and_then(|v| serde_json::from_value(v).ok())
-            .unwrap_or_default(),
-        yours: ctx.read("/todo", &[])?,
-        next: ctx.read("/next", &[("n", Some("8".into()))])?,
+        summary: status["summary"].clone(),
+        metrics: status["metrics"].clone(),
+        whole: serde_json::from_value(status["whole"].clone()).unwrap_or_default(),
+        yours: status["yours"].clone(),
+        next: status["next"].clone(),
         now: now(),
         squash: crate::cmd::published::offer(ctx),
         stalls: status["stalls"]
@@ -347,6 +341,12 @@ fn problem_line(p: &Value) -> String {
             cut(&s("until"), 60)
         ),
         "no_body" => format!("{} is open with no body", s("id")),
+        "one_way_link" => format!(
+            "{} lists {} as related but {} does not list it back",
+            s("id"),
+            s("to"),
+            s("to")
+        ),
         other => format!("{} {other}", s("id")),
     }
 }

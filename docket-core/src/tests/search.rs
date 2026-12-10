@@ -74,3 +74,71 @@ fn test_similar_terms_dedupes_without_case_and_caps_at_thirty() {
     assert_eq!(terms[0], "word1");
     assert!(!terms.contains(&"Word1".to_string()));
 }
+
+fn long_body() -> String {
+    (0..300)
+        .map(|i| {
+            if i == 200 {
+                "Timeout".to_string()
+            } else {
+                format!("w{i}")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+#[test]
+fn test_snippet_cuts_twelve_words_around_the_first_match() {
+    let terms = ["sync".to_string(), "timeout".to_string()];
+    let cut = snippet(&long_body(), &terms, true);
+    assert!(cut.split_whitespace().count() <= 12, "{cut}");
+    assert!(cut.contains("[Timeout]"), "{cut}");
+    assert!(!cut.contains("w0"), "{cut}");
+}
+
+#[test]
+fn test_snippet_brackets_a_longer_word_only_for_a_prefix_last_term() {
+    let terms = ["sync".to_string(), "timeout".to_string()];
+    let body = "the sync waits on timeouts here";
+    assert_eq!(
+        snippet(body, &terms, true),
+        "[sync] waits on [timeouts] here"
+    );
+    assert_eq!(
+        snippet(body, &terms, false),
+        "[sync] waits on timeouts here"
+    );
+}
+
+#[test]
+fn test_snippet_prefers_the_window_with_most_distinct_terms() {
+    let terms = ["alpha".to_string(), "beta".to_string()];
+    let filler = "x ".repeat(20);
+    let body = format!("alpha {filler}alpha beta tail");
+    assert_eq!(snippet(&body, &terms, false), "[alpha] [beta] tail");
+}
+
+#[test]
+fn test_snippet_without_a_match_opens_the_body() {
+    let body = (0..30)
+        .map(|i| format!("w{i}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let cut = snippet(&body, &["none".to_string()], false);
+    assert_eq!(cut.split_whitespace().count(), 12);
+    assert!(cut.starts_with("w0 "));
+    assert_eq!(snippet("", &["none".to_string()], false), "");
+}
+
+#[test]
+fn test_query_terms_reads_a_tsquery_text() {
+    assert_eq!(
+        query_terms("'sync' & 'time''out':*"),
+        (vec!["sync".to_string(), "time'out".to_string()], true)
+    );
+    assert_eq!(
+        query_terms("'a' <-> 'b' | !'c'"),
+        (vec!["a".to_string(), "b".to_string()], false)
+    );
+}

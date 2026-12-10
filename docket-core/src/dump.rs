@@ -157,6 +157,20 @@ pub struct DumpPage {
     pub projects: Vec<ProjectDump>,
     pub items: Vec<ItemDump>,
     pub events: Vec<EventDump>,
+    /// Every machine, by name; the table is small and has no event, so each page carries it whole.
+    #[serde(default)]
+    pub machines: Vec<crate::machine::Machine>,
+}
+
+/// The file at the checkout root holding every machine.
+pub const MACHINES_FILE: &str = "machines.json";
+
+/// The machines file text: the machines as pretty JSON with a trailing newline.
+#[must_use]
+pub fn machines_text(machines: &[crate::machine::Machine]) -> String {
+    let mut text = serde_json::to_string_pretty(machines).unwrap_or_else(|_| "[]".into());
+    text.push('\n');
+    text
 }
 
 #[must_use]
@@ -305,6 +319,7 @@ pub fn files(page: &DumpPage, read: impl Fn(&str) -> Option<String>) -> Vec<(Str
         };
         out.push((path, merge_events(&before, &events)));
     }
+    out.push((MACHINES_FILE.to_string(), machines_text(&page.machines)));
     out
 }
 

@@ -1,8 +1,10 @@
 <script lang="ts">
+  import { api } from '../lib/api';
   import { areaOf } from '../lib/areas';
   import { project } from '../lib/context';
   import { ITEM_KEYS, newItemDefaults, newItemRequests } from '../lib/newitem';
   import { go } from '../lib/router.svelte';
+  import { resource } from '../lib/live.svelte';
   import { act } from '../lib/session.svelte';
 
   let { open = $bindable(false), from }: { open?: boolean; from?: { id: string; release?: string | null; kind?: string } } = $props();
@@ -34,13 +36,17 @@
     origin = d.origin;
   });
 
+  const named = $derived(plan.trim().toUpperCase());
+  /** A named plan the board leaves out, closed, read for its area. */
+  const planShown = resource(() => (open && named && ctx.board && !ctx.board.nodes.has(named) ? api.show(ctx.slug, named) : null));
+  const planAreaOf = (p: string) => areaOf(ctx.board?.nodes, p) ?? (planShown.data?.id === p ? (planShown.data.area ?? null) : null);
   /** The plan's area when the plan is named, else the picked one. */
-  const planArea = $derived(plan.trim() ? areaOf(ctx.board?.nodes, plan.trim().toUpperCase()) : null);
-  const refusal = $derived(newItemRequests(ctx.slug, { key, title, body, priority, complexity, release, plan, origin, group, area }, (p) => areaOf(ctx.board?.nodes, p)).refusal);
+  const planArea = $derived(named ? planAreaOf(named) : null);
+  const refusal = $derived(newItemRequests(ctx.slug, { key, title, body, priority, complexity, release, plan, origin, group, area }, planAreaOf).refusal);
 
   async function submit(e: SubmitEvent) {
     e.preventDefault();
-    const req = newItemRequests(ctx.slug, { key, title, body, priority, complexity, release, plan, origin, group, area }, (p) => areaOf(ctx.board?.nodes, p));
+    const req = newItemRequests(ctx.slug, { key, title, body, priority, complexity, release, plan, origin, group, area }, planAreaOf);
     if (req.refusal) return;
     busy = true;
     const done = await act<{ item: { id: string } }>('new', req.request, 'Opened');

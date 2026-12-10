@@ -26,7 +26,7 @@ use crate::verbs::graph::{
 };
 use crate::verbs::releases::{name_of, release_id};
 use crate::verbs::view::{brief, item_view};
-use crate::verbs::{Call, Failure, ROLES, RUNNERS, choice, given};
+use crate::verbs::{Call, Committed, Failure, ROLES, RUNNERS, choice, given};
 
 /// The runner and model a close or release names, for the data it writes.
 fn run_facts(runner: Option<&str>, model: Option<&str>) -> Map<String, Json_> {
@@ -117,13 +117,12 @@ pub async fn start(
         )
         .await?;
     let row = call.tx.fresh(r.rid).await?;
-    let out = started(&call, &row).await?;
-    call.tx.commit().await?;
-    Ok(Json(out))
+    let done = call.commit().await?;
+    Ok(Json(started(&done, &row).await?))
 }
 
-async fn started(call: &Call, row: &Item) -> Result<Started, Failure> {
-    let c = &call.tx.conn;
+async fn started(call: &Committed, row: &Item) -> Result<Started, Failure> {
+    let c = &call.db;
     let shares = live_overlaps(c, &call.slug, row)
         .await?
         .into_iter()
@@ -193,8 +192,8 @@ pub async fn release(
         .await?;
     assign_past_failure_limit(&mut call, row.rid).await?;
     let row = call.tx.fresh(row.rid).await?;
-    let item = item_view(&call.tx.conn, &row).await?;
-    call.tx.commit().await?;
+    let done = call.commit().await?;
+    let item = item_view(&done.db, &row).await?;
     Ok(Json(Moved { item }))
 }
 
@@ -294,8 +293,8 @@ pub async fn job_report(
         )
         .await?;
     let row = call.tx.fresh(r.rid).await?;
-    let item = item_view(&call.tx.conn, &row).await?;
-    call.tx.commit().await?;
+    let done = call.commit().await?;
+    let item = item_view(&done.db, &row).await?;
     Ok(Json(Moved { item }))
 }
 
@@ -347,11 +346,11 @@ pub async fn close(
         .await?;
     let row = call.tx.fresh(r.rid).await?;
     let released = release_waiters(&mut call.tx, &call.project, &r, &row, "closed").await?;
+    let done = call.commit().await?;
     let out = Closed {
-        item: item_view(&call.tx.conn, &row).await?,
+        item: item_view(&done.db, &row).await?,
         released: released.iter().map(brief).collect(),
     };
-    call.tx.commit().await?;
     Ok(Json(out))
 }
 
@@ -392,11 +391,11 @@ pub async fn drop(
         .await?;
     let row = call.tx.fresh(r.rid).await?;
     let released = release_waiters(&mut call.tx, &call.project, &r, &row, "dropped").await?;
+    let done = call.commit().await?;
     let out = Dropped {
-        item: item_view(&call.tx.conn, &row).await?,
+        item: item_view(&done.db, &row).await?,
         released: released.iter().map(brief).collect(),
     };
-    call.tx.commit().await?;
     Ok(Json(out))
 }
 
@@ -488,7 +487,7 @@ pub async fn reopen(
         cols.push(Field::AreaId(Some(to)));
     }
     call.tx.update(r.rid, &cols).await?;
-    refuse_reopen_cycle(&call.tx.conn, &call.project, &r).await?;
+    let standing = refuse_reopen_cycle(&call.tx.conn, &call.project, &r).await?;
     let mut order = Order::load(&call.tx.conn, &call.slug).await?;
     if req.carry && !call.ctx.force {
         let label = name_of(&call.tx.conn, release).await?;
@@ -528,8 +527,8 @@ pub async fn reopen(
         )
         .await?;
     let row = call.tx.fresh(r.rid).await?;
-    hold_waiters(&mut call.tx, &call.project, &r, &row).await?;
-    let item = item_view(&call.tx.conn, &row).await?;
-    call.tx.commit().await?;
+    hold_waiters(&mut call.tx, &call.project, &standing, &r, &row).await?;
+    let done = call.commit().await?;
+    let item = item_view(&done.db, &row).await?;
     Ok(Json(Moved { item }))
 }

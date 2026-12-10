@@ -872,3 +872,23 @@ fn test_a_pin_only_the_lead_holds_reaches_the_machines_submodule() {
         &["cat-file", "-e", &format!("{pinned}^{{commit}}")],
     );
 }
+
+#[test]
+fn test_control_options_share_one_connection_through_a_private_directory() {
+    let dir = std::env::temp_dir()
+        .join(format!("docket-ctl-{}", std::process::id()))
+        .join("ssh");
+    let opts = control_options(&dir);
+    assert!(opts.contains(&"ControlMaster=auto".to_string()));
+    assert!(opts.contains(&format!("ControlPath={}/%C", dir.display())));
+    assert!(opts.contains(&"ControlPersist=60".to_string()));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+    }
+    std::fs::remove_dir_all(dir.parent().unwrap()).ok();
+}

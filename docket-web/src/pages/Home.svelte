@@ -1,7 +1,8 @@
 <script lang="ts">
-  import { api } from '../lib/api';
+  import { api, asks } from '../lib/api';
   import { ASIDE, FLOW, wordVar } from '../lib/flow';
-  import { resource } from '../lib/live.svelte';
+  import { live, resource } from '../lib/live.svelte';
+  import { statusReads } from '../lib/sse';
   import { href } from '../lib/route';
   import { session } from '../lib/session.svelte';
   import { byRecent } from '../lib/projects';
@@ -9,11 +10,19 @@
   import type { Count, Status } from '../lib/types';
 
   const counts = resource(() => api.counts());
-  const statuses = resource(() =>
-    Promise.all(session.projects.map((p) => api.status(p.slug).catch(() => null))).then(
-      (all) => new Map(all.filter((s): s is Status => !!s).map((s) => [s.project, s])),
-    ),
-  );
+  let held = new Map<string, Status>();
+  const statuses = resource(() => {
+    const slugs = session.projects.map((p) => p.slug);
+    const reads = statusReads(slugs, held.size === 0 ? null : live.named);
+    return asks(
+      reads.map((s) => api.status(s).or(null)),
+      (all) => {
+        const next = new Map([...held].filter(([s]) => slugs.includes(s) && !reads.includes(s)));
+        for (const s of all) if (s) next.set(s.project, s);
+        return (held = next);
+      },
+    );
+  });
 
   let showQuiet = $state(false);
   const WORDS = [...FLOW, ...ASIDE];

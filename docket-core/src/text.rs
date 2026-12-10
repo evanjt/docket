@@ -208,19 +208,30 @@ pub fn mentioned_ids(text: &str, keys: &[&str]) -> Vec<String> {
 /// The principle numbers of `item_id` that the text cites as `A1#3`, each once, in order.
 #[must_use]
 pub fn principle_refs(text: &str, item_id: &str) -> Vec<u64> {
-    let mark = format!("{item_id}#");
-    let mut out: Vec<u64> = Vec::new();
-    for (at, _) in text.match_indices(&mark) {
-        let before = text[..at].chars().next_back();
+    principle_cites(text)
+        .into_iter()
+        .filter(|(id, _)| id == item_id)
+        .map(|(_, n)| n)
+        .collect()
+}
+
+static PRINCIPLE_CITE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"[A-Z]{1,3}[0-9]+#[0-9]+").unwrap());
+
+/// Every `ID#N` a text names, as (plan id, principle number): sorted, without repeats, and without
+/// a mark that continues a longer id.
+#[must_use]
+pub fn principle_cites(text: &str) -> Vec<(String, u64)> {
+    let mut out: Vec<(String, u64)> = Vec::new();
+    for m in PRINCIPLE_CITE.find_iter(text) {
+        let before = text[..m.start()].chars().next_back();
         if before.is_some_and(|c| c.is_ascii_uppercase() || c.is_ascii_digit()) {
             continue;
         }
-        let digits: String = text[at + mark.len()..]
-            .chars()
-            .take_while(char::is_ascii_digit)
-            .collect();
-        if let Ok(n) = digits.parse::<u64>() {
-            out.push(n);
+        if let Some((id, n)) = m.as_str().split_once('#')
+            && let Ok(n) = n.parse::<u64>()
+        {
+            out.push((id.to_string(), n));
         }
     }
     out.sort_unstable();

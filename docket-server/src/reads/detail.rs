@@ -9,7 +9,7 @@ use serde_json::{Map, Value, json};
 use crate::reads::public::sql;
 use crate::reads::rows::{Extra, project_model, rows_with, shaped};
 use crate::reads::search::{Narrow, search_rows};
-use crate::store::{self};
+use crate::store::{self, ITEMS_WITH_BODY};
 use crate::verbs::Failure;
 
 #[derive(Deserialize)]
@@ -165,7 +165,7 @@ pub async fn deps(
         n: 15,
         ..Narrow::default()
     };
-    let mentions = search_rows(&db, &q.project, &format!("\"{}\"", r.id), &narrow)
+    let mentions = search_rows(&db, &q.project, &format!("\"{}\"", r.id), &narrow, true)
         .await
         .unwrap_or_default();
     let mentions: Vec<Extra> = mentions
@@ -228,10 +228,12 @@ pub async fn files(
 ) -> Result<Json<Value>, Failure> {
     let project = project_model(&db, &q.project).await?;
     let mut text = "SELECT i.*, l.to_path AS path, l.to_line AS line FROM links l JOIN items i ON i.rid=l.rid \
-                    WHERE i.project=? AND l.kind IN ('cites_file','cites_test') AND l.to_path ILIKE ? ESCAPE ''"
+                    WHERE i.project=? AND l.kind IN ('cites_file','cites_test') AND lower(l.to_path) COLLATE \"C\" LIKE ? ESCAPE '\\'"
         .to_string();
-    let mut values: Vec<sea_orm::Value> =
-        vec![q.project.clone().into(), format!("{}%", q.prefix).into()];
+    let mut values: Vec<sea_orm::Value> = vec![
+        q.project.clone().into(),
+        format!("{}%", docket_core::like::escape(&q.prefix.to_lowercase())).into(),
+    ];
     if let Some(state) = q.state.filter(|s| s != "any") {
         text.push_str(" AND i.state=?");
         values.push(state.into());
@@ -310,7 +312,7 @@ pub async fn open_bodies(
 ) -> Result<Json<Value>, Failure> {
     project_model(&db, &q.project).await?;
     let found = OpenBody::find_by_statement(sql(
-        "SELECT id, body FROM items WHERE project=? AND state='open' ORDER BY rid",
+        &format!("SELECT id, body FROM {ITEMS_WITH_BODY} items WHERE project=? AND state='open' ORDER BY rid"),
         vec![q.project.into()],
     ))
     .all(&db)

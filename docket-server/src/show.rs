@@ -10,7 +10,7 @@ use docket_core::rules::COMPLEXITIES;
 use docket_core::word::{Kind, PRIORITIES};
 
 use crate::entities::{item, link};
-use crate::reads::public::{Failure, Members, id_of, internal, item_of, project_of, public};
+use crate::reads::public::{Failure, Members, asked, id_of, internal, item_of, project_of, public};
 use crate::store::to_item;
 use crate::verbs::graph::{member_count, open_under, package_progress};
 use docket_core::word::kind_of_type;
@@ -20,24 +20,33 @@ pub struct InProject {
     project: String,
 }
 
-/// An item's children, the direct ones only, by key and number.
-async fn children(db: &DatabaseConnection, rid: i64) -> Result<Vec<item::Model>, sea_orm::DbErr> {
-    item::Entity::find()
-        .filter(item::Column::ParentRid.eq(rid))
-        .order_by_asc(item::Column::Key)
-        .order_by_asc(item::Column::Num)
-        .all(db)
-        .await
+#[derive(Deserialize)]
+pub struct ShowQuery {
+    project: String,
+    /// Comma-separated extra answers to carry in the item: `context`, `log`.
+    with: Option<String>,
 }
 
-/// One item by its id within a project, in the shape `docket show --json` prints.
+/// An item's children, the direct ones only, by key and number.
+async fn children(db: &DatabaseConnection, rid: i64) -> Result<Vec<item::Model>, sea_orm::DbErr> {
+    crate::reads::rows::rows(
+        db,
+        "SELECT * FROM items WHERE parent_rid=? ORDER BY key, num",
+        vec![rid.into()],
+    )
+    .await
+}
+
+/// One item by its id within a project, in the shape `docket show --json` prints. With
+/// `with=context,log` the item also carries `context` and `log`, the answers of `/context/ID` and
+/// `/log/ID`.
 ///
 /// # Errors
 /// 404 when the project or the item is unknown.
 pub async fn show(
     State(db): State<DatabaseConnection>,
     Path(id): Path<String>,
-    Query(q): Query<InProject>,
+    Query(q): Query<ShowQuery>,
 ) -> Result<Json<Value>, Failure> {
     project_of(&db, &q.project).await?;
     let row = item_of(&db, &q.project, &id).await?;
@@ -93,6 +102,29 @@ pub async fn show(
     if kind == Kind::Package {
         let progress = package_progress(&db, rid).await.map_err(|e| internal(&e))?;
         out.insert("progress".into(), json!(progress));
+    }
+    let query = json!({ "project": q.project });
+    for part in q.with.as_deref().unwrap_or_default().split(',') {
+        match part {
+            "context" => {
+                let Json(about) = crate::reads::detail::context(
+                    State(db.clone()),
+                    Path(id.clone()),
+                    asked(&query)?,
+                )
+                .await
+                .map_err(crate::reads::queue::lift)?;
+                out.insert("context".into(), about);
+            }
+            "log" => {
+                let Json(events) =
+                    crate::reads::detail::log(State(db.clone()), Path(id.clone()), asked(&query)?)
+                        .await
+                        .map_err(crate::reads::queue::lift)?;
+                out.insert("log".into(), events);
+            }
+            _ => {}
+        }
     }
     Ok(Json(Value::Object(out)))
 }

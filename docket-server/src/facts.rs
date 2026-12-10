@@ -118,7 +118,7 @@ pub async fn set(
         req.key.clone(),
         req.value.clone(),
     );
-    let mut tx = Tx::begin(&db, &caller.host).await?;
+    let tx = Tx::begin(&db, &caller.host).await?;
     let skills = stored(&tx.conn, &slug).await?;
     if req.all_projects {
         fact::check_owner(&key, &value)?;

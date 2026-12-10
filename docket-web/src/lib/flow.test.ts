@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
-import { ASIDE, FLOW, MEANING, board, byId, moves, planCount, planWord, plans, tally, wordVar } from './flow';
-import type { EventRow, Graph, GraphNode, Progress } from './types';
+import { ASIDE, FLOW, MEANING, board, byId, knownId, planCount, planWord, plans, tally, wordVar } from './flow';
+import type { Graph, GraphNode, Progress } from './types';
 
 /** Progress as the server serves it, with `dropped` of the `total` not counted. */
 const served = (done: number, total: number, live: number, dropped = 0): Progress => ({ done, dropped, total, counted: total - dropped, remaining: total - dropped - done, live });
@@ -119,35 +119,6 @@ describe('byId', () => {
   });
 });
 
-const event = (at: string, kind: string, rid: number): EventRow => ({ seq: 0, project: 'o/p', rid, at, host: 'h', kind });
-
-describe('moves', () => {
-  const ids: Record<number, string> = { 1: 'T1', 2: 'T2' };
-
-  it('gathers the events of one minute by verb', () => {
-    const m = moves(
-      [
-        event('2026-10-02T09:00:40Z', 'closed', 1),
-        event('2026-10-02T09:00:10Z', 'closed', 2),
-        event('2026-10-02T09:00:05Z', 'claimed', 1),
-        event('2026-10-02T08:59:00Z', 'opened', 2),
-      ],
-      (rid) => ids[rid],
-    );
-    expect(m.map((x) => x.verbs)).toEqual([
-      [
-        ['closed', ['T1', 'T2']],
-        ['claimed', ['T1']],
-      ],
-      [['opened', ['T2']]],
-    ]);
-  });
-
-  it('skips an event of an item the board does not hold', () => {
-    expect(moves([event('2026-10-02T09:00:00Z', 'closed', 9)], (rid) => ids[rid])).toEqual([]);
-  });
-});
-
 describe('FLOW', () => {
   it('holds to land after in progress, and job failed beside it', () => {
     expect([...FLOW]).toEqual(['ready', 'in progress', 'to land']);
@@ -165,5 +136,22 @@ describe('FLOW', () => {
 describe('planCount', () => {
   it('counts plans under way and plans due apart from ready ones', () => {
     expect(planCount(board(GRAPH))).toEqual({ open: 1, auditDue: 0 });
+  });
+});
+
+describe('knownId', () => {
+  const b = board({ project: 'o/p', nodes: [node('T3', 'work', 'ready')], edges: [] });
+
+  it('knows an id the board holds', () => {
+    expect(knownId('T3', b, [])).toBe(true);
+  });
+
+  it('knows an id of a key the project carries, which the board leaves out once closed', () => {
+    expect(knownId('T9', b, ['A', 'T'])).toBe(true);
+  });
+
+  it('leaves a word of capitals and digits of no key unlinked', () => {
+    expect(knownId('UTF8', b, ['A', 'T'])).toBe(false);
+    expect(knownId('T9', undefined, [])).toBe(false);
   });
 });

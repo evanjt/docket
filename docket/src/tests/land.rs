@@ -908,3 +908,105 @@ fn test_one_build_whose_replayed_tree_is_the_gated_tree_takes_the_jobs_verdict()
     assert!(!takes_jobs_verdict(1, "aaa", None));
     assert!(!takes_jobs_verdict(2, "aaa", Some("aaa")));
 }
+
+fn diff3(ours: &str, base: &str, theirs: &str) -> String {
+    format!("<<<<<<< ours\n{ours}||||||| base\n{base}=======\n{theirs}>>>>>>> theirs\n")
+}
+
+#[test]
+fn test_two_whole_items_appended_at_one_point_are_kept_ours_then_theirs() {
+    let text = format!(
+        "fn a() {{}}\n\n{}",
+        diff3("fn b() {\n    1;\n}\n", "", "fn c() {\n    2;\n}\n")
+    );
+    assert_eq!(
+        settle_appended(&text).as_deref(),
+        Some("fn a() {}\n\nfn b() {\n    1;\n}\nfn c() {\n    2;\n}\n")
+    );
+}
+
+#[test]
+fn test_a_conflict_with_a_base_or_a_partial_item_is_not_settled() {
+    assert_eq!(settle_appended(&diff3("x\n", "old\n", "y\n")), None);
+    assert_eq!(
+        settle_appended(&diff3("fn b() {\n", "", "fn c() {}\n")),
+        None
+    );
+    assert_eq!(settle_appended(&diff3("", "", "fn c() {}\n")), None);
+}
+
+#[test]
+fn test_every_hunk_of_a_file_must_qualify() {
+    let text = format!(
+        "{}mid\n{}",
+        diff3("fn b() {}\n", "", "fn c() {}\n"),
+        diff3("fn d() {}\n", "edit\n", "fn e() {}\n")
+    );
+    assert_eq!(settle_appended(&text), None);
+}
+
+#[test]
+fn test_a_build_whose_replay_changes_no_file_is_unchanged_and_leaves_the_head_alone() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = repo_at(&tmp.path().join("orchard"));
+    commit_file(&repo, "rows.txt", "one\n", "Lay out rows");
+    build_on(&repo, "plums.txt", "blue\n");
+    let tip = git_in(&repo, &["rev-parse", "build"]);
+    git_in(&repo, &["merge", "-q", "--ff-only", &tip]);
+    crate::replay::record(&repo, "build", &tip).unwrap();
+    let batch = batch_tree(&repo, &tmp.path().join("batch"));
+
+    let got = crate::replay::replay(&batch, &repo, "build", &tip, "Grow the orchard").unwrap();
+
+    assert!(matches!(got, crate::replay::Replayed::Unchanged), "{got:?}");
+    assert_eq!(git_in(&batch, &["rev-parse", "HEAD"]), tip);
+}
+
+#[test]
+fn test_a_second_rebase_after_an_unfinished_one_replays_the_recorded_old_tip() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = repo_at(&tmp.path().join("orchard"));
+    commit_file(&repo, "rows.txt", "one\n", "Lay out rows");
+    build_on(&repo, "rows.txt", "job\n");
+    let tip = git_in(&repo, &["rev-parse", "build"]);
+    let head = commit_file(&repo, "rows.txt", "head\n", "Rename the row");
+    let first = tmp.path().join("first");
+    git_in(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            &first.display().to_string(),
+            "build",
+        ],
+    );
+    let (files, _) = crate::replay::carry_in(&first, &repo, "build", "main").unwrap();
+    assert_eq!(files, ["rows.txt"]);
+    git_in(
+        &repo,
+        &[
+            "worktree",
+            "remove",
+            "--force",
+            &first.display().to_string(),
+        ],
+    );
+    assert_eq!(git_in(&repo, &["rev-parse", "build"]), head);
+    let second = tmp.path().join("second");
+    git_in(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            &second.display().to_string(),
+            "build",
+        ],
+    );
+
+    let (files, old) = crate::replay::carry_in(&second, &repo, "build", "main").unwrap();
+
+    assert_eq!(files, ["rows.txt"]);
+    assert_eq!(old, tip);
+}

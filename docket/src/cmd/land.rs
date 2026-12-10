@@ -279,7 +279,7 @@ fn main_worktree(dir: &Path, top: PathBuf) -> PathBuf {
 
 /// The branch the gate run lands on: the `work` fact when set, else the branch the checkout is on.
 fn work_branch(ctx: &Ctx, slug: &str, here: &Here) -> Result<String> {
-    let fact = ctx.api.facts(slug)?.skills.get("work").cloned();
+    let fact = ctx.facts_of(slug)?.skills.get("work").cloned();
     match fact.filter(|w| !w.is_empty()) {
         Some(work) => Ok(work),
         None => git(&here.repo, &["branch", "--show-current"])
@@ -312,7 +312,7 @@ fn checkout(ctx: &Ctx, slug: &str) -> Result<Here> {
 
 /// The `gate` fact, which a landing needs.
 fn gate_of(ctx: &Ctx, slug: &str) -> Result<String> {
-    let facts = ctx.api.facts(slug)?;
+    let facts = ctx.facts_of(slug)?;
     fact::effective(&facts.skills, "gate").ok_or_else(|| {
         Fail::refused(
             "no gate fact: the command whose exit 0 lets a batch land, docket skills set gate \"...\"; build it from the gates fact (docket skills gates)",
@@ -733,6 +733,7 @@ fn lander(ctx: &mut Ctx, slug: &str, here: &Here, work: &str) -> Result<i32> {
         return Ok(0);
     };
     loop {
+        ctx.refresh();
         if squash_waits(&here.dir) {
             drop(held);
             eprintln!(
@@ -742,7 +743,7 @@ fn lander(ctx: &mut Ctx, slug: &str, here: &Here, work: &str) -> Result<i32> {
             return Ok(0);
         }
         let gate = gate_of(ctx, slug)?;
-        let skills = ctx.api.facts(slug)?.skills;
+        let skills = ctx.facts_of(slug)?.skills;
         let n = fact::land_batch(&skills);
         let resolve = fact::effective(&skills, "land_resolve");
         let canary = fact::effective(&skills, "canary");
@@ -823,7 +824,8 @@ fn canary_loop(ctx: &mut Ctx, slug: &str, here: &Here, work: &str) -> Result<i32
         return Ok(0);
     };
     loop {
-        let skills = ctx.api.facts(slug)?.skills;
+        ctx.refresh();
+        let skills = ctx.facts_of(slug)?.skills;
         let Some(command) = fact::effective(&skills, "canary") else {
             return Ok(0);
         };
@@ -1476,6 +1478,15 @@ impl Run<'_> {
                     });
                     continue;
                 }
+                replay::Replayed::Unchanged => {
+                    let why = format!(
+                        "{} replays to no change on {}: its branch holds nothing the head lacks, so landing it would close the item with an empty commit; rebase it again, or close the item as needing no change",
+                        row.id, self.work
+                    );
+                    eprintln!("{why}");
+                    self.step(ctx, row, "failed", |r| r.log = Some(why))?;
+                    continue;
+                }
                 replay::Replayed::Conflict { files, pins } => (files, pins, true),
                 replay::Replayed::Inside { files } => (files, Vec::new(), false),
             };
@@ -1514,31 +1525,12 @@ impl Run<'_> {
         base: &str,
         before: &str,
     ) -> bool {
-        let Some(command) = self.resolve else {
-            return false;
-        };
         let tree = self.tree();
-        let path = self.here.dir.join("resolve.log");
-        let Ok(mut log) = fs::OpenOptions::new().create(true).append(true).open(&path) else {
-            return false;
+        let settled = match self.resolve {
+            None => settle_appends(&tree, files),
+            Some(command) => self.run_resolve(command, row, branch, files, base),
         };
-        let _ = writeln!(log, "== {} on {base}: {}", row.id, files.join(" "));
-        let Ok(err) = log.try_clone() else {
-            return false;
-        };
-        let status = Command::new("sh")
-            .arg("-c")
-            .arg(command)
-            .current_dir(&tree)
-            .env("DOCKET_LAND_BASE", base)
-            .env("DOCKET_LAND_ITEM", &row.id)
-            .env("DOCKET_LAND_BRANCH", branch)
-            .env("DOCKET_LAND_FILES", files.join("\n"))
-            .stdin(Stdio::null())
-            .stdout(log)
-            .stderr(err)
-            .status();
-        if !status.is_ok_and(|s| s.success()) || !unmerged(&tree).is_empty() {
+        if !settled {
             return false;
         }
         if git(
@@ -1563,6 +1555,40 @@ impl Run<'_> {
         let head = git(&tree, &["rev-parse", "HEAD"]).unwrap_or_default();
         let parents = git(&tree, &["log", "-1", "--format=%P", "HEAD"]).unwrap_or_default();
         head != before && parents == before
+    }
+
+    /// Runs the `land_resolve` command on the conflicting replay: whether it exited 0 and left no
+    /// path unmerged. Its output goes to the run's `resolve.log`.
+    fn run_resolve(
+        &self,
+        command: &str,
+        row: &Row,
+        branch: &str,
+        files: &[String],
+        base: &str,
+    ) -> bool {
+        let tree = self.tree();
+        let path = self.here.dir.join("resolve.log");
+        let Ok(mut log) = fs::OpenOptions::new().create(true).append(true).open(&path) else {
+            return false;
+        };
+        let _ = writeln!(log, "== {} on {base}: {}", row.id, files.join(" "));
+        let Ok(err) = log.try_clone() else {
+            return false;
+        };
+        let status = Command::new("sh")
+            .arg("-c")
+            .arg(command)
+            .current_dir(&tree)
+            .env("DOCKET_LAND_BASE", base)
+            .env("DOCKET_LAND_ITEM", &row.id)
+            .env("DOCKET_LAND_BRANCH", branch)
+            .env("DOCKET_LAND_FILES", files.join("\n"))
+            .stdin(Stdio::null())
+            .stdout(log)
+            .stderr(err)
+            .status();
+        status.is_ok_and(|s| s.success()) && unmerged(&tree).is_empty()
     }
 
     /// The `gate` command run in the batch's worktree with `DOCKET_LAND_BASE` set to the head the
@@ -1874,6 +1900,99 @@ fn clear_tree(tree: &Path) {
     let _ = git(tree, &["clean", "-ffdq"]);
 }
 
+/// The built-in settlement, used when `land_resolve` is unset: every conflicted file is rebuilt
+/// from its three stages and kept only when each conflict hunk is an append (see
+/// `settle_appended`). The files are staged and the replay committed by the caller's check of
+/// `CHERRY_PICK_HEAD`; any file that does not qualify leaves the whole replay conflicted.
+fn settle_appends(tree: &Path, files: &[String]) -> bool {
+    let mut settled = Vec::new();
+    for file in files {
+        let stage = |n: u8| git(tree, &["show", &format!(":{n}:{file}")]).ok();
+        let (Some(base), Some(ours), Some(theirs)) = (stage(1), stage(2), stage(3)) else {
+            return false;
+        };
+        let dir = tree.join(".git");
+        let dir = if dir.is_dir() {
+            dir
+        } else {
+            std::env::temp_dir()
+        };
+        let name = format!("docket-settle-{}", std::process::id());
+        let paths = ["ours", "base", "theirs"].map(|k| dir.join(format!("{name}-{k}")));
+        let wrote = [&ours, &base, &theirs]
+            .iter()
+            .zip(&paths)
+            .all(|(text, path)| fs::write(path, format!("{text}\n")).is_ok());
+        let merged = wrote
+            .then(|| {
+                Command::new("git")
+                    .current_dir(tree)
+                    .args(["merge-file", "-p", "--diff3"])
+                    .args(&paths)
+                    .output()
+                    .ok()
+            })
+            .flatten();
+        for path in &paths {
+            let _ = fs::remove_file(path);
+        }
+        let Some(out) = merged else {
+            return false;
+        };
+        let Some(text) = settle_appended(&String::from_utf8_lossy(&out.stdout)) else {
+            return false;
+        };
+        settled.push((file, text));
+    }
+    for (file, text) in settled {
+        if fs::write(tree.join(file), text).is_err() || git(tree, &["add", "--", file]).is_err() {
+            return false;
+        }
+    }
+    true
+}
+
+/// The text of a three-way merge written with `--diff3`, with each conflict hunk settled by
+/// keeping ours then theirs, or `None` when any hunk has a non-empty base or a side that is empty
+/// or is not a run of whole items (its brackets do not balance). Text without a hunk is `None`.
+fn settle_appended(text: &str) -> Option<String> {
+    let mut out = String::new();
+    let (mut ours, mut base, mut theirs) = (String::new(), String::new(), String::new());
+    let mut part = 0;
+    let mut hunks = 0;
+    for line in text.split_inclusive('\n') {
+        match (part, line) {
+            (0, l) if l.starts_with("<<<<<<<") => part = 1,
+            (1, l) if l.starts_with("|||||||") => part = 2,
+            (2, l) if l.starts_with("=======") => part = 3,
+            (3, l) if l.starts_with(">>>>>>>") => {
+                let whole = |side: &str| {
+                    side.ends_with('\n')
+                        && !side.trim().is_empty()
+                        && ["{}", "()", "[]"].iter().all(|pair| {
+                            let (o, c) = (pair.as_bytes()[0], pair.as_bytes()[1]);
+                            side.bytes().filter(|b| *b == o).count()
+                                == side.bytes().filter(|b| *b == c).count()
+                        })
+                };
+                if !base.is_empty() || !whole(&ours) || !whole(&theirs) {
+                    return None;
+                }
+                out.push_str(&ours);
+                out.push_str(&theirs);
+                (ours, base, theirs) = Default::default();
+                part = 0;
+                hunks += 1;
+            }
+            (0, l) => out.push_str(l),
+            (1, l) => ours.push_str(l),
+            (2, l) => base.push_str(l),
+            (_, l) => theirs.push_str(l),
+        }
+    }
+    (part == 0 && hunks > 0).then_some(out)
+}
+
 /// The paths a replay in progress in `tree` leaves unmerged.
 fn unmerged(tree: &Path) -> Vec<String> {
     git(tree, &["diff", "--name-only", "--diff-filter=U"])
@@ -1998,7 +2117,7 @@ pub fn expired(
 /// Builds of this checkout whose grace period ended given back, each counted as a send-back; the
 /// ids sent back.
 fn sweep_expired(ctx: &mut Ctx, slug: &str, here: &Here) -> Result<Vec<String>> {
-    let grace = fact::sendback_grace(&ctx.api.facts(slug)?.skills);
+    let grace = fact::sendback_grace(&ctx.facts_of(slug)?.skills);
     let rows = rows_of(&ctx.read("/wip", &[])?);
     let now = i64::try_from(job::now()).unwrap_or(i64::MAX);
     let late: Vec<String> = expired(

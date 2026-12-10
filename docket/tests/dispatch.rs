@@ -34,12 +34,25 @@ INSERT INTO item_labels (rid, label_id) VALUES (1, 1), (2, 1);
 UPDATE items SET type = 'plan' WHERE key = 'A';
 "#;
 
+/// Three more projects, one with a job running on alpha.
+const OTHER_PROJECTS: &str = r"
+INSERT INTO projects (slug, skills, created_at, updated_at) VALUES
+  ('o/q', '{}', 'c', 'u'), ('o/r', '{}', 'c', 'u'), ('o/s', '{}', 'c', 'u');
+INSERT INTO items (rid, project, key, num, title, state, body, opened_at, updated_at) VALUES
+  (50, 'o/q', 'T', 1, 'Sew one', 'open', '', '2026-01-01T00:00:00Z', 'u'),
+  (51, 'o/r', 'T', 1, 'Sew two', 'open', '', '2026-01-01T00:00:00Z', 'u'),
+  (52, 'o/s', 'T', 1, 'Sew three', 'open', '', '2026-01-01T00:00:00Z', 'u');
+INSERT INTO assignments (rid, assignee, kind, started_at, branch, host, machine, job) VALUES
+  (50, 'agent', 'claim', '2026-01-02T00:00:00Z', 'jobs/sew', 'h', 'alpha', 'sew-job');
+";
+
 /// The stand-in for ssh: options skipped, the host's home put in place, the command run here.
 const SSH: &str = r#"#!/bin/sh
 while [ "${1#-}" != "$1" ]; do shift 2; done
 host=$1; shift
 echo "$host $*" >> "$MACHINES/ssh.log"
 home="$MACHINES/$host"
+[ -f "$MACHINES/ssh.sleep" ] && sleep "$(cat "$MACHINES/ssh.sleep")"
 [ -d "$home" ] || { echo "ssh: no host $host" >&2; exit 255; }
 export HOME="$home" XDG_CONFIG_HOME="$home/.config" XDG_STATE_HOME="$home/.state"
 export DOCKET_KEY="$(cat "$home/key")"
@@ -74,6 +87,12 @@ struct World {
 impl World {
     fn new() -> Self {
         Self::build(false)
+    }
+
+    /// A world whose server also holds three projects, one with a job running on alpha.
+    fn with_other_projects() -> Self {
+        let seed: &'static str = Box::leak(format!("{SEED}{OTHER_PROJECTS}").into_boxed_str());
+        Self::build_over(false, seed)
     }
 
     /// A world whose project pins a submodule at `lib`, checked out in each machine's clone.
@@ -112,6 +131,11 @@ impl World {
 
     /// Two machine homes, each with its key and client file, and nothing cloned.
     fn bare() -> Self {
+        Self::bare_over(SEED)
+    }
+
+    /// `bare`, the server seeded with `seed`.
+    fn bare_over(seed: &'static str) -> Self {
         let tmp = tempfile::tempdir().unwrap();
         let machines = tmp.path().join("machines");
         let bin = tmp.path().join("bin");
@@ -125,7 +149,7 @@ impl World {
             machines,
             bin,
             server: serve(
-                SEED,
+                seed,
                 "alpha owner key-alpha\nbeta owner key-beta\nalpha agent job-alpha\nbeta agent job-beta",
             ),
             _tmp: tmp,
@@ -158,7 +182,11 @@ impl World {
     }
 
     fn build(submodule: bool) -> Self {
-        let w = Self::bare();
+        Self::build_over(submodule, SEED)
+    }
+
+    fn build_over(submodule: bool, seed: &'static str) -> Self {
+        let w = Self::bare_over(seed);
         let origin = w.machines.join("origin");
         fs::create_dir_all(&origin).unwrap();
         sh(
@@ -584,6 +612,36 @@ fn status_reads(w: &World) -> usize {
 }
 
 #[test]
+fn test_jobs_reads_the_machines_at_once_and_lists_them_in_order() {
+    let w = World::new();
+    let out = w.lead(&["dispatch", "T1", "--on", "beta"]);
+    assert!(out.status.success(), "{}", text(&out));
+    let more = w.lead(&[
+        "machine",
+        "set",
+        "gamma",
+        "--ssh",
+        "beta",
+        "--slots",
+        "2",
+        "--runners",
+        "claude,codex",
+    ]);
+    assert!(more.status.success(), "{}", text(&more));
+    fs::write(w.machines.join("ssh.sleep"), "1").unwrap();
+
+    let started = std::time::Instant::now();
+    let jobs = w.lead(&["jobs"]);
+    let took = started.elapsed();
+    assert!(jobs.status.success(), "{}", text(&jobs));
+    assert!(took.as_millis() < 1800, "two machines read in {took:?}");
+    let shown = text(&jobs);
+    let beta = shown.find("beta").unwrap_or_else(|| panic!("{shown}"));
+    let gamma = shown.find("gamma").unwrap_or_else(|| panic!("{shown}"));
+    assert!(beta < gamma, "{shown}");
+}
+
+#[test]
 fn test_a_job_reports_its_end_and_jobs_wait_follows_it_without_reading_a_machine() {
     let mut w = World::new();
     w.does = "sleep 3".into();
@@ -645,6 +703,26 @@ fn test_a_lead_runs_a_job_on_its_own_machine_by_the_models_fact() {
         "Write the job marker"
     );
     assert_parked(&alpha);
+}
+
+#[test]
+fn test_a_dispatch_counts_the_running_jobs_of_every_project_in_one_request() {
+    let w = World::with_other_projects();
+    let one = w.lead(&["machine", "set", "alpha", "--slots", "1"]);
+    assert!(one.status.success(), "{}", text(&one));
+    w.server.forget();
+    let out = w.lead(&["dispatch", "T2"]);
+    assert!(out.status.success(), "{}", text(&out));
+    assert_eq!(w.show("T2")["claim_on"], "beta");
+    let reads = w.server.requests();
+    let count = |route: &str| reads.iter().filter(|r| r.as_str() == route).count();
+    assert_eq!(count("GET /jobs/claims"), 1, "{reads:?}");
+    assert_eq!(
+        count("GET /wip"),
+        1,
+        "only the project's own claims are read: {reads:?}"
+    );
+    assert_eq!(count("GET /projects"), 0, "{reads:?}");
 }
 
 #[test]
@@ -1557,7 +1635,7 @@ fn test_a_build_failing_the_gate_is_fixed_on_its_branch_and_queued_again_uncount
     let alpha = w.home("alpha").join("src/p");
     sh(
         &alpha,
-        "git checkout -q hand/t4 && git rm -q marker \
+        "git checkout -q hand/t4 && git rm -q marker && echo kept > kept.txt && git add kept.txt \
          && git -c user.name=o -c user.email=o@example.org commit -q -m 'Drop marker' \
          && git checkout -q main",
     );
@@ -1710,6 +1788,39 @@ fn test_a_conflict_the_resolve_command_leaves_unmerged_is_left_out_and_the_tree_
     let alpha = w.home("alpha").join("src/p");
     assert_eq!(sh(&alpha, "git show main:notes.txt"), "four");
     assert_eq!(w.show("T5")["claim_land"]["note"], "notes.txt");
+}
+
+#[test]
+fn test_two_builds_appending_whole_items_to_one_file_both_land_with_no_resolve_fact() {
+    let w = World::new();
+    let alpha = w.home("alpha").join("src/p");
+    sh(
+        &alpha,
+        "printf 'fn a() {}\\n' > lib.rs && git add lib.rs \
+         && git -c user.name=o -c user.email=o@example.org commit -q -m 'Add lib'",
+    );
+    for (id, name) in [("T4", "b"), ("T5", "c")] {
+        sh(
+            &alpha,
+            &format!(
+                "git checkout -q -b hand/{name} main && printf 'fn {name}() {{}}\\n' >> lib.rs \
+                 && git -c user.name=o -c user.email=o@example.org commit -qam 'Hand {name}' \
+                 && git checkout -q main"
+            ),
+        );
+        let out = w.lead(&["--branch", &format!("hand/{name}"), "start", id]);
+        assert!(out.status.success(), "{}", text(&out));
+    }
+    set_fact(&w, "gate", "true");
+    let out = w.lead(&["land", "T4", "T5"]);
+    assert!(out.status.success(), "{}", text(&out));
+    for id in ["T4", "T5"] {
+        until(&w, id, "closed", |s| s["state"] == "done");
+    }
+    assert_eq!(
+        sh(&alpha, "git show main:lib.rs"),
+        "fn a() {}\nfn b() {}\nfn c() {}"
+    );
 }
 
 #[test]

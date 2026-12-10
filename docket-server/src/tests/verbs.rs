@@ -3438,12 +3438,7 @@ const ROWS_TO_MOVE: &str = "\
       ('peer/app', 'repo:@test/proj/sub'), ('peer/app', 'repo:@test/proj'), ('peer/app', 'repo:@test/project'); \
     INSERT INTO releases (project, name, position) VALUES ('test/proj', '1.0.0', 1); \
     INSERT INTO publications (project, published_sha, work_sha, created_at) VALUES \
-      ('test/proj', repeat('a', 40), repeat('b', 40), 'c'); \
-    INSERT INTO roots (host, path, project, bound_at, how) VALUES ('bench', '/srv/proj', 'test/proj', 'b', 'bind'); \
-    INSERT INTO pending_dump (rid, project) VALUES (1, 'test/proj') ON CONFLICT (rid) DO UPDATE SET project=EXCLUDED.project; \
-    INSERT INTO chores (name, project) VALUES ('dump', 'test/proj'); \
-    INSERT INTO meta (k, v) VALUES ('pending_dump_projects', '[\"test/proj\"]') \
-      ON CONFLICT (k) DO UPDATE SET v=EXCLUDED.v";
+      ('test/proj', repeat('a', 40), repeat('b', 40), 'c')";
 
 /// The project with an item carrying a label, and every row the seed adds, before any rename.
 async fn with_rows_to_move() -> Scratch {
@@ -3495,9 +3490,6 @@ async fn test_projects_rename_moves_every_row_and_records_the_old_slug() {
         "areas",
         "labels",
         "publications",
-        "roots",
-        "pending_dump",
-        "chores",
     ] {
         let moved = out["moved"][table].as_i64().unwrap();
         assert!(moved >= 1, "{table}: {moved}");
@@ -3512,16 +3504,6 @@ async fn test_projects_rename_moves_every_row_and_records_the_old_slug() {
     )
     .await;
     assert_eq!(note, "test/proj -> other/name");
-    let pending: String = read(
-        &s,
-        "SELECT v FROM meta WHERE k='pending_dump_projects'",
-        vec![],
-    )
-    .await;
-    assert!(
-        pending.contains("other/name") && !pending.contains("test/proj"),
-        "{pending}"
-    );
 }
 
 #[tokio::test]
@@ -3984,4 +3966,122 @@ async fn test_a_landing_step_names_a_known_action_and_at_least_one_item() {
         .refused("land", json!({ "action": "queue", "ids": [] }))
         .await;
     assert!(said.contains("names"), "{said}");
+}
+
+const KILN_PROJECT: &str = "INSERT INTO projects (slug, created_at, updated_at) VALUES ('test/proj', 'c', 'u'); \
+     INSERT INTO items (rid, project, key, num, title, state, resolution, body, opened_at, updated_at) VALUES \
+       (7001, 'test/proj', 'T', 1, 'Glaze shelf', 'open', NULL, 'b', 'o', 'u'), \
+       (7002, 'test/proj', 'T', 2, 'Cast the mould', 'done', 'ok', 'b', 'o', 'u'), \
+       (7003, 'test/proj', 'T', 3, 'Mix slip', 'open', NULL, 'b', 'o', 'u'), \
+       (7004, 'test/proj', 'T', 4, 'Old kiln', 'dropped', 'replaced', 'b', 'o', 'u'), \
+       (7005, 'test/proj', 'T', 5, 'New kiln', 'open', NULL, 'b', 'o', 'u'), \
+       (7006, 'test/proj', 'T', 6, 'Sweep floor', 'open', NULL, 'b', 'o', 'u'); \
+     UPDATE items SET superseded_by=7005 WHERE rid=7004; \
+     INSERT INTO items (rid, project, key, num, title, state, resolution, body, opened_at, updated_at) \
+       SELECT 7100 + n, 'test/proj', 'T', 10 + n, 'Finished ' || n, 'done', 'ok', 'b', 'o', 'u' \
+       FROM generate_series(1, 50) AS n; \
+     INSERT INTO dependencies (rid, on_rid, created_at) VALUES (7001, 7002, 'c'), (7003, 7004, 'c')";
+
+/// Scenario: a project with two open dependants and fifty finished items nothing depends on.
+/// Expected behaviour: the standing holds the open items, the items their dependencies name and
+/// the successor of a dropped one, and no other.
+#[tokio::test]
+async fn test_standing_reads_the_open_items_and_what_their_dependencies_name() {
+    let db = Database::new(2).await;
+    db.seed(KILN_PROJECT).await;
+    let st = crate::verbs::graph::standing(&db.db, SLUG).await.unwrap();
+    let held: Vec<i64> = st.targets.keys().copied().collect();
+    assert_eq!(held, vec![7001, 7002, 7003, 7004, 7005, 7006]);
+}
+
+/// Scenario: closing an open item nothing depends on, in a project with a long history.
+/// Expected behaviour: no statement reads the project's items by project alone.
+#[tokio::test]
+async fn test_closing_an_item_nothing_depends_on_reads_no_whole_project() {
+    use std::sync::{Arc, Mutex};
+    let mut db = Database::new(2).await;
+    db.seed(KILN_PROJECT).await;
+    let statements = Arc::new(Mutex::new(Vec::<String>::new()));
+    let seen = statements.clone();
+    db.db
+        .set_metric_callback(move |info| seen.lock().unwrap().push(info.statement.sql.clone()));
+    let keys = Keys::parse("testbox owner ownerkey").unwrap();
+    let s = Scratch {
+        app: app(&db.db, keys),
+        db,
+        filing_area: None,
+    };
+    s.ok("close", json!({ "id": "T6", "resolution": "abc1234" }))
+        .await;
+    let whole: Vec<String> = statements
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|q| q.ends_with("FROM items WHERE project=$1"))
+        .cloned()
+        .collect();
+    assert!(whole.is_empty(), "{whole:?}");
+}
+
+#[tokio::test]
+async fn test_unlinking_related_items_removes_the_link_both_ways() {
+    let s = Scratch::new().await;
+    s.open("B", "Glaze the vases").await;
+    s.open("B", "Sand the stands").await;
+    s.ok("link", json!({ "a": ["B2"], "kind": "related", "b": "B1" }))
+        .await;
+    assert_eq!(s.item("B1").await["related"], json!(["B2"]));
+    s.ok(
+        "link",
+        json!({ "a": ["B2"], "kind": "related", "b": "B1", "remove": true }),
+    )
+    .await;
+    assert_eq!(s.item("B1").await["related"], json!([]));
+    assert_eq!(s.item("B2").await["related"], json!([]));
+    let rows: Option<i64> = crate::store::scalar(
+        &s.db.db,
+        "SELECT count(*) FROM links WHERE kind='related'",
+        vec![],
+    )
+    .await
+    .unwrap();
+    assert_eq!(rows, Some(0));
+}
+
+#[tokio::test]
+async fn test_check_reports_a_related_link_held_one_way() {
+    let s = Scratch::new().await;
+    s.open("B", "Glaze the vases").await;
+    s.open("B", "Sand the stands").await;
+    s.ok("link", json!({ "a": ["B2"], "kind": "related", "b": "B1" }))
+        .await;
+    let (_, clean) = s
+        .send(
+            Method::GET,
+            &format!("/check?project={SLUG}"),
+            "ownerkey",
+            None,
+        )
+        .await;
+    assert!(!clean.to_string().contains("one_way_link"), "{clean}");
+    s.db.seed(
+        "DELETE FROM links WHERE kind='related' AND rid=(SELECT rid FROM items WHERE id='B1')",
+    )
+    .await;
+    let (_, found) = s
+        .send(
+            Method::GET,
+            &format!("/check?project={SLUG}"),
+            "ownerkey",
+            None,
+        )
+        .await;
+    assert!(
+        found
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["kind"] == "one_way_link" && p["id"] == "B2" && p["to"] == "B1"),
+        "{found}"
+    );
 }

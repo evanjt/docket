@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { board } from './flow';
-import { caption, countOf, pageSize, queueNodes, cutToWord, wordList } from './lists';
+import { caption, countOf, listQuery, queueNodes, cutToWord, wordList } from './lists';
+import type { Filter } from './filter';
 import type { GraphNode } from './types';
 
 describe('caption', () => {
@@ -24,11 +25,33 @@ describe('countOf', () => {
   });
 });
 
-describe('pageSize', () => {
-  it('grows by a page per step and reads everything under a release', () => {
-    expect(pageSize(0, false)).toBe(100);
-    expect(pageSize(2, false)).toBe(300);
-    expect(pageSize(0, true)).toBe(5000);
+const none: Filter = { key: '', priority: '', complexity: '', release: '', under: '', area: '', state: '', word: '', sort: '', group: '' };
+
+describe('listQuery', () => {
+  it('sends every filter field, the sort and the page offset to a stored list', () => {
+    const f = { ...none, key: 'B', area: 'speed', priority: 'high', sort: 'id', release: '2.0', under: 'A1', complexity: 'low' };
+    expect(listQuery('done', f, 1)).toEqual({
+      key: 'B', area: 'speed', priority: 'high', sort: 'id', release: '2.0', under: 'A1', complexity: 'low', n: 100, offset: 100,
+    });
+    expect(listQuery('waiting', none, 0)).toEqual({ n: 100, offset: 0 });
+  });
+
+  it('leaves the sort to the browser where the server has none', () => {
+    expect(listQuery('done', { ...none, sort: 'word' }, 0).sort).toBeUndefined();
+  });
+
+  it('sends the area and release to next, which grows its page instead of offsetting', () => {
+    const q = listQuery('next', { ...none, area: 'parity', release: '0.3.0' }, 0);
+    expect(q).toMatchObject({ area: 'parity', release: '0.3.0' });
+    expect(q).not.toHaveProperty('offset');
+    expect(q.n).toBeLessThan(5000);
+    expect(listQuery('next', none, 3).n).toBe(400);
+  });
+
+  it('never asks for 5000 rows', () => {
+    for (const list of ['next', 'done', 'dropped', 'waiting', 'todo', 'wip', 'derived', 'questions']) {
+      for (const f of [none, { ...none, key: 'B' }]) expect(listQuery(list, f, 0).n).toBeLessThan(5000);
+    }
   });
 });
 

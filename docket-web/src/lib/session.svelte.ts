@@ -10,14 +10,15 @@ export const session = $state({
   checking: false,
 });
 
-/** Tries a key against `/whoami`, keeping it only when the server knows it. */
+/** Tries a key against `/whoami` and `/projects`, read together, keeping it only when the server knows it. */
 export async function signIn(key: string | null): Promise<boolean> {
   if (!key) return false;
   session.checking = true;
   setKey(key);
   try {
-    session.me = await api.whoami();
-    session.projects = (await api.projects()).sort((a, b) => a.slug.localeCompare(b.slug));
+    const [me, projects] = await Promise.all([api.whoami(), api.projects()]);
+    session.me = me;
+    session.projects = projects.sort((a, b) => a.slug.localeCompare(b.slug));
     session.key = key;
     session.error = null;
     return true;

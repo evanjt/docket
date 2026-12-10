@@ -56,6 +56,10 @@ async fn seeded() -> (Router, Scratch) {
             json!({"action": "add", "name": "pantry", "about": "dry goods", "priority": "high"}),
         ),
         (
+            "areas",
+            json!({"action": "add", "name": "archive", "about": "closed work"}),
+        ),
+        (
             "new",
             json!({"key": "B", "title": "Crust \u{e9}", "release": "1.1.0", "body": "- **Evidence.** `src/crust.ts:3` and `tests/crust_test.rs`.\n"}),
         ),
@@ -99,6 +103,8 @@ async fn seeded() -> (Router, Scratch) {
         }
         call(&app, Method::POST, &format!("/do/{verb}"), Some(body)).await;
     }
+    db.seed("UPDATE areas SET history = TRUE WHERE name = 'archive'")
+        .await;
     (app, db)
 }
 
@@ -291,4 +297,37 @@ async fn test_restore_brings_back_publications_newest_first_with_their_plans() {
     let restored = call(&after, Method::GET, "/publications?project=o/p", None).await;
     assert_eq!(restored, before);
     assert_eq!(restored["publications"][0]["plans"], json!(["A1"]));
+}
+
+#[tokio::test]
+async fn test_restore_brings_back_machines_with_runners_and_limits() {
+    let (live, _db) = seeded().await;
+    let set = json!({"name": "pan", "ssh": "pan.example.com", "slots": 3,
+                     "runners": ["claude", "codex"], "note": "ovens", "path": "/opt/bin"});
+    call(&live, Method::POST, "/do/machine", Some(set)).await;
+    let limit = json!({"machine": "pan", "runner": "codex", "until": "2099-01-01T00:00:00Z"});
+    call(&live, Method::POST, "/do/limit", Some(limit)).await;
+    let before = call(&live, Method::GET, "/machines", None).await;
+    assert_eq!(before["machines"].as_array().unwrap().len(), 1);
+    let dir = tempfile::tempdir().unwrap();
+    write_all(dir.path(), &full_page(&live).await);
+    let db = Scratch::bare(2).await;
+    restore(dir.path(), &db.url()).await.unwrap();
+    let after = app(&db.db, Keys::parse("box owner k").unwrap());
+    assert_eq!(call(&after, Method::GET, "/machines", None).await, before);
+}
+
+#[tokio::test]
+async fn test_restore_of_a_checkout_without_machines_file_restores_no_machines() {
+    let page = full_page(&seeded().await.0).await;
+    let dir = tempfile::tempdir().unwrap();
+    write_all(dir.path(), &page);
+    std::fs::remove_file(dir.path().join("machines.json")).ok();
+    let db = Scratch::bare(2).await;
+    restore(dir.path(), &db.url()).await.unwrap();
+    let after = app(&db.db, Keys::parse("box owner k").unwrap());
+    assert_eq!(
+        call(&after, Method::GET, "/machines", None).await["machines"],
+        json!([])
+    );
 }

@@ -45,7 +45,8 @@ INSERT INTO labels (id, project, name) VALUES (90, 'o/p', 'group:g'), (91, 'o/p'
 INSERT INTO item_labels (rid, label_id) VALUES (1, 90), (6, 90), (6, 91);
 UPDATE items SET parent_rid=4 WHERE rid=2;
 UPDATE items SET parent_rid=11 WHERE rid=12;
-INSERT INTO links (rid, kind, to_rid) VALUES (1, 'related', 3), (3, 'related', 1), (8, 'origin', 7);
+INSERT INTO links (rid, kind, to_rid, to_line) VALUES (1, 'related', 3, NULL), (3, 'related', 1, NULL), (8, 'origin', 7, NULL),
+  (1, 'cites_principle', (SELECT rid FROM items WHERE project='o/p' AND id='A1'), 1);
 INSERT INTO links (rid, kind, to_path, to_line) VALUES
   (1, 'cites_file', 'src/a.rs', 3), (5, 'cites_file', 'src/a.rs', NULL), (6, 'cites_test', 'tests/t.rs', NULL);
 INSERT INTO events (uid, project, rid, at, host, kind, note, data) VALUES
@@ -53,7 +54,7 @@ INSERT INTO events (uid, project, rid, at, host, kind, note, data) VALUES
   ('e2', 'o/p', 1, '2026-01-01T00:00:01Z', 'devbox', 'claimed', NULL, '{"role": "build"}'),
   ('e3', 'o/p', 8, '2026-01-01T00:00:02Z', 'devbox', 'claimed', NULL, '{"model": "m1", "role": "review"}'),
   ('e4', 'o/p', 5, '2026-01-01T00:00:03Z', 'devbox', 'closed', 'abc1234', NULL);
-INSERT INTO search (rid, id, title, body, files) VALUES
+INSERT INTO search_text (rid, id, title, body, files) VALUES
   (1, 'T1', 'Fix the sync', 'serves A1#1', 'src/a.rs'),
   (5, 'T2', 'Done one', 'mentions T1 here', 'src/a.rs');
 UPDATE items SET priority='high' WHERE rid=1;
@@ -277,6 +278,93 @@ async fn test_graph_holds_nodes_and_edges_once_each() {
     );
 }
 
+#[tokio::test]
+async fn test_graph_without_files_holds_no_cites_edge() {
+    let s = Seeded::new().await;
+    let kinds = |g: &Value| -> Vec<String> {
+        g["edges"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| e["kind"].as_str().unwrap().to_string())
+            .collect()
+    };
+    let without = kinds(&s.ok("/graph?project=o/p&files=false").await);
+    assert!(without.contains(&"parent".to_string()));
+    assert!(!without.contains(&"cites".to_string()));
+    let with = kinds(&s.ok("/graph?project=o/p").await);
+    assert!(with.contains(&"parent".to_string()));
+    assert!(with.contains(&"cites".to_string()));
+}
+
+#[tokio::test]
+async fn test_open_graph_holds_open_items_and_their_edges_only() {
+    let s = Seeded::new().await;
+    s.db.seed(
+        "INSERT INTO items (rid, project, key, num, title, state, resolution, opened_at, updated_at) VALUES \
+         (15, 'o/p', 'A', 4, 'Closed plan', 'done', 'audited', '2026-01-01T00:00:00Z', 'u15'); \
+         INSERT INTO links (rid, kind, to_rid) VALUES (6, 'related', 12), (12, 'related', 6), (6, 'origin', 15);",
+    )
+    .await;
+    let ids = |g: &Value| -> Vec<String> {
+        g["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|n| n["id"].as_str().unwrap().to_string())
+            .collect()
+    };
+    let has_edge = |g: &Value, from: &str, to: &str, kind: &str| {
+        g["edges"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["from"] == from && e["to"] == to && e["kind"] == kind)
+    };
+    let open = s.ok("/graph?project=o/p&open=true").await;
+    let held = ids(&open);
+    for id in ["A2", "T3", "A1", "PK1", "T1"] {
+        assert!(held.contains(&id.to_string()), "{id} in {held:?}");
+    }
+    for id in ["T7", "A4", "T2"] {
+        assert!(!held.contains(&id.to_string()), "{id} in {held:?}");
+    }
+    assert!(has_edge(&open, "PK1", "A1", "parent"), "{open}");
+    assert!(has_edge(&open, "CON1", "T1", "related"), "{open}");
+    for e in open["edges"].as_array().unwrap() {
+        assert!(
+            held.contains(&e["from"].as_str().unwrap().to_string()),
+            "{e}"
+        );
+        if e["kind"] != "cites" {
+            assert!(held.contains(&e["to"].as_str().unwrap().to_string()), "{e}");
+        }
+    }
+    assert_eq!(counts(node(&open, "A2")), json!([1, 1, 0]));
+    let all = s.ok("/graph?project=o/p").await;
+    let every = ids(&all);
+    for id in ["A2", "T3", "T7", "A4"] {
+        assert!(every.contains(&id.to_string()), "{id} in {every:?}");
+    }
+    assert!(has_edge(&all, "T7", "A2", "parent"), "{all}");
+    assert!(has_edge(&all, "T3", "A4", "origin"), "{all}");
+}
+
+#[tokio::test]
+async fn test_rows_name_their_plan_so_a_closed_one_groups_without_the_board() {
+    let s = Seeded::new().await;
+    let found = s.ok("/search?project=o/p&q=Done&state=any").await;
+    let done = found
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["id"] == "T2")
+        .unwrap();
+    assert_eq!(done["parent"], "PK1", "{done}");
+    let open = s.ok("/search?project=o/p&q=Concept&state=any").await;
+    assert_eq!(open[0]["parent"], Value::Null, "{open}");
+}
+
 fn node<'a>(g: &'a Value, id: &str) -> &'a Value {
     g["nodes"]
         .as_array()
@@ -465,6 +553,52 @@ async fn test_summary_reads_the_ties_once() {
     };
     s.ok("/summary?project=o/p").await;
     assert_eq!(reads.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn test_status_reads_the_queue_items_once() {
+    let mut scratch = Scratch::new(2).await;
+    scratch.seed(SEED).await;
+    scratch.seed(crate::tests::TYPES_BY_KEY).await;
+    let reads = Arc::new(AtomicUsize::new(0));
+    let seen = reads.clone();
+    scratch.db.set_metric_callback(move |info| {
+        if info
+            .statement
+            .sql
+            .contains("decision IS NOT NULL AS decided")
+        {
+            seen.fetch_add(1, Ordering::SeqCst);
+        }
+    });
+    let keys = Keys::parse("devbox owner ownerkey").unwrap();
+    let s = Seeded {
+        app: app(&scratch.db, keys),
+        db: scratch,
+    };
+    s.ok("/status?project=o/p").await;
+    assert_eq!(reads.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn test_next_reads_no_link_rows_for_the_queue_board() {
+    let mut scratch = Scratch::new(2).await;
+    scratch.seed(SEED).await;
+    scratch.seed(crate::tests::TYPES_BY_KEY).await;
+    let reads = Arc::new(AtomicUsize::new(0));
+    let seen = reads.clone();
+    scratch.db.set_metric_callback(move |info| {
+        if info.statement.sql.contains("FROM links l JOIN items i") {
+            seen.fetch_add(1, Ordering::SeqCst);
+        }
+    });
+    let keys = Keys::parse("devbox owner ownerkey").unwrap();
+    let s = Seeded {
+        app: app(&scratch.db, keys),
+        db: scratch,
+    };
+    s.ok("/next?project=o/p&under=A1").await;
+    assert_eq!(reads.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test]
@@ -751,4 +885,181 @@ async fn test_the_allow_fact_turns_the_overlap_hold_off() {
     let rows = s.ok("/next?project=o/a").await;
     assert_eq!(rows.as_array().unwrap().len(), 1);
     assert!(rows[0]["overlap_id"].is_null());
+}
+
+#[tokio::test]
+async fn test_owner_lists_issue_the_same_statements_for_any_number_of_rows() {
+    let mut scratch = Scratch::new(2).await;
+    scratch.seed(SEED).await;
+    scratch.seed(crate::tests::TYPES_BY_KEY).await;
+    let issued = Arc::new(AtomicUsize::new(0));
+    let seen = issued.clone();
+    scratch.db.set_metric_callback(move |info| {
+        let _ = &info.statement.sql;
+        seen.fetch_add(1, Ordering::SeqCst);
+    });
+    let keys = Keys::parse("devbox owner ownerkey").unwrap();
+    let s = Seeded {
+        app: app(&scratch.db, keys),
+        db: scratch,
+    };
+    let count = async |path: &str| {
+        issued.store(0, Ordering::SeqCst);
+        let rows = s.ok(path).await.as_array().unwrap().len();
+        (rows, issued.load(Ordering::SeqCst))
+    };
+    let (few_todo, few_questions) = (
+        count("/todo?project=o/p").await,
+        count("/questions?project=o/p&close_to=true").await,
+    );
+    let extra: String = (0..10)
+        .flat_map(|n| {
+            let rid = 500 + n;
+            [
+                format!(
+                    "INSERT INTO items (rid, project, key, num, title, state, body, opened_at, updated_at, parent_rid) \
+                     VALUES ({rid}, 'o/p', 'Q', {}, 'Asked {n}', 'open', '', 'o', 'u', 4); ",
+                    100 + n
+                ),
+                format!(
+                    "INSERT INTO assignments (rid, assignee, kind, started_at, branch, host) \
+                     VALUES ({rid}, 'owner', 'ask', 'o', NULL, ''); \
+                     INSERT INTO item_labels (rid, label_id) VALUES ({rid}, 91); "
+                ),
+            ]
+        })
+        .collect();
+    s.db.seed(&extra).await;
+    let (many_todo, many_questions) = (
+        count("/todo?project=o/p").await,
+        count("/questions?project=o/p&close_to=true").await,
+    );
+    assert!(many_todo.0 > few_todo.0 || many_questions.0 > few_questions.0);
+    assert_eq!(many_todo.1, few_todo.1, "todo");
+    assert_eq!(many_questions.1, few_questions.1, "questions");
+}
+
+/// Counts the statements whose text holds `marker`, over a scratch seeded as the other board tests.
+async fn counting(marker: &'static str) -> (Seeded, Arc<AtomicUsize>) {
+    let mut scratch = Scratch::new(2).await;
+    scratch.seed(SEED).await;
+    scratch.seed(crate::tests::TYPES_BY_KEY).await;
+    let reads = Arc::new(AtomicUsize::new(0));
+    let seen = reads.clone();
+    scratch.db.set_metric_callback(move |info| {
+        if info.statement.sql.contains(marker) {
+            seen.fetch_add(1, Ordering::SeqCst);
+        }
+    });
+    let keys = Keys::parse("devbox owner ownerkey").unwrap();
+    let s = Seeded {
+        app: app(&scratch.db, keys),
+        db: scratch,
+    };
+    (s, reads)
+}
+
+/// The plan A1 retitled through the edit verb.
+async fn retitle_plan(s: &Seeded, title: &str) {
+    let (status, body) = s
+        .send(
+            Method::POST,
+            "/do/edit",
+            "ownerkey",
+            Some(json!({
+                "project": "o/p", "id": "A1",
+                "set": [{"field": "title", "value": title}],
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+fn plan_titles(summary: &Value) -> Vec<&str> {
+    summary["plans"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["title"].as_str().unwrap())
+        .collect()
+}
+
+#[tokio::test]
+async fn test_summary_reads_the_items_once_until_a_write() {
+    let (s, reads) = counting("FROM items WHERE project=$1 ORDER BY rid").await;
+    let first = s.ok("/summary?project=o/p").await;
+    let again = s.ok("/summary?project=o/p").await;
+    assert_eq!(reads.load(Ordering::SeqCst), 1);
+    assert_eq!(first, again);
+    retitle_plan(&s, "Renamed plan").await;
+    let after = s.ok("/summary?project=o/p").await;
+    assert_eq!(reads.load(Ordering::SeqCst), 2);
+    assert!(plan_titles(&after).contains(&"Renamed plan"), "{after}");
+}
+
+#[tokio::test]
+async fn test_summary_and_metrics_share_the_core_board() {
+    let (s, reads) = counting("FROM items WHERE project=$1 ORDER BY rid").await;
+    s.ok("/summary?project=o/p").await;
+    s.ok("/metrics?project=o/p&scope=project&days=14").await;
+    s.ok("/metrics?project=o/p&scope=releases").await;
+    assert_eq!(reads.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn test_status_and_next_read_the_queue_items_once_until_a_write() {
+    let (s, reads) = counting("decision IS NOT NULL AS decided").await;
+    s.ok("/status?project=o/p").await;
+    s.ok("/next?project=o/p&n=8").await;
+    s.ok("/status?project=o/p").await;
+    assert_eq!(reads.load(Ordering::SeqCst), 1);
+    let (status, body) = s
+        .send(
+            Method::POST,
+            "/do/priority",
+            "ownerkey",
+            Some(json!({"project": "o/p", "ids": ["T1"], "tier": "critical"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let next = s.ok("/next?project=o/p&n=8").await;
+    assert_eq!(reads.load(Ordering::SeqCst), 2);
+    assert_eq!(next[0]["id"], "T1", "{next}");
+}
+
+#[tokio::test]
+async fn test_a_project_board_is_kept_apart_from_another_projects_write() {
+    let (s, reads) = counting("FROM items WHERE project=$1 ORDER BY rid").await;
+    s.ok("/summary?project=o/p").await;
+    let (status, body) = s
+        .send(
+            Method::POST,
+            "/do/fact",
+            "ownerkey",
+            Some(json!({"project": "o/q", "key": "owner", "value": "Ana"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    s.ok("/summary?project=o/p").await;
+    assert_eq!(reads.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn test_graph_reads_links_in_the_unique_index_order() {
+    use sea_orm::{ConnectionTrait, Statement};
+    let s = Seeded::new().await;
+    let row = s
+        .db
+        .db
+        .query_one_raw(Statement::from_string(
+            sea_orm::DatabaseBackend::Postgres,
+            "SELECT indexdef FROM pg_indexes WHERE tablename='links' AND indexdef LIKE 'CREATE UNIQUE%' AND indexname<>'links_pkey'",
+        ))
+        .await
+        .unwrap()
+        .unwrap();
+    let def: String = row.try_get("", "indexdef").unwrap();
+    let columns = def.rsplit_once('(').unwrap().1.trim_end_matches(')');
+    let order = crate::reads::board::LINK_ORDER.replace("l.", "");
+    assert_eq!(columns, order, "{def}");
 }

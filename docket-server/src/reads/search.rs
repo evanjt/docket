@@ -3,20 +3,21 @@ use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use sea_orm::sea_query::NullOrdering;
 use sea_orm::{
-    ColumnTrait, ConnectionTrait, DatabaseConnection, EntityTrait, FromQueryResult, Order,
-    QueryFilter, QueryOrder,
+    ColumnTrait, ConnectionTrait, DatabaseConnection, EntityTrait, Order, QueryFilter, QueryOrder,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
 
 use docket_core::rules::COMPLEXITIES;
-use docket_core::search::{any_of, fts_query, id_of, similar_terms};
+use docket_core::search::snippet as cut;
+use docket_core::search::{any_of, fts_query, id_of, query_terms, similar_terms};
 
 use crate::entities::{item, link, project};
 use crate::reads::public::{
-    Failure, failure, internal, item_of, member_counts, project_of, public, sql,
+    Failure, Shaped, failure, internal, item_of, member_counts, project_of, public_many, sql,
 };
 use crate::reads::queue::under_cond;
+use crate::store::ITEMS_WITH_BODY;
 use crate::verbs::labels::{carried_cond, exactly};
 use docket_core::word::{PRIORITIES, kind_of_type};
 
@@ -51,10 +52,6 @@ pub(crate) struct Narrow {
 /// The weights of the body, files, id and title, as `ts_rank` takes them (D, C, B, A).
 const WEIGHTS: &str = "'{0.125, 0.25, 0.5, 1}'";
 
-/// How `ts_headline` cuts a body: one fragment of up to twelve words, matches in brackets.
-const SNIPPET: &str =
-    "'StartSel=[, StopSel=], MaxWords=12, MinWords=4, MaxFragments=1, FragmentDelimiter=\" ... \"'";
-
 /// The items of a project matching a `websearch_to_tsquery` text, best first, as `i.*` with the
 /// matched body, the query and the score. The query's separators are read as the index reads them.
 /// The score is the rank negated: lower is closer.
@@ -64,22 +61,34 @@ pub(crate) fn ranked(
     narrow: &Narrow,
     under: (String, Vec<sea_orm::Value>),
 ) -> (String, Vec<sea_orm::Value>) {
+    ranked_by(slug, Some(query), narrow, under)
+}
+
+/// `ranked` with the query text bound, or, when `query` is `None`, read from the column `t.tq` of
+/// an enclosing lateral join.
+fn ranked_by(
+    slug: &str,
+    query: Option<&str>,
+    narrow: &Narrow,
+    under: (String, Vec<sea_orm::Value>),
+) -> (String, Vec<sea_orm::Value>) {
+    let input = if query.is_some() { "?" } else { "t.tq" };
     let parse = if narrow.prefix {
-        "to_tsquery('simple', ?)"
+        format!("to_tsquery('simple', {input})")
     } else {
-        "websearch_to_tsquery('simple', translate(?, '/:<>@?=&#%~+', '            '))"
+        format!(
+            "websearch_to_tsquery('simple', translate({input}, '/:<>@?=&#%~+', '            '))"
+        )
     };
     let mut text = format!(
-        "SELECT i.*, s.body AS matched, q, (-ts_rank({WEIGHTS}, s.doc, q))::float8 AS score, \
+        "SELECT i.*, i.body AS matched, q, (-ts_rank({WEIGHTS}, s.doc, q))::float8 AS score, \
          (i.key || i.num::text = ?) AS exact \
-         FROM search s JOIN items i ON i.rid = s.rid, {parse} q \
+         FROM search s JOIN {ITEMS_WITH_BODY} i ON i.rid = s.rid, {parse} q \
          WHERE s.doc @@ q AND i.project=?"
     );
-    let mut values: Vec<sea_orm::Value> = vec![
-        narrow.exact.clone().unwrap_or_default().into(),
-        query.into(),
-        slug.into(),
-    ];
+    let mut values: Vec<sea_orm::Value> = vec![narrow.exact.clone().unwrap_or_default().into()];
+    values.extend(query.map(sea_orm::Value::from));
+    values.push(slug.into());
     if let Some(key) = &narrow.key {
         text.push_str(" AND i.key=?");
         values.push(key.to_uppercase().into());
@@ -138,18 +147,19 @@ pub(crate) fn ranked(
     (text, values)
 }
 
-/// Matches ranked over title, id, files and body, each with a snippet of its body.
+/// Matches ranked over title, id, files and body, each with a snippet of its body cut here when
+/// `snippet` is set, and empty otherwise.
 pub(crate) async fn search_rows(
     db: &DatabaseConnection,
     slug: &str,
     query: &str,
     narrow: &Narrow,
+    snippet: bool,
 ) -> Result<Vec<(item::Model, f64, String)>, Failure> {
     let under = under_cond(db, slug, narrow.under.as_deref(), "i.rid").await?;
     let (inner, values) = ranked(slug, query, narrow, under);
     let text = format!(
-        "SELECT m.*, ts_headline('simple', m.matched, m.q, {SNIPPET}) AS snip FROM ({inner}) m \
-         ORDER BY m.exact DESC, m.score, m.rid"
+        "SELECT m.*, m.q::text AS qtext FROM ({inner}) m ORDER BY m.exact DESC, m.score, m.rid"
     );
     let rows = db
         .query_all_raw(sql(&text, values))
@@ -157,9 +167,16 @@ pub(crate) async fn search_rows(
         .map_err(|e| internal(&e))?;
     let mut out = Vec::with_capacity(rows.len());
     for row in rows {
-        let model = item::Model::from_query_result(&row, "").map_err(|e| internal(&e))?;
+        let model = crate::store::item_model(&row).map_err(|e| internal(&e))?;
         let score: f64 = row.try_get("", "score").map_err(|e| internal(&e))?;
-        let snip: String = row.try_get("", "snip").map_err(|e| internal(&e))?;
+        let snip = if snippet {
+            let body: String = row.try_get("", "matched").map_err(|e| internal(&e))?;
+            let tsquery: String = row.try_get("", "qtext").map_err(|e| internal(&e))?;
+            let (terms, prefix) = query_terms(&tsquery);
+            cut(&body, &terms, prefix)
+        } else {
+            String::new()
+        };
         out.push((model, score, snip));
     }
     Ok(out)
@@ -176,12 +193,21 @@ async fn shaped(
     let counts = member_counts(db, &project.slug)
         .await
         .map_err(|e| internal(&e))?;
-    let mut out = Vec::with_capacity(rows.len());
-    for (row, score, snip) in rows {
-        let open = counts.get(&row.rid).copied().unwrap_or_default();
-        let mut d = public(db, kind_of_type(&row.item_type), row, open, None)
-            .await
-            .map_err(|e| internal(&e))?;
+    let (rows, found): (Vec<_>, Vec<_>) = rows
+        .into_iter()
+        .map(|(row, score, snip)| {
+            let shaped = Shaped {
+                kind: kind_of_type(&row.item_type),
+                members: counts.get(&row.rid).copied().unwrap_or_default(),
+                row,
+                tier: None,
+            };
+            (shaped, (score, snip))
+        })
+        .unzip();
+    let views = public_many(db, rows).await.map_err(|e| internal(&e))?;
+    let mut out = Vec::with_capacity(views.len());
+    for (mut d, (score, snip)) in views.into_iter().zip(found) {
         d.insert("score".into(), json!(score));
         d.insert("snip".into(), json!(snip));
         if snippet {
@@ -276,7 +302,7 @@ pub async fn search(
         offset: if by_word.is_some() { 0 } else { offset },
         ..Narrow::default()
     };
-    let rows = search_rows(&db, &q.project, &query, &narrow).await?;
+    let rows = search_rows(&db, &q.project, &query, &narrow, true).await?;
     shaped(&db, &project, rows, true, by_word.map(|w| (w, offset, n))).await
 }
 
@@ -331,7 +357,7 @@ pub async fn similar(
         n: q.n,
         ..Narrow::default()
     };
-    let rows = similar_rows(&db, &q.project, &row, &narrow).await?;
+    let rows = similar_rows(&db, &q.project, &row, &narrow, true).await?;
     shaped(&db, &project, rows, false, None).await
 }
 
@@ -341,6 +367,7 @@ pub(crate) async fn similar_rows(
     slug: &str,
     row: &item::Model,
     narrow: &Narrow,
+    snippet: bool,
 ) -> Result<Vec<(item::Model, f64, String)>, Failure> {
     let cited: Vec<String> = link::Entity::find()
         .filter(link::Column::Rid.eq(row.rid))
@@ -359,5 +386,62 @@ pub(crate) async fn similar_rows(
     if terms.is_empty() {
         return Ok(Vec::new());
     }
-    search_rows(db, slug, &any_of(&terms), narrow).await
+    search_rows(db, slug, &any_of(&terms), narrow, snippet).await
+}
+
+/// The closest match of each of `rows` by `similar_rows`' terms, in the rows' order, found in two
+/// statements however many rows there are: one reads their cited paths, one searches.
+pub(crate) async fn nearest_each(
+    db: &DatabaseConnection,
+    slug: &str,
+    rows: &[item::Model],
+    narrow: &Narrow,
+) -> Result<Vec<Option<item::Model>>, Failure> {
+    let rids: Vec<i64> = rows.iter().map(|r| r.rid).collect();
+    let mut cited: std::collections::HashMap<i64, Vec<String>> = std::collections::HashMap::new();
+    for l in link::Entity::find()
+        .filter(link::Column::Rid.is_in(rids))
+        .order_by_asc(link::Column::Kind)
+        .order_by_with_nulls(link::Column::ToRid, Order::Asc, NullOrdering::First)
+        .order_by_with_nulls(link::Column::ToPath, Order::Asc, NullOrdering::First)
+        .order_by_with_nulls(link::Column::ToLine, Order::Asc, NullOrdering::First)
+        .order_by_asc(link::Column::Id)
+        .all(db)
+        .await
+        .map_err(|e| internal(&e))?
+    {
+        if let Some(path) = l.to_path {
+            cited.entry(l.rid).or_default().push(path);
+        }
+    }
+    let (mut asked, mut texts) = (Vec::new(), Vec::new());
+    for row in rows {
+        let paths = cited.remove(&row.rid).unwrap_or_default();
+        let terms = similar_terms(&row.title, &paths, &row.body);
+        if !terms.is_empty() {
+            asked.push(row.rid);
+            texts.push(any_of(&terms));
+        }
+    }
+    if asked.is_empty() {
+        return Ok(vec![None; rows.len()]);
+    }
+    let under = under_cond(db, slug, narrow.under.as_deref(), "i.rid").await?;
+    let (inner, mut values) = ranked_by(slug, None, narrow, under);
+    let text = format!(
+        "SELECT t.rid AS asked, m.* FROM unnest(?::bigint[], ?::text[]) AS t(rid, tq) \
+         CROSS JOIN LATERAL ({inner}) m"
+    );
+    values.splice(0..0, [asked.into(), texts.into()]);
+    let found = db
+        .query_all_raw(sql(&text, values))
+        .await
+        .map_err(|e| internal(&e))?;
+    let mut nearest: std::collections::HashMap<i64, item::Model> = std::collections::HashMap::new();
+    for row in found {
+        let asked: i64 = row.try_get("", "asked").map_err(|e| internal(&e))?;
+        let model = crate::store::item_model(&row).map_err(|e| internal(&e))?;
+        nearest.entry(asked).or_insert(model);
+    }
+    Ok(rows.iter().map(|r| nearest.remove(&r.rid)).collect())
 }

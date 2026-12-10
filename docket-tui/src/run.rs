@@ -13,7 +13,7 @@ use ratatui::DefaultTerminal;
 
 use docket_client::{Api, Config};
 
-use crate::app::{App, Reloaded};
+use crate::app::{App, Reloaded, ToRead, Touched};
 use crate::doc::Target;
 use crate::page::Page;
 use crate::source::{Http, Source};
@@ -32,6 +32,7 @@ const SETTLE: Duration = Duration::from_secs(1);
 /// An open page to read again off the UI thread, and how many inputs the screen had taken.
 struct Job {
     page: Page,
+    only: Option<std::collections::BTreeSet<String>>,
     inputs: u64,
 }
 
@@ -94,7 +95,14 @@ fn drain<S: Source>(rx: &Receiver<Notice>, app: &mut App<S>, mut moved: bool) ->
                 app.live = true;
                 app.seen_live = true;
             }
-            Notice::Changed(event) => moved |= event.concerns(app.page.slug()),
+            Notice::Changed(event) => {
+                if matches!(app.page, Page::Home(_)) {
+                    app.touched.add(event.named());
+                    moved = true;
+                } else {
+                    moved |= event.concerns(app.page.slug());
+                }
+            }
             Notice::Down => app.live = false,
         }
     }
@@ -105,8 +113,8 @@ fn drain<S: Source>(rx: &Receiver<Notice>, app: &mut App<S>, mut moved: bool) ->
 /// meanwhile.
 fn read_pages(api: Api, jobs: &Receiver<Job>, done: &Sender<Read>) {
     let mut scratch = App::unread(Http(api));
-    while let Ok(Job { page, inputs }) = jobs.recv() {
-        let reloaded = scratch.reload(page);
+    while let Ok(Job { page, only, inputs }) = jobs.recv() {
+        let reloaded = scratch.reload_named(page, only);
         if done.send(Read { reloaded, inputs }).is_err() {
             return;
         }
@@ -228,17 +236,26 @@ fn run_loop(
                 redraw = true;
             } else {
                 moved = true;
+                app.touched = Touched::All;
             }
         }
-        if moved && !reading && read.elapsed() >= SETTLE {
+        if !reading && (app.to_read != ToRead::No || (moved && read.elapsed() >= SETTLE)) {
+            let only = if app.to_read == ToRead::No {
+                app.touched.take()
+            } else {
+                app.touched = Touched::Nothing;
+                None
+            };
+            app.to_read = ToRead::No;
             let job = Job {
                 page: app.page.clone(),
+                only,
                 inputs: app.inputs,
             };
             if jobs.send(job).is_ok() {
                 reading = true;
             } else {
-                app.changed();
+                app.reload_here();
                 redraw = true;
             }
             (moved, read) = (false, Instant::now());

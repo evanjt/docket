@@ -69,16 +69,6 @@ export function filterChanges(f: Filter): Record<string, string | undefined> {
   return Object.fromEntries(Object.entries(f).map(([k, v]) => [k, v || undefined]));
 }
 
-/** What `/next` takes of a filter; its release and state are applied to the rows. */
-export function nextParams(f: Filter) {
-  return { key: f.key || undefined, priority: f.priority || undefined, complexity: f.complexity || undefined, under: f.under || undefined };
-}
-
-/** What the stored lists take of a filter: the release, which `/done`, `/dropped` and `/derived` apply before the page is cut, and the plan or story the rows lie under. */
-export function pagedParams(f: Filter) {
-  return { release: f.release || undefined, under: f.under || undefined };
-}
-
 /** What `/search` takes of a filter: every field but the sort. */
 export function searchParams(f: Filter) {
   return {

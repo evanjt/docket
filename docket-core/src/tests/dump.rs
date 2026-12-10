@@ -220,6 +220,7 @@ fn test_files_full_page_replaces_logs_and_writes_empty_ones() {
         projects: vec![fixture_project()],
         items: vec![full_item(), bare_item()],
         events: vec![],
+        machines: vec![],
     };
     let out = files(&page, |_| Some("stale\n".to_string()));
     let paths: Vec<&str> = out.iter().map(|(p, _)| p.as_str()).collect();
@@ -229,7 +230,8 @@ fn test_files_full_page_replaces_logs_and_writes_empty_ones() {
             "org/proj/project.json",
             "org/proj/items/T7.md",
             "org/proj/items/B1.md",
-            "org/proj/events.jsonl"
+            "org/proj/events.jsonl",
+            "machines.json"
         ]
     );
     assert_eq!(out[3].1, "");
@@ -244,6 +246,7 @@ fn test_files_incremental_page_adds_to_the_log_on_disk() {
         projects: vec![],
         items: vec![],
         events: events[1..].to_vec(),
+        machines: vec![],
     };
     let before = event_line(&events[0]) + "\n";
     let out = files(&page, |p| {
@@ -251,7 +254,10 @@ fn test_files_incremental_page_adds_to_the_log_on_disk() {
     });
     assert_eq!(
         out,
-        vec![("org/proj/events.jsonl".to_string(), EVENTS.to_string())]
+        vec![
+            ("org/proj/events.jsonl".to_string(), EVENTS.to_string()),
+            ("machines.json".to_string(), "[]\n".to_string())
+        ]
     );
 }
 

@@ -5,6 +5,7 @@ use std::time::Duration;
 use crossterm::event::{Event, KeyCode, KeyEvent, MouseEvent, MouseEventKind};
 
 use super::*;
+use crate::app::Touched;
 use crate::tests_fixture::Fixture;
 
 struct Queue(VecDeque<Event>);
@@ -98,9 +99,46 @@ fn test_a_reload_reads_the_page_apart_from_the_screen_and_hands_it_back() {
     });
     let read = scratch.reload(page);
     assert!(matches!(&read.page, Page::Project(p) if p.data.is_some()));
-    assert!(read.boards.contains_key("o/p"));
 
     let mut shown = App::new(Fixture::default());
     shown.adopt(read);
     assert!(matches!(&shown.page, Page::Project(p) if p.data.is_some()));
+}
+
+fn change(data: &str) -> Notice {
+    Notice::Changed(docket_client::Event {
+        name: "change".into(),
+        data: data.into(),
+    })
+}
+
+#[test]
+fn test_a_change_naming_one_project_reads_status_for_that_project_alone() {
+    let mut app = App::new(Fixture::default());
+    let (tx, rx) = mpsc::channel();
+    tx.send(change("{\"projects\":[\"o/q\"]}")).unwrap();
+    assert!(drain(&rx, &mut app, false));
+    let only = app.touched.take();
+    let mut scratch = App::unread(Fixture::default());
+    let read = scratch.reload_named(app.page.clone(), only);
+    let Page::Home(h) = &read.page else { panic!() };
+    assert_eq!(h.rows.len(), 2);
+    assert!(h.rows.iter().all(|r| r.status.is_some()));
+    assert_eq!(
+        scratch
+            .source
+            .statuses
+            .load(std::sync::atomic::Ordering::SeqCst),
+        1
+    );
+}
+
+#[test]
+fn test_a_change_naming_no_project_reads_every_project() {
+    let mut app = App::new(Fixture::default());
+    let (tx, rx) = mpsc::channel();
+    tx.send(change("{\"projects\":[\"o/q\"]}")).unwrap();
+    tx.send(change("{\"projects\":[]}")).unwrap();
+    assert!(drain(&rx, &mut app, false));
+    assert_eq!(app.touched, Touched::All);
 }

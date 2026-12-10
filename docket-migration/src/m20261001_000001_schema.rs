@@ -4,8 +4,8 @@ use sea_orm_migration::prelude::*;
 
 const UP: &str = include_str!("schema.sql");
 
-const DOWN: &str = "DROP TABLE IF EXISTS meta, chores, pending_dump, search, links, events, items, \
-                    roots, projects";
+const DOWN: &str = "DROP TABLE IF EXISTS meta, search, links, events, items, \
+                    projects";
 
 #[derive(DeriveMigrationName)]
 pub struct Migration;

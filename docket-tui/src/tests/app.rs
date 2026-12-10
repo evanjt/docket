@@ -5,6 +5,7 @@ use ratatui::style::Color;
 
 use super::*;
 use crate::tests_fixture::Fixture;
+use docket_core::metrics::Step;
 
 const WIDTHS: &[u16] = &[80, 160];
 
@@ -18,6 +19,12 @@ fn screen(app: &mut App<Fixture>, width: u16) -> String {
 }
 
 fn tall(app: &mut App<Fixture>, width: u16, height: u16) -> String {
+    app.settle();
+    drawn(app, width, height)
+}
+
+/// The screen as it stands, a page marked to be read still unread.
+fn drawn(app: &mut App<Fixture>, width: u16, height: u16) -> String {
     let mut term = Terminal::new(TestBackend::new(width, height)).unwrap();
     term.draw(|f| view::draw(app, f)).unwrap();
     let buf = term.backend().buffer().clone();
@@ -33,6 +40,7 @@ fn tall(app: &mut App<Fixture>, width: u16, height: u16) -> String {
 
 /// The foreground of the first cell where the text starts on screen.
 fn colour_of(app: &mut App<Fixture>, width: u16, text: &str) -> Option<Color> {
+    app.settle();
     let mut term = Terminal::new(TestBackend::new(width, 120)).unwrap();
     term.draw(|f| view::draw(app, f)).unwrap();
     let buf = term.backend().buffer().clone();
@@ -49,15 +57,18 @@ fn colour_of(app: &mut App<Fixture>, width: u16, text: &str) -> Option<Color> {
 
 fn press(app: &mut App<Fixture>, code: KeyCode) {
     app.key(KeyEvent::from(code));
+    app.settle();
 }
 
 fn project(app: &mut App<Fixture>, slug: &str) {
     app.open(Target::Project(slug.into()));
+    app.settle();
 }
 
 fn browse(app: &mut App<Fixture>, listing: Listing) {
     project(app, "o/p");
     app.open(Target::List(listing));
+    app.settle();
 }
 
 #[test]
@@ -262,6 +273,7 @@ fn test_a_change_reads_again_and_keeps_the_selection() {
     let s = screen(&mut a, 160);
     assert!(!s.contains("renamed"), "{s}");
     a.changed();
+    a.settle();
     let s = screen(&mut a, 160);
     assert!(s.contains("renamed"), "{s}");
     match &a.page {
@@ -394,4 +406,101 @@ fn test_a_claimed_row_names_the_landing_stage_of_its_build() {
     let text = view::project::claim_text(&r, now);
     assert!(text.starts_with("build/x on devbox  3h 00m"), "{text}");
     assert!(text.contains("gate failed 12m ago"), "{text}");
+}
+
+fn reads(a: &App<Fixture>) -> usize {
+    a.source.reads.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+#[test]
+fn test_project_page_reads_no_board_and_still_draws_its_queues_and_plans() {
+    let mut a = app();
+    project(&mut a, "o/p");
+    a.changed();
+    let s = tall(&mut a, 160, 50);
+    assert_eq!(a.source.boards.load(std::sync::atomic::Ordering::SeqCst), 0);
+    assert!(s.contains("YOURS  1") && s.contains("Q1"), "{s}");
+    assert!(s.contains("AUDITS DUE  1") && s.contains("A2"), "{s}");
+    assert!(s.contains("PLANS  2 under way") && s.contains("A1"), "{s}");
+    assert!(s.contains("Plans: 2 open, 1 audit due"), "{s}");
+    assert!(s.contains("questions 1"), "{s}");
+    assert!(s.contains("T4"), "{s}");
+}
+
+#[test]
+fn test_a_page_change_reads_nothing_until_the_reader_takes_it() {
+    let mut a = app();
+    let before = reads(&a);
+    a.open(Target::Project("o/p".into()));
+    assert_eq!(reads(&a), before);
+    assert_ne!(a.to_read, ToRead::No);
+    assert!(drawn(&mut a, 120, 40).contains("reading"));
+
+    let page = a.page.clone();
+    a.to_read = ToRead::No;
+    let mut reader = App::unread(Fixture::default());
+    let read = reader.reload(page);
+    a.adopt(read);
+    assert!(matches!(&a.page, Page::Project(p) if p.data.is_some()));
+
+    let before = reads(&a);
+    a.go_back();
+    a.go_forward();
+    a.changed();
+    assert_eq!(reads(&a), before);
+    assert_ne!(a.to_read, ToRead::No);
+    assert!(matches!(&a.page, Page::Project(p) if p.data.is_some()));
+}
+
+#[test]
+fn test_project_page_makes_its_reads_side_by_side() {
+    let mut a = app();
+    *a.source.delay.lock().unwrap() = std::time::Duration::from_millis(50);
+    project(&mut a, "o/p");
+    let start = std::time::Instant::now();
+    a.load();
+    let took = start.elapsed();
+    assert!(took < std::time::Duration::from_millis(250), "{took:?}");
+    assert!(matches!(&a.page, Page::Project(p) if p.data.is_some()));
+}
+
+#[test]
+fn test_cadence_page_draws_closes_per_hour_with_the_newest_count_and_the_toggle_reads_a_year() {
+    for &w in WIDTHS {
+        let mut a = app();
+        project(&mut a, "o/p");
+        press(&mut a, KeyCode::Char('p'));
+        let s = tall(&mut a, w, 60);
+        assert!(s.contains("CADENCE  o/p"), "{s}");
+        assert!(s.contains("closes per hour, 72 hours   now 7"), "{s}");
+        assert!(s.contains("closes per day, 90 days   now 7"), "{s}");
+        assert!(
+            s.contains("claim to close per day   p50 30m, p90 1h 30m"),
+            "{s}"
+        );
+        assert!(s.contains("running jobs per hour   now 2"), "{s}");
+        assert!(s.contains("kiln"), "{s}");
+        {
+            let asked = a.source.cadences.lock().unwrap();
+            assert!(asked.contains(&(Step::Hour, 3)), "{asked:?}");
+            assert!(asked.contains(&(Step::Day, 90)), "{asked:?}");
+        }
+        press(&mut a, KeyCode::Char('y'));
+        let s = tall(&mut a, w, 60);
+        assert!(s.contains("closes per day, 365 days"), "{s}");
+        assert!(
+            a.source
+                .cadences
+                .lock()
+                .unwrap()
+                .contains(&(Step::Day, 365))
+        );
+    }
+}
+
+#[test]
+fn test_cadence_needs_a_project() {
+    let mut a = app();
+    press(&mut a, KeyCode::Char('p'));
+    assert_eq!(a.page.title(), "home");
 }

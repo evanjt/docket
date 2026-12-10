@@ -3,9 +3,9 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use docket_client::{Api, Error};
-use docket_core::api::{LeadState, Machines};
+use docket_core::api::{LeadState, Machines, Summary};
 use docket_core::member::{Edge, Tie};
-use docket_core::metrics::{ReleaseRow, Whole};
+use docket_core::metrics::{Cadence, ReleaseRow, Step, Whole};
 use docket_core::release::Listed;
 use docket_core::rows::{Derived, EventRow, ProjectRow, Row, Shown, Status};
 use serde_json::Value;
@@ -96,11 +96,26 @@ pub trait Source: Sync {
     /// # Errors
     /// As `projects`.
     fn whole(&self, slug: &str, days: u32) -> Result<Whole>;
+    /// The project's cadence series, a bucket per `step` over `days` days.
+    ///
+    /// # Errors
+    /// As `projects`.
+    fn cadence(&self, slug: &str, step: Step, days: u32) -> Result<Cadence>;
     /// The integrity problems `check` finds, each with its `kind`.
     ///
     /// # Errors
     /// As `projects`.
     fn problems(&self, slug: &str) -> Result<Vec<Value>>;
+    /// The plan counts, plans under way, plans due for audit and problems of a project.
+    ///
+    /// # Errors
+    /// As `projects`.
+    fn summary(&self, slug: &str) -> Result<Summary>;
+    /// The id of each item with one of the rids, by rid.
+    ///
+    /// # Errors
+    /// As `projects`.
+    fn ids_of(&self, slug: &str, rids: &[i64]) -> Result<BTreeMap<i64, String>>;
     /// Every machine jobs run on, with its slots.
     ///
     /// # Errors
@@ -182,8 +197,26 @@ impl Source for Http {
             .map_err(|e| e.to_string())
     }
 
+    fn cadence(&self, slug: &str, step: Step, days: u32) -> Result<Cadence> {
+        self.0.cadence(slug, step, days).map_err(|e| e.to_string())
+    }
+
     fn problems(&self, slug: &str) -> Result<Vec<Value>> {
         self.0.check(slug).map_err(|e| e.to_string())
+    }
+
+    fn summary(&self, slug: &str) -> Result<Summary> {
+        self.0.summary(slug).map_err(|e| e.to_string())
+    }
+
+    fn ids_of(&self, slug: &str, rids: &[i64]) -> Result<BTreeMap<i64, String>> {
+        Ok(self
+            .0
+            .items_of(slug, rids)
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .map(|i| (i.rid, i.id))
+            .collect())
     }
 
     fn machines(&self) -> Result<Machines> {

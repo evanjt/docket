@@ -13,7 +13,7 @@ use docket_core::rules::holds;
 
 use crate::auth::Caller;
 use crate::lead;
-use crate::verbs::view::item_view;
+use crate::verbs::view::item_views;
 use crate::verbs::{Call, Failure, choice, given};
 
 /// What a step writes on each item: the kind of its event, its note and its data.
@@ -61,7 +61,7 @@ pub async fn land(
         }
         rows.push(r);
     }
-    let mut items = Vec::new();
+    let mut fresh_rows = Vec::new();
     for r in rows {
         let row = call.tx.update(r.rid, &[]).await?;
         call.tx
@@ -78,9 +78,10 @@ pub async fn land(
             super::claim::assign_past_failure_limit(&mut call, row.rid).await?;
         }
         let fresh = call.tx.fresh(row.rid).await?;
-        items.push(item_view(&call.tx.conn, &fresh).await?);
+        fresh_rows.push(fresh);
     }
-    call.tx.commit().await?;
+    let done = call.commit().await?;
+    let items = item_views(&done.db, &fresh_rows).await?;
     Ok(Json(MovedMany { items }))
 }
 

@@ -4,7 +4,8 @@ use std::fmt;
 use std::path::Path;
 
 use docket_core::dump::{
-    DumpPage, commit_subject, events_path, files, merge_logs, messages, project_path, renames,
+    DumpPage, MACHINES_FILE, commit_subject, events_path, files, merge_logs, messages,
+    project_path, renames,
 };
 
 use crate::client::Source;
@@ -114,11 +115,13 @@ fn paths(repo: &Path, page: &DumpPage, gone: &[String]) -> Vec<String> {
             format!("{slug}/items"),
         ]
     };
-    let mut out: Vec<String> = slugs
-        .into_iter()
-        .flat_map(of)
-        .filter(|rel| repo.join(rel).exists())
-        .collect();
+    let mut out: Vec<String> = vec![MACHINES_FILE.to_string()];
+    out.extend(
+        slugs
+            .into_iter()
+            .flat_map(of)
+            .filter(|rel| repo.join(rel).exists()),
+    );
     out.extend(gone.iter().flat_map(|slug| of(slug)));
     out
 }

@@ -25,7 +25,7 @@ INSERT INTO events (uid, project, rid, at, host, kind, note) VALUES
   ('e3', 'o/p', 3, '2026-01-01T00:02:00Z', 'devbox', 'asked', 'pick one');
 INSERT INTO assignments (rid, assignee, kind, started_at, host, note) VALUES
   (3, 'owner', 'ask', '2026-01-01T00:02:00Z', 'devbox', 'pick one');
-INSERT INTO search (rid, id, title, body, files) VALUES (1, 'T1', 'Fix the sync', 'Body naming PK1', '');
+INSERT INTO search_text (rid, id, title, body, files) VALUES (1, 'T1', 'Fix the sync', 'Body naming PK1', '');
 "#;
 
 /// A server on a free port over a seeded database of its own. Dropping it stops the server and
@@ -124,6 +124,12 @@ fn test_stored_lists_read_items_links_and_events() {
         (Some("user"), Some("pick one"))
     );
     assert_eq!(items[0].turn.as_deref(), Some("agent"));
+    let some = api.items_of("o/p", &[items[0].rid, items[2].rid]).unwrap();
+    assert_eq!(
+        some.iter().map(|i| i.rid).collect::<Vec<_>>(),
+        [items[0].rid, items[2].rid]
+    );
+    assert!(api.summary("o/p").is_ok());
     let origin = api.links_from(&[1, 2, 3], "origin").unwrap();
     assert_eq!((origin[0].rid, origin[0].to_rid), (1, Some(3)));
     assert_eq!(api.links_to(&[3], "origin").unwrap().len(), 1);
@@ -297,4 +303,45 @@ fn test_a_landed_write_with_an_unreadable_answer_is_not_a_network_failure() {
     let e = api.post::<Needs>("new", &json!({})).unwrap_err();
     thread.join().unwrap();
     assert!(matches!(e, Error::Unreadable(_)), "{e:?}");
+}
+
+#[test]
+fn reads_ask_for_gzip_and_decode_the_answer() {
+    use flate2::{Compression, write::GzEncoder};
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (seen, request) = mpsc::channel();
+    std::thread::spawn(move || {
+        let (mut conn, _) = listener.accept().unwrap();
+        let mut buf = [0u8; 4096];
+        let n = conn.read(&mut buf).unwrap();
+        seen.send(String::from_utf8_lossy(&buf[..n]).to_lowercase())
+            .unwrap();
+        let mut gz = GzEncoder::new(Vec::new(), Compression::default());
+        gz.write_all(br#"{"n":7}"#).unwrap();
+        let body = gz.finish().unwrap();
+        let head = format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-encoding: gzip\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+            body.len()
+        );
+        conn.write_all(head.as_bytes()).unwrap();
+        conn.write_all(&body).unwrap();
+    });
+
+    let api = Api::new(&Config {
+        server: format!("http://{addr}"),
+        key: "k".into(),
+    })
+    .unwrap();
+    let value: Value = api.get("/anything", &[]).unwrap();
+
+    let request = request.recv().unwrap();
+    assert!(
+        request
+            .lines()
+            .any(|l| l.starts_with("accept-encoding:") && l.contains("gzip")),
+        "{request}"
+    );
+    assert_eq!(value["n"], 7);
 }

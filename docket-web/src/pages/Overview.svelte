@@ -1,7 +1,7 @@
 <script lang="ts">
   import { api } from '../lib/api';
   import { project } from '../lib/context';
-  import { MOVE_KINDS, moves, planCount, plans } from '../lib/flow';
+  import { MOVE_KINDS, planCount, plans } from '../lib/flow';
   import { claimDetail, claimGroups, claimMeta, leadLine, machineUse } from '../lib/fleet';
   import { checkByRelease, checkCounts, forecastLine, releaseTally, staleClaims } from '../lib/releases';
   import { clock, resource } from '../lib/live.svelte';
@@ -16,7 +16,6 @@
   import Word from '../components/Word.svelte';
 
   const ctx = project();
-  const READ = 300;
   const DAYS = 14;
   const NEXT = 8;
   const MOVES = 6;
@@ -26,7 +25,7 @@
   const next = resource(() => api.next(ctx.slug, NEXT));
   const todo = resource(() => api.list('todo', ctx.slug));
   const questions = resource(() => api.list('questions', ctx.slug));
-  const events = resource(() => api.events(ctx.slug, READ, MOVE_KINDS));
+  const moves = resource(() => api.moveGroups(ctx.slug, MOVES, MOVE_KINDS));
   const lead = resource(() => api.lead(ctx.slug));
   const machines = resource(() => api.machines());
   const whole = resource(() => api.whole(ctx.slug, DAYS));
@@ -39,9 +38,7 @@
   const open = $derived(whole.data?.progress.remaining ?? null);
   const days = $derived(whole.data?.daily ?? []);
   const closedWeek = $derived(days.slice(-7).reduce((a, d) => a + d.closed, 0));
-  const recent = $derived(
-    events.data && ctx.board ? moves(events.data, (rid) => ctx.board?.byRid.get(rid)?.id).slice(0, MOVES) : [],
-  );
+  const recent = $derived(moves.data ?? []);
   const plansOpen = $derived(ctx.board ? plans(ctx.board, 'audit') : []);
   const planTotals = $derived(ctx.board ? planCount(ctx.board) : null);
   const measures = resource(() => (ctx.releases.length ? api.releases(ctx.slug) : null));
@@ -251,7 +248,7 @@
               </li>
             {/each}
           </ol>
-        {:else if events.data}
+        {:else if moves.data}
           <p class="empty">No moves recorded yet.</p>
         {/if}
       </section>

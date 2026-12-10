@@ -50,8 +50,8 @@ pub async fn wait(
         None => owner_task(&mut call, &r, until.unwrap_or_default().trim()).await?,
     };
     let row = depend(&mut call, &r, &[target]).await?;
-    let item = item_view(&call.tx.conn, &row).await?;
-    call.tx.commit().await?;
+    let done = call.commit().await?;
+    let item = item_view(&done.db, &row).await?;
     Ok(Json(Moved { item }))
 }
 
@@ -105,7 +105,6 @@ async fn owner_task(call: &mut Call, r: &Item, condition: &str) -> Result<Item, 
     call.tx.note_ask(task.rid, Some(condition)).await?;
     let task = call.tx.fresh(task.rid).await?;
     call.tx.set_link(r.rid, "related", task.rid, false).await?;
-    call.tx.set_link(task.rid, "related", r.rid, false).await?;
     Ok(task)
 }
 
@@ -198,8 +197,8 @@ pub async fn dep(
     } else {
         depend(&mut call, &r, &on).await?
     };
-    let item = item_view(&call.tx.conn, &row).await?;
-    call.tx.commit().await?;
+    let done = call.commit().await?;
+    let item = item_view(&done.db, &row).await?;
     Ok(Json(Moved { item }))
 }
 
@@ -280,8 +279,8 @@ pub async fn resume(
         )
         .await?;
     let row = call.tx.fresh(r.rid).await?;
-    let item = item_view(&call.tx.conn, &row).await?;
-    call.tx.commit().await?;
+    let done = call.commit().await?;
+    let item = item_view(&done.db, &row).await?;
     Ok(Json(Moved { item }))
 }
 
@@ -343,8 +342,9 @@ pub async fn ask(
         )
         .await?;
     let row = call.tx.fresh(r.rid).await?;
+    let done = call.commit().await?;
     let out = Asked {
-        item: item_view(&call.tx.conn, &row).await?,
+        item: item_view(&done.db, &row).await?,
         twins: twins
             .into_iter()
             .map(|t| Twin {
@@ -354,7 +354,6 @@ pub async fn ask(
             })
             .collect(),
     };
-    call.tx.commit().await?;
     Ok(Json(out))
 }
 
@@ -382,8 +381,8 @@ pub async fn reply(
         )
         .await?;
     let row = call.tx.fresh(r.rid).await?;
-    let item = item_view(&call.tx.conn, &row).await?;
-    call.tx.commit().await?;
+    let done = call.commit().await?;
+    let item = item_view(&done.db, &row).await?;
     Ok(Json(Moved { item }))
 }
 
@@ -478,11 +477,11 @@ pub async fn answer(
             .extend(release_waiters(&mut call.tx, &call.project, &decided, &row, "closed").await?);
         row
     };
+    let done = call.commit().await?;
     let out = Answered {
-        item: item_view(&call.tx.conn, &row).await?,
+        item: item_view(&done.db, &row).await?,
         released: released.iter().map(brief).collect(),
     };
-    call.tx.commit().await?;
     Ok(Json(out))
 }
 
@@ -569,7 +568,7 @@ pub async fn decide(
             Some(&data),
         )
         .await?;
-    let item = item_view(&call.tx.conn, &row).await?;
-    call.tx.commit().await?;
+    let done = call.commit().await?;
+    let item = item_view(&done.db, &row).await?;
     Ok(Json(Moved { item }))
 }

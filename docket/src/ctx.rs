@@ -7,7 +7,7 @@ use serde_json::Value;
 
 use docket_client::Config;
 use docket_client::roots::{Root, Roots};
-use docket_core::api::{Common, ProjectRequest, ProjectResolved};
+use docket_core::api::{Common, Facts, ProjectRequest, ProjectResolved, Publications};
 use docket_core::clock;
 use docket_core::project::slug_from_url;
 use docket_core::text::split_id;
@@ -27,6 +27,9 @@ pub struct Ctx {
     repo: Option<String>,
     project: OnceCell<String>,
     host: OnceCell<String>,
+    facts: OnceCell<(String, Facts)>,
+    row: OnceCell<(String, Value)>,
+    publications: OnceCell<Publications>,
 }
 
 impl Ctx {
@@ -55,6 +58,9 @@ impl Ctx {
             repo,
             project: OnceCell::new(),
             host: OnceCell::new(),
+            facts: OnceCell::new(),
+            row: OnceCell::new(),
+            publications: OnceCell::new(),
         })
     }
 
@@ -121,18 +127,77 @@ impl Ctx {
         self.api.get(path, &q)
     }
 
-    /// The project's stored row.
+    /// The project's stored row, read once per command for the project it acts on.
     ///
     /// # Errors
     /// The project is unknown.
     pub fn project_row(&self, slug: &str) -> Result<Value> {
+        if let Some((cached, row)) = self.row.get()
+            && cached == slug
+        {
+            return Ok(row.clone());
+        }
         let filter = serde_json::json!({ "slug": slug }).to_string();
         let found = self.api.get("/projects", &[("filter", filter)])?;
-        found
+        let row = found
             .as_array()
             .and_then(|a| a.iter().find(|p| p["slug"] == slug))
             .cloned()
-            .ok_or_else(|| Fail::refused(format!("no project {slug}")))
+            .ok_or_else(|| Fail::refused(format!("no project {slug}")))?;
+        let _ = self.row.set((slug.to_string(), row.clone()));
+        Ok(row)
+    }
+
+    /// The facts of the project this command acts on, read once per command.
+    ///
+    /// # Errors
+    /// The project cannot be resolved, or the server refuses.
+    pub fn facts(&mut self) -> Result<Facts> {
+        let slug = self.project()?;
+        self.facts_of(&slug)
+    }
+
+    /// The facts of `slug`, read once per command for the project it acts on.
+    ///
+    /// # Errors
+    /// The server refuses.
+    pub fn facts_of(&self, slug: &str) -> Result<Facts> {
+        if let Some((cached, facts)) = self.facts.get()
+            && cached == slug
+        {
+            return Ok(facts.clone());
+        }
+        let facts = self.api.facts(slug)?;
+        let _ = self.facts.set((slug.to_string(), facts.clone()));
+        Ok(facts)
+    }
+
+    /// The project's publications, newest first, with the closed plans no publication covers,
+    /// read once per command.
+    ///
+    /// # Errors
+    /// The project cannot be resolved, the server refuses or its answer is malformed.
+    pub fn publications(&mut self) -> Result<Publications> {
+        if let Some(p) = self.publications.get() {
+            return Ok(p.clone());
+        }
+        let slug = self.project()?;
+        let listed = self.api.get(
+            "/publications",
+            &[("project", slug), ("uncovered", "true".to_string())],
+        )?;
+        let listed: Publications = serde_json::from_value(listed)
+            .map_err(|e| Fail::refused(format!("/publications: {e}")))?;
+        let _ = self.publications.set(listed.clone());
+        Ok(listed)
+    }
+
+    /// Forgets the facts, the project row and the publications, so a loop that outlives one read
+    /// sees what changed while it ran on its next round.
+    pub fn refresh(&mut self) {
+        self.facts.take();
+        self.row.take();
+        self.publications.take();
     }
 
     /// `--json` output, as `json.dumps(indent=2)` prints it.
@@ -167,7 +232,6 @@ impl Ctx {
                     .filter(|s| !s.is_empty())
             });
         if let Some(slug) = named {
-            self.project_row(&slug)?;
             return Ok(slug);
         }
         let (top, urls) = local::outermost_repo(&self.cwd);

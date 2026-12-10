@@ -11,8 +11,11 @@ use sea_orm::{
 use serde_json::{Value as Json, json};
 
 use docket_core::area::Area;
-use docket_core::dump::{ItemDump, events_path, item_from, item_path, parse_item, project_path};
+use docket_core::dump::{
+    ItemDump, MACHINES_FILE, events_path, item_from, item_path, parse_item, project_path,
+};
 use docket_core::label::Label;
+use docket_core::machine::Machine;
 use docket_core::publication::Publication;
 use docket_core::release::Release;
 use docket_core::text::{citations, split_id};
@@ -58,6 +61,7 @@ pub async fn restore(repo: &Path, url: &str) -> Result<Restored, String> {
     for slug in tree::projects(repo)? {
         restore_project(&tx, repo, &slug, &mut counts).await?;
     }
+    restore_machines(&tx, repo).await?;
     tx.commit().await.map_err(|e| e.to_string())?;
     Ok(counts)
 }
@@ -91,6 +95,34 @@ async fn scalar<C: ConnectionTrait>(c: &C, text: &str, values: Vec<Value>) -> Re
         .map_err(|e| e.to_string())?
         .ok_or("no row")?;
     row.try_get_by_index(0).map_err(|e| e.to_string())
+}
+
+/// The machines of `machines.json`, limits included; a checkout without the file has none.
+async fn restore_machines(tx: &DatabaseTransaction, repo: &Path) -> Result<(), String> {
+    let Some(text) = tree::read(repo, MACHINES_FILE) else {
+        return Ok(());
+    };
+    let machines: Vec<Machine> =
+        serde_json::from_str(&text).map_err(|e| format!("{MACHINES_FILE}: {e}"))?;
+    for m in machines {
+        exec(
+            tx,
+            "INSERT INTO machines (name, ssh, slots, runners, note, updated_at, limits, path_prefix) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            vec![
+                m.name.into(),
+                m.ssh.into(),
+                m.slots.into(),
+                json_value(json!(m.runners)),
+                m.note.into(),
+                m.updated_at.into(),
+                json_value(json!(m.limits)),
+                m.path.into(),
+            ],
+        )
+        .await?;
+    }
+    Ok(())
 }
 
 async fn restore_project(
@@ -221,14 +253,15 @@ async fn insert_project(tx: &DatabaseTransaction, slug: &str, doc: &Json) -> Res
     for a in areas {
         exec(
             tx,
-            "INSERT INTO areas (project, name, description, position, priority) \
-             VALUES (?, ?, ?, ?, ?)",
+            "INSERT INTO areas (project, name, description, position, priority, history) \
+             VALUES (?, ?, ?, ?, ?, ?)",
             vec![
                 slug.into(),
                 a.name.into(),
                 a.description.into(),
                 a.position.into(),
                 a.priority.into(),
+                a.history.into(),
             ],
         )
         .await?;
@@ -265,11 +298,11 @@ async fn insert_item(tx: &DatabaseTransaction, i: &ItemDump) -> Result<i64, Stri
             i.item_type
         )
     })?;
-    scalar(
+    let rid = scalar(
         tx,
         "INSERT INTO items (project, key, num, title, state, decision, decided_at, resolution, \
-         complexity, type, priority, opened_at, updated_at, body, release_id, area_id) \
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, \
+         complexity, type, priority, opened_at, updated_at, release_id, area_id) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, \
          (SELECT id FROM releases WHERE project=? AND name=?), \
          (SELECT id FROM areas WHERE project=? AND name=?)) \
          RETURNING rid",
@@ -287,14 +320,20 @@ async fn insert_item(tx: &DatabaseTransaction, i: &ItemDump) -> Result<i64, Stri
             i.priority.clone().into(),
             i.opened_at.clone().into(),
             i.updated_at.clone().into(),
-            i.body.clone().into(),
             i.project.clone().into(),
             i.release.clone().into(),
             i.project.clone().into(),
             i.area.clone().into(),
         ],
     )
-    .await
+    .await?;
+    exec(
+        tx,
+        docket_migration::WRITE_BODY,
+        vec![rid.into(), i.body.clone().into()],
+    )
+    .await?;
+    Ok(rid)
 }
 
 /// The rid of an id the item names, which the checkout must hold.
@@ -402,14 +441,8 @@ async fn index(tx: &DatabaseTransaction, rid: i64, i: &ItemDump) -> Result<(), S
     files.dedup();
     exec(
         tx,
-        "INSERT INTO search (rid, id, title, body, files) VALUES (?, ?, ?, ?, ?)",
-        vec![
-            rid.into(),
-            i.id.clone().into(),
-            i.title.clone().into(),
-            i.body.clone().into(),
-            files.join(" ").into(),
-        ],
+        &docket_migration::index_item(),
+        vec![files.join(" ").into(), rid.into()],
     )
     .await
 }

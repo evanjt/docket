@@ -51,7 +51,7 @@ pub fn dispatch(ctx: &mut Ctx, ask: &Ask) -> Result<i32> {
     unserved_repos(&item).map_err(Fail::refused)?;
     let named = repos_named(&item);
     let (model, m, pushes) = placed(ctx, ask, &item, &role, ready.as_ref(), &named)?;
-    let minutes = budget(&ctx.api.facts(&slug)?);
+    let minutes = budget(&ctx.facts_of(&slug)?);
     let via = Via::of(&m, &here);
     let branch = branch_for(&id, nonce());
     let name = job::name_of(&branch);
@@ -284,7 +284,7 @@ fn resolving(
 
 /// Refuses a dispatch while the project's mode is drain or pause.
 fn refuse_outside_run(ctx: &mut Ctx, slug: &str) -> Result<()> {
-    let facts = ctx.api.facts(slug)?;
+    let facts = ctx.facts_of(slug)?;
     match fact::dispatch_refused(&facts.skills, &facts.owner) {
         Some(why) => Err(Fail::refused(why)),
         None => Ok(()),
@@ -302,7 +302,7 @@ fn place(
     here: &str,
 ) -> Result<(Model, Vec<Machine>)> {
     let slug = ctx.project()?;
-    let facts = ctx.api.facts(&slug)?;
+    let facts = ctx.facts_of(&slug)?;
     let machines = crate::dispatch::allowed(
         machines(ctx)?,
         fact::effective(&facts.skills, "machines").as_deref(),
@@ -450,6 +450,7 @@ fn wait_for_an_end(
     let mut read_at = Instant::now();
     let before = claims(ctx, slug.is_none()).unwrap_or_default();
     loop {
+        ctx.refresh();
         if until.is_some_and(|u| Instant::now() >= u) {
             return;
         }
@@ -1452,19 +1453,40 @@ fn limit_note(machines: &[Machine], runner: &str, now: &str) -> String {
 }
 
 /// The claims of jobs on the server, this project's or every project's. The server holds each one
-/// with its job, its machine and the word its end left, so no machine is asked.
+/// with its job, its machine and the word its end left, so no machine is asked. Every project's
+/// claims come in one request.
 fn claims(ctx: &mut Ctx, all: bool) -> Result<Vec<Claim>> {
-    let slugs = if all {
-        ctx.api.slugs()?
-    } else {
-        vec![ctx.project()?]
-    };
-    let mut out = Vec::new();
-    for slug in slugs {
-        let rows: Value = ctx.api.get("/wip", &[("project", slug.clone())])?;
-        out.extend(job_claims(&slug, &rows));
+    if all {
+        let rows: Value = ctx.api.get("/jobs/claims", &[])?;
+        let mut out = Vec::new();
+        for slug in project_slugs(&rows) {
+            let own: Vec<Value> = rows
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|r| r["project"] == slug.as_str())
+                .cloned()
+                .collect();
+            out.extend(job_claims(&slug, &Value::Array(own)));
+        }
+        return Ok(out);
     }
-    Ok(out)
+    let slug = ctx.project()?;
+    let rows: Value = ctx.api.get("/wip", &[("project", slug.clone())])?;
+    Ok(job_claims(&slug, &rows))
+}
+
+/// The projects the rows of `/jobs/claims` name, each once, in the order they first appear.
+fn project_slugs(rows: &Value) -> Vec<String> {
+    let mut slugs: Vec<String> = Vec::new();
+    for r in rows.as_array().into_iter().flatten() {
+        if let Some(p) = r["project"].as_str()
+            && !slugs.iter().any(|s| s == p)
+        {
+            slugs.push(p.to_string());
+        }
+    }
+    slugs
 }
 
 /// The claims whose job has not reported its end.
@@ -1515,10 +1537,21 @@ fn read(m: &Machine, here: &str, slug: Option<&str>) -> std::result::Result<Vec<
         .collect())
 }
 
+/// Every machine's jobs, the machines read at once and their rows kept in machine order.
 fn read_all(machines: &[Machine], here: &str, slug: Option<&str>) -> Vec<Value> {
+    let reads: Vec<_> = std::thread::scope(|scope| {
+        let handles: Vec<_> = machines
+            .iter()
+            .map(|m| scope.spawn(move || read(m, here, slug)))
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().unwrap_or_else(|e| std::panic::resume_unwind(e)))
+            .collect()
+    });
     let mut out = Vec::new();
-    for m in machines {
-        match read(m, here, slug) {
+    for (m, read) in machines.iter().zip(reads) {
+        match read {
             Ok(rows) => out.extend(rows),
             Err(why) => eprintln!(
                 "docket jobs: {} cannot be read: {}{}",
@@ -1599,7 +1632,7 @@ pub(crate) fn lead_repo(ctx: &mut Ctx, slug: &str, named: Option<&str>) -> Resul
         let dir = crate::local::resolve_repo(&ctx.roots.roots, "", rel).map_err(Fail::refused)?;
         return top_of(&dir, rel);
     }
-    let facts = ctx.api.facts(slug)?;
+    let facts = ctx.facts_of(slug)?;
     let default = facts
         .skills
         .get("checkout")

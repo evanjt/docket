@@ -1,6 +1,7 @@
 //! A project at a glance: the caller, every project's counts, the flow, the check, the graph, the claims.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use axum::Json;
 use axum::extract::{Extension, Query, State};
@@ -23,7 +24,8 @@ use docket_core::word::Kind;
 use crate::auth::Caller;
 use crate::reads::public::{member_counts, sql, word_of};
 use crate::reads::rows::{project_model, rows};
-use crate::store::{self, STATE_COLUMNS, column};
+use crate::reads::shared::{self, Boards};
+use crate::store::{self, ITEMS_WITH_BODY, STATE_COLUMNS, column};
 use crate::verbs::Failure;
 use crate::verbs::graph::{live_overlaps, open_dependencies, standing, waits};
 use docket_core::word::kind_of_type;
@@ -31,6 +33,20 @@ use docket_core::word::kind_of_type;
 #[derive(Deserialize)]
 pub struct InProject {
     project: String,
+}
+
+#[derive(Deserialize)]
+pub struct GraphQuery {
+    project: String,
+    #[serde(default = "yes")]
+    files: bool,
+    /// Only the open items and the edges between them: what the web's board draws.
+    #[serde(default)]
+    open: bool,
+}
+
+const fn yes() -> bool {
+    true
 }
 
 /// Who the presented key belongs to.
@@ -96,10 +112,11 @@ fn problem(kind: &str, fields: Value) -> Value {
 /// 404 for an unknown project.
 pub async fn check(
     State(db): State<DatabaseConnection>,
+    Extension(boards): Extension<Boards>,
     Query(q): Query<InProject>,
 ) -> Result<Json<Value>, Failure> {
     let model = project_model(&db, &q.project).await?;
-    let board = core_board(&db, &model).await?;
+    let board = shared_core_board(&db, &boards, &model).await?;
     Ok(Json(Value::Array(problems(&db, &q.project, &board).await?)))
 }
 
@@ -113,7 +130,7 @@ pub async fn problems<C: ConnectionTrait>(
     board: &Board,
 ) -> Result<Vec<Value>, Failure> {
     let mut out = Vec::new();
-    out.extend(database_checks(db).await?);
+    out.extend(database_checks(db, slug).await?);
     out.extend(stalls(db, slug, board).await?);
     let cutoff = stamp(now_secs().saturating_sub(30 * 86_400));
     let waiting: Vec<(i64, Wait)> = waits(db, slug)
@@ -139,7 +156,7 @@ pub async fn problems<C: ConnectionTrait>(
     );
     let bare: Vec<String> = column(
         db,
-        "SELECT id FROM items WHERE project=? AND state='open' AND body='' AND opened_at < ? ORDER BY rid",
+        &format!("SELECT id FROM {ITEMS_WITH_BODY} items WHERE project=? AND state='open' AND body='' AND opened_at < ? ORDER BY rid"),
         vec![slug.into(), cutoff[..10].to_string().into()],
     )
     .await?;
@@ -158,7 +175,7 @@ pub(super) fn now_secs() -> u64 {
 
 /// The indexes Postgres cannot use and the check constraints it has not validated, by name; then the
 /// foreign keys it has not validated, which may hold rows that break them.
-async fn database_checks<C: ConnectionTrait>(db: &C) -> Result<Vec<Value>, Failure> {
+async fn database_checks<C: ConnectionTrait>(db: &C, slug: &str) -> Result<Vec<Value>, Failure> {
     let mut out = Vec::new();
     let broken: Vec<String> = column(db, BROKEN, vec![]).await?;
     if !broken.is_empty() {
@@ -175,6 +192,19 @@ async fn database_checks<C: ConnectionTrait>(db: &C) -> Result<Vec<Value>, Failu
     if unchecked > 0 {
         out.push(problem("foreign_keys", json!({ "n": unchecked })));
     }
+    let one_way: Vec<String> = column(
+        db,
+        "SELECT a.id || ' ' || b.id FROM links l JOIN items a ON a.rid=l.rid JOIN items b ON b.rid=l.to_rid \
+         WHERE a.project=? AND l.kind='related' AND NOT EXISTS \
+         (SELECT 1 FROM links r WHERE r.kind='related' AND r.rid=l.to_rid AND r.to_rid=l.rid) \
+         ORDER BY l.rid, l.to_rid",
+        vec![slug.into()],
+    )
+    .await?;
+    out.extend(one_way.into_iter().map(|pair| {
+        let (id, to) = pair.split_once(' ').unwrap_or((&pair, ""));
+        problem("one_way_link", json!({ "id": id, "to": to }))
+    }));
     Ok(out)
 }
 
@@ -363,8 +393,28 @@ fn to_writer(text: &mut Vec<u8>, value: &impl Serialize) -> Result<(), DbErr> {
     serde_json::to_writer(text, value).map_err(|e| DbErr::Custom(e.to_string()))
 }
 
+/// The columns of the unique index on `links`, in its order: links read in this order stream from
+/// the index with no sort.
+pub(crate) const LINK_ORDER: &str = "l.rid, l.kind, l.to_rid, l.to_path, l.to_line";
+
+/// The graph's link statement: the project's links in the unique index's order.
+fn link_query(files: bool, open: bool) -> String {
+    let only_items = if files {
+        ""
+    } else {
+        "AND l.to_rid IS NOT NULL "
+    };
+    let only_open = if open { "AND state='open'" } else { "" };
+    format!(
+        "SELECT l.rid, l.kind, l.to_rid, l.to_path FROM links l \
+         WHERE l.rid IN (SELECT rid FROM items WHERE project=? {only_open}) {only_items}ORDER BY {LINK_ORDER}"
+    )
+}
+
 /// `docket graph`: every item with its rid, kind and word, its parent, and every link and cited file
-/// leaving one.
+/// leaving one. `files=false` leaves the cited files out of the link query itself. `open=true` holds
+/// only the open items and the edges whose ends are both open, so a board that draws the open work
+/// does not carry every closed item; a plan's progress still counts its closed members.
 ///
 /// The answer is written node by node and edge by edge from typed structs that borrow the board's
 /// rows, and the links are read as a stream, so a request holds the board and the response text, not a
@@ -374,13 +424,18 @@ fn to_writer(text: &mut Vec<u8>, value: &impl Serialize) -> Result<(), DbErr> {
 /// 404 for an unknown project.
 pub async fn graph(
     State(db): State<DatabaseConnection>,
-    Query(q): Query<InProject>,
+    Extension(boards): Extension<Boards>,
+    Query(q): Query<GraphQuery>,
 ) -> Result<impl IntoResponse, Failure> {
     let model = project_model(&db, &q.project).await?;
-    let board = core_board(&db, &model).await?;
+    let board = shared_core_board(&db, &boards, &model).await?;
     let open = member_counts(&db, &q.project).await?;
     let held_by = crate::store::held_in(&db, &q.project).await?;
-    let mut items: Vec<&ItemRow> = board.items.iter().collect();
+    let mut items: Vec<&ItemRow> = board
+        .items
+        .iter()
+        .filter(|r| !q.open || r.state == "open")
+        .collect();
     items.sort_by(|a, b| (&a.state, a.rid).cmp(&(&b.state, b.rid)));
     let ids: HashMap<i64, &str> = items.iter().map(|r| (r.rid, r.id.as_str())).collect();
     let listed = crate::verbs::releases::listed(&db, &q.project).await?;
@@ -430,9 +485,7 @@ pub async fn graph(
         to_writer(&mut text, &edge)?;
     }
     let mut links = LinkRow::find_by_statement(sql(
-        "SELECT l.rid, l.kind, l.to_rid, l.to_path FROM links l JOIN items i ON i.rid=l.rid \
-         WHERE i.project=? ORDER BY i.state, i.rid, l.kind, l.to_rid NULLS FIRST, l.to_path NULLS FIRST, \
-         l.to_line NULLS FIRST, l.id",
+        &link_query(q.files, q.open),
         vec![q.project.clone().into()],
     ))
     .stream(&db)
@@ -473,6 +526,25 @@ fn holds(kind: Kind) -> bool {
         kind,
         Kind::Package | Kind::Audit | Kind::Story | Kind::Concept | Kind::Idea
     )
+}
+
+/// The project's core board at its board version, shared with every read of that version.
+///
+/// # Errors
+/// The database.
+pub async fn shared_core_board<C>(
+    db: &C,
+    boards: &Boards,
+    model: &crate::entities::project::Model,
+) -> Result<Arc<Board>, Failure>
+where
+    C: ConnectionTrait + sea_orm::StreamTrait,
+{
+    let version = shared::version(db, &model.slug).await?;
+    boards
+        .core
+        .get(&model.slug, version, || core_board(db, model))
+        .await
 }
 
 /// A project as docket-core's board reads it: every item with its parent, every `origin` tie, as the TUI loads it.
@@ -706,13 +778,14 @@ async fn fact_int<C: ConnectionTrait>(
 /// 404 for an unknown project.
 pub async fn summary(
     State(db): State<DatabaseConnection>,
+    Extension(boards): Extension<Boards>,
     Query(q): Query<InProject>,
 ) -> Result<Json<Value>, Failure> {
     let db = db
         .begin_with_config(None, Some(sea_orm::AccessMode::ReadOnly))
         .await?;
     let model = project_model(&db, &q.project).await?;
-    let board = core_board(&db, &model).await?;
+    let board = shared_core_board(&db, &boards, &model).await?;
     let stored: std::collections::BTreeMap<String, String> = model
         .skills
         .as_object()

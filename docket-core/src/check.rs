@@ -28,6 +28,7 @@ pub fn phrase(kind: &str, n: u64) -> String {
         "held_gate" => ("hold on closed work", "holds on closed work"),
         "stale_wait" => ("stale wait", "stale waits"),
         "no_body" => ("item with no body", "items with no body"),
+        "one_way_link" => ("one-way related link", "one-way related links"),
         _ => ("other problem", "other problems"),
     };
     format!("{n} {}", if n == 1 { one } else { many })

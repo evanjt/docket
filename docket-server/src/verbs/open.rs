@@ -266,8 +266,9 @@ async fn open_item(
         r = call.tx.fresh(r.rid).await?;
     }
     let decided = decided_like(&call.tx.conn, &call.project, &r).await?;
+    let done = call.commit().await?;
     let out = Opened {
-        item: item_view(&call.tx.conn, &r).await?,
+        item: item_view(&done.db, &r).await?,
         kind: item_type.kind().as_str().to_string(),
         decided_like: decided
             .into_iter()
@@ -278,6 +279,5 @@ async fn open_item(
             })
             .collect(),
     };
-    call.tx.commit().await?;
     Ok(out)
 }

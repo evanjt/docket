@@ -15,6 +15,7 @@ docket-core = { path = "../docket-core" }
 
 [dev-dependencies]
 axum = { workspace = true }
+flate2 = "1"
 docket-migration = { path = "../docket-migration", features = ["scratch"] }
 docket-server = { path = "../docket-server" }
 tokio = { workspace = true, features = ["sync"] }

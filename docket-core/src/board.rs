@@ -30,16 +30,20 @@ impl Board {
     /// item itself.
     #[must_use]
     pub fn new(project: ProjectRow, items: Vec<ItemRow>, mut ties: Vec<Tie>) -> Self {
+        let mut parent_edges: HashSet<(i64, i64)> = ties
+            .iter()
+            .filter(|t| t.is_parent())
+            .map(|t| (t.rid, t.to))
+            .collect();
         for i in &items {
-            if let Some(p) = i.parent_rid {
-                let t = Tie {
+            if let Some(p) = i.parent_rid
+                && parent_edges.insert((i.rid, p))
+            {
+                ties.push(Tie {
                     rid: i.rid,
                     edge: Edge::Parent,
                     to: p,
-                };
-                if !ties.contains(&t) {
-                    ties.push(t);
-                }
+                });
             }
         }
         let ids = items

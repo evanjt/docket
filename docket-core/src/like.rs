@@ -19,6 +19,19 @@ fn matches(p: &[char], t: &[char]) -> bool {
     (head == '_' || head.eq_ignore_ascii_case(&c)) && matches(rest, tail)
 }
 
+/// The text with `\`, `%` and `_` escaped by `\`, so a `LIKE ... ESCAPE '\'` matches it literally.
+#[must_use]
+pub fn escape(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        if matches!(c, '\\' | '%' | '_') {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
+}
+
 /// Whether the text contains the words, as `LIKE '%words%'` reads it.
 #[must_use]
 pub fn contains(text: &str, words: &str) -> bool {

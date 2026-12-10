@@ -10,17 +10,18 @@ use std::collections::HashMap;
 use docket_core::assignment::Held;
 use docket_core::flow::{DERIVED, derived_parts};
 use docket_core::queue::{OwnerFilter, OwnerRow, owner_queue};
+use docket_core::rules::COMPLEXITIES;
 use docket_core::stall::Wait;
 use docket_core::word::PRIORITIES;
 
 use crate::entities::item;
 use crate::reads::public::{
-    Failure, decision_keys, failure, internal, items_where, marks, member_counts, one_of,
-    project_of, public, public_rows, sql,
+    Failure, Shaped, decision_keys, failure, internal, items_where, marks, member_counts, one_of,
+    project_of, public_many, public_rows, sql,
 };
 use crate::reads::queue::under_cond;
-use crate::reads::search::{Narrow, similar_rows};
-use crate::store::{ASKED, CLAIMED, CLAIMED_ON, HELD_SINCE, held_in};
+use crate::reads::search::{Narrow, nearest_each};
+use crate::store::{ASKED, CLAIMED, CLAIMED_ON, HELD_SINCE, JOB_CLAIMED, held_in};
 use crate::verbs::graph::waits;
 use crate::verbs::labels::{carried_cond, carriers, exactly, narrowed};
 use docket_core::label;
@@ -57,6 +58,9 @@ pub struct OwnerQuery {
     label: Option<String>,
     area: Option<String>,
     priority: Option<String>,
+    /// Answer `{rows, waiting}`: the rows and the count `/todo/waiting` gives.
+    #[serde(default)]
+    waiting: bool,
 }
 
 #[derive(FromQueryResult)]
@@ -164,15 +168,19 @@ async fn owner_rows(
     let counts = member_counts(db, &q.project)
         .await
         .map_err(|e| internal(&e))?;
-    let mut out = Vec::with_capacity(queue.rows.len());
+    let mut groups = Vec::with_capacity(queue.rows.len());
+    let mut shaped = Vec::with_capacity(queue.rows.len());
     for (rid, group) in queue.rows {
         let Some(row) = by_rid.remove(&rid) else {
             continue;
         };
+        groups.push(group);
         let open = counts.get(&rid).copied().unwrap_or_default();
-        let mut view = public(db, kind_of_type(&row.item_type), row.clone(), open, None)
-            .await
-            .map_err(|e| internal(&e))?;
+        shaped.push(Shaped::of(row.clone(), open));
+    }
+    let views = public_many(db, shaped).await.map_err(|e| internal(&e))?;
+    let mut out = Vec::with_capacity(views.len());
+    for (mut view, group) in views.into_iter().zip(groups) {
         view.insert("owner_group".into(), json!(group));
         out.push(Value::Object(view));
     }
@@ -189,6 +197,10 @@ pub async fn todo(
     Query(q): Query<OwnerQuery>,
 ) -> Result<Json<Value>, Failure> {
     let (rows, _) = owner_rows(&db, &q, Some(q.n.unwrap_or(usize::MAX))).await?;
+    if q.waiting {
+        let (_, waiting) = owner_rows(&db, &q, None).await?;
+        return Ok(Json(json!({ "rows": rows, "waiting": waiting })));
+    }
     Ok(Json(Value::Array(rows)))
 }
 
@@ -254,6 +266,40 @@ pub async fn wip(
     listed(&db, &q.project, q.under.as_deref(), &tail, values).await
 }
 
+#[derive(FromQueryResult)]
+struct JobProject {
+    project: String,
+}
+
+/// Every claim a job holds, in every project, each row as `/wip` gives it with its `project`: the
+/// read a dispatch counts the jobs on each machine from, in one request.
+///
+/// # Errors
+/// The database.
+pub async fn job_claims(State(db): State<DatabaseConnection>) -> Result<Json<Value>, Failure> {
+    let holding = JobProject::find_by_statement(sql(
+        "SELECT DISTINCT i.project FROM items i JOIN assignments a ON a.rid=i.rid \
+         WHERE i.state='open' AND a.ended_at IS NULL AND a.kind='claim' AND a.job IS NOT NULL \
+         ORDER BY i.project",
+        vec![],
+    ))
+    .all(&db)
+    .await
+    .map_err(|e| internal(&e))?;
+    let tail = format!("AND {CLAIMED} AND {JOB_CLAIMED} ORDER BY {HELD_SINCE}, rid");
+    let mut out = Vec::new();
+    for JobProject { project } in holding {
+        let Json(Value::Array(rows)) = listed(&db, &project, None, &tail, vec![]).await? else {
+            continue;
+        };
+        for mut row in rows {
+            row["project"] = Value::String(project.clone());
+            out.push(row);
+        }
+    }
+    Ok(Json(Value::Array(out)))
+}
+
 /// `docket list`: every open item of the project with its word, in the order they were filed.
 ///
 /// # Errors
@@ -272,37 +318,33 @@ pub async fn open(
     .await
 }
 
-#[derive(Deserialize)]
-pub struct ByWait {
-    under: Option<String>,
-    project: String,
-    on: Option<String>,
-}
-
 /// `docket waiting`: open items nobody can move yet, by what they wait on.
 ///
 /// # Errors
 /// 400 when `on` is neither `item` nor `condition`, 404 for an unknown project.
 pub async fn waiting(
     State(db): State<DatabaseConnection>,
-    Query(q): Query<ByWait>,
+    Query(f): Query<ListFilter>,
 ) -> Result<Json<Value>, Failure> {
-    one_of("on", q.on.as_deref(), &["item", "condition"])?;
-    let project = project_of(&db, &q.project).await?;
-    let held = waits(&db, &q.project).await.map_err(|e| internal(&e))?;
+    one_of("on", f.on.as_deref(), &["item", "condition"])?;
+    let project = project_of(&db, &f.project).await?;
+    let held = waits(&db, &f.project).await.map_err(|e| internal(&e))?;
     let mut held: Vec<(i64, Wait)> = held
         .into_iter()
-        .filter(|(_, w)| q.on.as_deref().is_none_or(|on| on == w.on))
+        .filter(|(_, w)| f.on.as_deref().is_none_or(|on| on == w.on))
         .collect();
-    let (cond, mut values) = under_cond(&db, &q.project, q.under.as_deref(), "rid").await?;
+    let (cond, mut values) = f.condition(&db).await?;
     let rids: Vec<i64> = held.iter().map(|(rid, _)| *rid).collect();
     values.push(rids.into());
-    let rows = items_where(&db, &q.project, &format!("{cond} AND rid = ANY(?)"), values).await?;
+    let rows = items_where(&db, &f.project, &format!("{cond} AND rid = ANY(?)"), values).await?;
     let mut rows: HashMap<i64, item::Model> = rows.into_iter().map(|r| (r.rid, r)).collect();
     held.retain(|(rid, _)| rows.contains_key(rid));
     held.sort_by(|(a, x), (b, y)| (x.on, &x.id, &x.since, a).cmp(&(y.on, &y.id, &y.since, b)));
+    let from = usize::try_from(f.offset.unwrap_or(0)).unwrap_or(0);
+    let count = f.n.map_or(usize::MAX, |n| usize::try_from(n).unwrap_or(0));
+    held = held.into_iter().skip(from).take(count).collect();
     let holders: Vec<i64> = held.iter().map(|(_, w)| w.item).collect();
-    let found = items_where(&db, &q.project, "AND rid = ANY(?)", vec![holders.into()]).await?;
+    let found = items_where(&db, &f.project, "AND rid = ANY(?)", vec![holders.into()]).await?;
     let mut by_id = HashMap::new();
     for t in public_rows(&db, &project, found).await? {
         if let Some(id) = t["id"].as_str() {
@@ -330,6 +372,9 @@ pub struct ByLabel {
     /// Only the questions carrying this label; `theme` is the name it had.
     #[serde(alias = "theme")]
     label: Option<String>,
+    /// Add each question's closest decided twin as `close_to`.
+    #[serde(default)]
+    close_to: bool,
 }
 
 /// `docket questions`: open decisions still undecided, by area in the areas' order. Empty where no
@@ -367,29 +412,42 @@ pub async fn questions(
     let counts = member_counts(&db, &q.project)
         .await
         .map_err(|e| internal(&e))?;
-    let mut twins = Vec::with_capacity(rows.len());
-    for row in &rows {
+    let near_rows = if q.close_to {
         let narrow = Narrow {
             decided: decided_keys.clone(),
             n: 1,
             ..Narrow::default()
         };
-        let near = similar_rows(&db, &q.project, row, &narrow).await?;
-        twins.push(match near.into_iter().next() {
-            Some((twin, _, _)) => {
-                let open = counts.get(&twin.rid).copied().unwrap_or_default();
-                Value::Object(
-                    public(&db, kind_of_type(&twin.item_type), twin, open, None)
-                        .await
-                        .map_err(|e| internal(&e))?,
-                )
-            }
+        nearest_each(&db, &q.project, &rows, &narrow).await?
+    } else {
+        Vec::new()
+    };
+    let shaped = near_rows
+        .iter()
+        .flatten()
+        .map(|twin| {
+            Shaped::of(
+                twin.clone(),
+                counts.get(&twin.rid).copied().unwrap_or_default(),
+            )
+        })
+        .collect();
+    let mut shown = public_many(&db, shaped)
+        .await
+        .map_err(|e| internal(&e))?
+        .into_iter();
+    let twins: Vec<Value> = near_rows
+        .iter()
+        .map(|twin| match twin {
+            Some(_) => shown.next().map_or(Value::Null, Value::Object),
             None => Value::Null,
-        });
-    }
+        })
+        .collect();
     let mut out = public_rows(&db, &project, rows).await?;
-    for (row, twin) in out.iter_mut().zip(twins) {
-        row["close_to"] = twin;
+    if q.close_to {
+        for (row, twin) in out.iter_mut().zip(twins) {
+            row["close_to"] = twin;
+        }
     }
     Ok(Json(Value::Array(out)))
 }
@@ -418,18 +476,101 @@ pub async fn research(
     .await
 }
 
+/// What a stored list narrows, orders and cuts by. Every field is optional.
 #[derive(Deserialize)]
-pub struct Recent {
-    under: Option<String>,
+pub struct ListFilter {
     project: String,
-    #[serde(default = "twenty")]
-    n: i64,
+    under: Option<String>,
     key: Option<String>,
+    /// An area's name, ignoring case.
+    area: Option<String>,
+    /// This tier and the more urgent ones.
+    priority: Option<String>,
+    complexity: Option<String>,
     release: Option<String>,
+    /// `updated` (the default), `id`, `priority` or `opened`, each then by rid.
+    sort: Option<String>,
+    n: Option<i64>,
+    offset: Option<i64>,
+    /// `/waiting` only: `item` or `condition`.
+    on: Option<String>,
 }
 
-fn twenty() -> i64 {
-    20
+const SORTS: &[&str] = &["updated", "id", "priority", "opened"];
+
+impl ListFilter {
+    /// The condition and values of the filter, leading with ` AND `.
+    ///
+    /// # Errors
+    /// 400 for a priority, complexity, sort or release outside its choices, 404 for an unknown
+    /// project or plan.
+    pub(crate) async fn condition(
+        &self,
+        db: &DatabaseConnection,
+    ) -> Result<(String, Vec<sea_orm::Value>), Failure> {
+        one_of("priority", self.priority.as_deref(), PRIORITIES)?;
+        one_of("complexity", self.complexity.as_deref(), COMPLEXITIES)?;
+        one_of("sort", self.sort.as_deref(), SORTS)?;
+        let (mut cond, mut values) = (String::new(), Vec::new());
+        if let Some(release) = &self.release {
+            let (c, v) = in_release(db, &self.project, release, "release_id").await?;
+            cond.push_str(&c);
+            values.extend(v);
+        }
+        if let Some(key) = &self.key {
+            cond.push_str(" AND key=?");
+            values.push(key.to_uppercase().into());
+        }
+        if let Some(name) = &self.area {
+            let areas = crate::verbs::areas::listed(db, &self.project)
+                .await
+                .map_err(|e| internal(&e))?;
+            match areas.id(name) {
+                Some(id) => {
+                    cond.push_str(" AND area_id=?");
+                    values.push(id.into());
+                }
+                None => cond.push_str(" AND FALSE"),
+            }
+        }
+        if let Some(tier) = &self.priority {
+            let at = PRIORITIES.iter().position(|p| p == tier).unwrap_or(0);
+            cond.push_str(" AND priority IN (");
+            cond.push_str(&marks(at + 1));
+            cond.push(')');
+            values.extend(PRIORITIES[..=at].iter().map(|p| (*p).into()));
+        }
+        if let Some(level) = &self.complexity {
+            cond.push_str(" AND complexity=?");
+            values.push(level.clone().into());
+        }
+        let (c, v) = under_cond(db, &self.project, self.under.as_deref(), "rid").await?;
+        cond.push_str(&c);
+        values.extend(v);
+        Ok((cond, values))
+    }
+
+    /// The order the sort names.
+    fn order(&self) -> String {
+        let by = match self.sort.as_deref() {
+            Some("id") => "key, num".to_string(),
+            Some("opened") => "opened_at".to_string(),
+            Some("priority") => {
+                let whens: Vec<String> = PRIORITIES
+                    .iter()
+                    .enumerate()
+                    .map(|(i, p)| format!("WHEN '{p}' THEN {i}"))
+                    .collect();
+                format!(
+                    "CASE priority {} ELSE {} END",
+                    whens.join(" "),
+                    PRIORITIES.len()
+                )
+            }
+            _ => "updated_at DESC".to_string(),
+        };
+        format!(" ORDER BY {by}, rid")
+    }
 }
 
 /// The condition and values selecting the items of one release, shipped or not.
@@ -455,23 +596,18 @@ pub(crate) async fn in_release(
     Ok((format!(" AND {column}=?"), vec![id.into()]))
 }
 
-async fn in_state(db: &DatabaseConnection, q: Recent, state: &str) -> Result<Json<Value>, Failure> {
+async fn in_state(
+    db: &DatabaseConnection,
+    q: ListFilter,
+    state: &str,
+) -> Result<Json<Value>, Failure> {
     project_of(db, &q.project).await?;
-    let (mut tail, mut values) = ("AND state=?".to_string(), vec![state.into()]);
-    if let Some(release) = &q.release {
-        let (cond, vals) = in_release(db, &q.project, release, "release_id").await?;
-        tail.push_str(&cond);
-        values.extend(vals);
-    }
-    if let Some(key) = q.key {
-        tail.push_str(" AND key=?");
-        values.push(key.to_uppercase().into());
-    }
-    let (cond, under) = under_cond(db, &q.project, q.under.as_deref(), "rid").await?;
-    tail.push_str(&cond);
-    values.extend(under);
-    tail.push_str(" ORDER BY updated_at DESC, rid LIMIT ?");
-    values.push(q.n.into());
+    let (cond, filtered) = q.condition(db).await?;
+    let mut values: Vec<sea_orm::Value> = vec![state.into()];
+    values.extend(filtered);
+    let tail = format!("AND state=?{cond}{} LIMIT ? OFFSET ?", q.order());
+    values.push(q.n.unwrap_or(20).into());
+    values.push(q.offset.unwrap_or(0).into());
     listed(db, &q.project, None, &tail, values).await
 }
 
@@ -481,7 +617,7 @@ async fn in_state(db: &DatabaseConnection, q: Recent, state: &str) -> Result<Jso
 /// 404 for an unknown project.
 pub async fn done(
     State(db): State<DatabaseConnection>,
-    Query(q): Query<Recent>,
+    Query(q): Query<ListFilter>,
 ) -> Result<Json<Value>, Failure> {
     in_state(&db, q, "done").await
 }
@@ -492,7 +628,7 @@ pub async fn done(
 /// 404 for an unknown project.
 pub async fn dropped(
     State(db): State<DatabaseConnection>,
-    Query(q): Query<Recent>,
+    Query(q): Query<ListFilter>,
 ) -> Result<Json<Value>, Failure> {
     in_state(&db, q, "dropped").await
 }

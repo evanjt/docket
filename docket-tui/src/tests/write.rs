@@ -16,6 +16,7 @@ fn app() -> App<Fixture> {
 }
 
 fn lines(app: &mut App<Fixture>, width: u16, height: u16) -> Vec<String> {
+    app.settle();
     let mut term = Terminal::new(TestBackend::new(width, height)).unwrap();
     term.draw(|f| view::draw(app, f)).unwrap();
     let buf = term.backend().buffer().clone();
@@ -45,10 +46,12 @@ fn foot(app: &mut App<Fixture>) -> String {
 
 fn press(app: &mut App<Fixture>, code: KeyCode) {
     app.key(KeyEvent::from(code));
+    app.settle();
 }
 
 fn ctrl(app: &mut App<Fixture>, c: char) {
     app.key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL));
+    app.settle();
 }
 
 fn typed(app: &mut App<Fixture>, text: &str) {
@@ -60,6 +63,7 @@ fn typed(app: &mut App<Fixture>, text: &str) {
 fn queue() -> App<Fixture> {
     let mut a = app();
     a.open(Target::Project("o/p".into()));
+    a.settle();
     press(&mut a, KeyCode::Char('o'));
     a
 }
@@ -67,7 +71,9 @@ fn queue() -> App<Fixture> {
 fn browse(listing: Listing) -> App<Fixture> {
     let mut a = app();
     a.open(Target::Project("o/p".into()));
+    a.settle();
     a.open(Target::List(listing));
+    a.settle();
     a
 }
 
@@ -289,6 +295,7 @@ fn test_answering_a_derived_decision_again_overturns_it() {
     let mut a = browse(Listing::Route(Route::Questions));
     a.source.items.lock().unwrap()[4].decision = Some("Derived from CID1: one store".into());
     a.changed();
+    a.settle();
     press(&mut a, KeyCode::Char('a'));
     assert!(
         foot(&mut a).contains("overturn Q1 (Derived from CID1: one store): _"),
@@ -307,6 +314,7 @@ fn test_answering_a_derived_decision_again_overturns_it() {
 
 fn settings_on(a: &mut App<Fixture>, key: &str) {
     a.open(Target::Project("o/p".into()));
+    a.settle();
     press(a, KeyCode::Char('S'));
     for _ in 0..view::spots(a).len() {
         if a.cursor().selected() == Some(&Target::Fact(key.into())) {
@@ -448,6 +456,7 @@ fn test_palette_opens_a_read_and_refuses_a_bad_line_without_a_request() {
 fn test_plans_space_still_folds_and_x_marks() {
     let mut a = app();
     a.open(Target::Project("o/p".into()));
+    a.settle();
     press(&mut a, KeyCode::Char('t'));
     press(&mut a, KeyCode::Char(' '));
     assert!(a.page.marks().unwrap().is_empty());
@@ -485,6 +494,7 @@ fn test_typing_a_line_takes_the_global_keys_as_text() {
 fn test_f_opens_the_queue_under_the_filter_typed_and_titles_it() {
     let mut a = app();
     a.open(Target::Project("o/p".into()));
+    a.settle();
     press(&mut a, KeyCode::Char('F'));
     typed(&mut a, "key:B release:9.9");
     press(&mut a, KeyCode::Enter);
@@ -505,6 +515,7 @@ fn test_f_opens_the_queue_under_the_filter_typed_and_titles_it() {
 fn test_f_refuses_an_unknown_field_and_stays_on_the_page() {
     let mut a = app();
     a.open(Target::Project("o/p".into()));
+    a.settle();
     press(&mut a, KeyCode::Char('F'));
     typed(&mut a, "colour:red");
     press(&mut a, KeyCode::Enter);

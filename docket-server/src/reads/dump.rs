@@ -18,8 +18,9 @@ use serde::Deserialize;
 use docket_core::dump::{Dependency, DumpPage, EventDump, ItemDump, ProjectDump};
 use docket_core::jsontext;
 
-use crate::entities::{item, project};
+use crate::entities::project;
 use crate::reads::public::{Failure, internal, sql};
+use crate::store::ITEMS_WITH_BODY;
 
 #[derive(Deserialize)]
 pub struct Since {
@@ -103,6 +104,7 @@ async fn page(db: &DatabaseConnection, since: i64) -> Result<DumpPage, DbErr> {
         projects: projects(&tx).await?,
         items: items(&tx, &scope).await?,
         events: events(&tx, &scope).await?,
+        machines: crate::machines::all(&tx).await?,
     };
     tx.rollback().await?;
     Ok(page)
@@ -154,7 +156,7 @@ async fn items(tx: &DatabaseTransaction, scope: &Scope) -> Result<Vec<ItemDump>,
     let (rids, values) = scope.rids();
     let text = format!(
         "SELECT i.*, s.id AS superseded_id, r.name AS release_name, a.name AS area_name, p.id AS parent_id \
-         FROM items i LEFT JOIN items s ON s.rid = i.superseded_by \
+         FROM {ITEMS_WITH_BODY} i LEFT JOIN items s ON s.rid = i.superseded_by \
          LEFT JOIN releases r ON r.id = i.release_id LEFT JOIN areas a ON a.id = i.area_id \
          LEFT JOIN items p ON p.rid = i.parent_rid \
          WHERE i.rid IN ({rids}) ORDER BY i.project, i.key, i.num"
@@ -170,7 +172,7 @@ async fn items(tx: &DatabaseTransaction, scope: &Scope) -> Result<Vec<ItemDump>,
         let release: Option<String> = row.try_get("", "release_name")?;
         let area: Option<String> = row.try_get("", "area_name")?;
         let parent: Option<String> = row.try_get("", "parent_id")?;
-        let r = item::Model::from_query_result(&row, "")?;
+        let r = crate::store::item_model(&row)?;
         let (related, origin) = links.remove(&r.rid).unwrap_or_default();
         out.push(ItemDump {
             depends: depends.remove(&r.rid),

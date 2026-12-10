@@ -5,6 +5,44 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+/// A plan under way with its progress, as `/summary` lists it.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlanUnderWay {
+    pub id: String,
+    pub title: String,
+    pub done: u64,
+    pub total: u64,
+    pub live: u64,
+}
+
+/// A plan due for its audit, as `/summary` lists it.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DuePlan {
+    pub id: String,
+    pub title: String,
+}
+
+/// The open plans as the word counts them, as `/summary` sends them.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlanTally {
+    pub open: u64,
+    pub audit_due: u64,
+}
+
+/// What `/summary` answers with that a screen draws: the plan counts, the plans under way, the plans
+/// due for audit and the integrity problems.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Summary {
+    #[serde(default)]
+    pub plan_count: PlanTally,
+    #[serde(default)]
+    pub plans: Vec<PlanUnderWay>,
+    #[serde(default)]
+    pub due: Vec<DuePlan>,
+    #[serde(default)]
+    pub problems: Vec<Value>,
+}
+
 /// What every verb's request carries besides its own arguments.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Common {
@@ -753,6 +791,17 @@ pub struct PublicationRequest {
 pub struct Publications {
     pub project: String,
     pub publications: Vec<crate::publication::Publication>,
+    /// With `?uncovered=true`: the closed plans no publication covers, by key then number.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub uncovered: Vec<UncoveredPlan>,
+}
+
+/// A closed plan no publication covers, with the resolution of each of its done items: what a
+/// client needs to tell whether the plan finished in the landings above the last squash.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UncoveredPlan {
+    pub id: String,
+    pub resolutions: Vec<String>,
 }
 
 /// `docket lead take`, `renew` or `give`: the act, and the session naming the holder on its host.

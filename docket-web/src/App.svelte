@@ -21,6 +21,7 @@
 
   const route = $derived(resolve(at.path, session.projects.map((p) => p.slug)));
   const current = $derived(route.page === 'project' ? route.slug : null);
+  const tab = $derived(route.page === 'project' ? route.tab : null);
 
   onMount(() => {
     applyTheme(loadTheme());
@@ -95,7 +96,7 @@
       {#if route.page === 'home'}
         <Home />
       {:else if route.page === 'project'}
-        <Project slug={route.slug} tab={route.tab} />
+        <Project slug={current!} tab={tab!} />
       {:else}
         <div class="lost">
           <h1>No project here</h1>

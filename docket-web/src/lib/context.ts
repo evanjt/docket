@@ -13,6 +13,8 @@ export interface ProjectContext {
   /** The priority tiers, most urgent first, and the complexity levels, highest first, as the server lists them; empty until read. */
   readonly priorities: string[];
   readonly levels: string[];
+  /** The keys the project's items carry, closed ones too, as `/status` counts them; empty until read. */
+  readonly keys: string[];
   /** The current page with an item open beside it. */
   item: (id: string) => string;
 }

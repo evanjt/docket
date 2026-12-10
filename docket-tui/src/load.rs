@@ -1,7 +1,9 @@
 //! Reading what each page shows, from the source and the project's board.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use docket_core::metrics::Step;
 use docket_core::pace::{Logged, Move, epoch, minutes, moves};
 use docket_core::rows::{EventRow, Row};
 use docket_core::word::Kind;
@@ -9,12 +11,16 @@ use docket_core::word::Kind;
 use crate::app::App;
 use crate::doc::{Listing, Route};
 use crate::filter::Filter;
-use crate::page::{Detail, Entry, HomeRow, Page, PlanRow, ProjectData};
+use crate::page::{CadenceData, Detail, Entry, HomeRow, Page, PlanRow, ProjectData};
 use crate::source::Source;
 use docket_core::board::Board;
 
 /// How far back the moves reach, in seconds.
 const WINDOW: i64 = 86_400;
+/// Seconds before the cadence series are read again: they move slowly.
+const CADENCE_REREAD: i64 = 60;
+/// The days of hour buckets the cadence page reads: 72 hours.
+const CADENCE_HOUR_DAYS: u32 = 3;
 /// How many rows NEXT shows.
 pub const NEXT_ROWS: usize = 8;
 
@@ -23,6 +29,13 @@ pub fn now() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(0))
+}
+
+/// What a scoped read answered, or a refusal when its thread panicked.
+fn joined<T>(
+    h: std::thread::ScopedJoinHandle<'_, crate::source::Result<T>>,
+) -> crate::source::Result<T> {
+    h.join().unwrap_or_else(|_| Err("a read panicked".into()))
 }
 
 impl<S: Source> App<S> {
@@ -39,26 +52,65 @@ impl<S: Source> App<S> {
                 let slug = s.slug.clone();
                 self.board(&slug);
             }
+            Page::Cadence(_) => self.load_cadence(),
             Page::Help(_) => {}
         }
     }
 
-    fn load_home(&mut self) {
-        let projects = match self.source.projects() {
-            Ok(p) => p,
-            Err(e) => {
-                self.flash = Some(e);
-                return;
-            }
+    /// The cadence series, read again only when a minute has passed or the daily span changed.
+    fn load_cadence(&mut self) {
+        let Page::Cadence(c) = &self.page else {
+            return;
         };
+        let (slug, span, at) = (c.slug.clone(), c.day_span(), now());
+        if let Some(d) = &c.data
+            && d.days.closed.len() == span as usize
+            && at - d.read_at < CADENCE_REREAD
+        {
+            return;
+        }
         let source = &self.source;
-        let rows: Vec<HomeRow> = std::thread::scope(|s| {
-            let handles: Vec<_> = projects
-                .into_iter()
-                .map(|project| s.spawn(move || home_row(source, project)))
-                .collect();
-            handles.into_iter().filter_map(|h| h.join().ok()).collect()
+        let (hours, days) = std::thread::scope(|s| {
+            let hours = s.spawn(|| source.cadence(&slug, Step::Hour, CADENCE_HOUR_DAYS));
+            let days = s.spawn(|| source.cadence(&slug, Step::Day, span));
+            (joined(hours), joined(days))
         });
+        match (hours, days) {
+            (Ok(hours), Ok(days)) => {
+                if let Page::Cadence(c) = &mut self.page {
+                    c.data = Some(CadenceData {
+                        hours,
+                        days,
+                        read_at: at,
+                    });
+                }
+            }
+            (Err(e), _) | (_, Err(e)) => self.flash = Some(e),
+        }
+    }
+
+    fn load_home(&mut self) {
+        let only = self.only.take();
+        let held: Vec<HomeRow> = match &self.page {
+            Page::Home(h) => h.rows.clone(),
+            _ => Vec::new(),
+        };
+        let covered = only.as_ref().is_some_and(|named| {
+            !held.is_empty()
+                && named
+                    .iter()
+                    .all(|slug| held.iter().any(|r| &r.project.slug == slug))
+        });
+        let rows = match only {
+            Some(named) if covered => self.reread(held, &named),
+            _ => match self.source.projects() {
+                Ok(p) => self.read_rows(p),
+                Err(e) => {
+                    self.flash = Some(e);
+                    return;
+                }
+            },
+        };
         if let Page::Home(h) = &mut self.page {
             h.rows = rows;
             if h.cursor.index.is_none() && !h.rows.is_empty() {
@@ -67,31 +119,98 @@ impl<S: Source> App<S> {
         }
     }
 
+    fn read_rows(&self, projects: Vec<docket_core::rows::ProjectRow>) -> Vec<HomeRow> {
+        let source = &self.source;
+        std::thread::scope(|s| {
+            let handles: Vec<_> = projects
+                .into_iter()
+                .map(|project| s.spawn(move || home_row(source, project)))
+                .collect();
+            handles.into_iter().filter_map(|h| h.join().ok()).collect()
+        })
+    }
+
+    /// The held rows, those of the `named` projects read again.
+    fn reread(&self, held: Vec<HomeRow>, named: &BTreeSet<String>) -> Vec<HomeRow> {
+        let source = &self.source;
+        std::thread::scope(|s| {
+            let handles: Vec<_> = held
+                .into_iter()
+                .map(|row| {
+                    s.spawn(move || {
+                        if named.contains(&row.project.slug) {
+                            home_row(source, row.project)
+                        } else {
+                            row
+                        }
+                    })
+                })
+                .collect();
+            handles.into_iter().filter_map(|h| h.join().ok()).collect()
+        })
+    }
+
     fn load_project(&mut self) {
         let Some(slug) = self.page.slug().map(str::to_string) else {
             return;
         };
-        let Some(board) = self.board(&slug).cloned() else {
-            return;
-        };
         let read = || -> crate::source::Result<ProjectData> {
-            let status = self.source.status(&slug)?;
-            let next = self.source.next(&slug, NEXT_ROWS, &Filter::default())?;
-            let wip = self.source.list("wip", &slug)?;
-            let recent = self.source.recent(&slug)?;
-            let mut data = project_data(&board, status, next, wip, &recent, now());
-            if let Ok(whole) = self.source.whole(&slug, TREND_DAYS) {
+            let source = &self.source;
+            let slug = slug.as_str();
+            let (
+                status,
+                next,
+                wip,
+                recent,
+                plans,
+                yours,
+                questions,
+                whole,
+                releases,
+                lead,
+                machines,
+            ) = std::thread::scope(|s| {
+                let status = s.spawn(|| source.status(slug));
+                let next = s.spawn(|| source.next(slug, NEXT_ROWS, &Filter::default()));
+                let wip = s.spawn(|| source.list("wip", slug));
+                let recent = s.spawn(|| source.recent(slug));
+                let plans = s.spawn(|| source.summary(slug));
+                let yours = s.spawn(|| source.list("todo", slug));
+                let questions = s.spawn(|| source.list("questions", slug));
+                let whole = s.spawn(|| source.whole(slug, TREND_DAYS));
+                let releases = s.spawn(|| source.releases(slug));
+                let lead = s.spawn(|| source.lead(slug));
+                let machines = s.spawn(|| source.machines());
+                (
+                    joined(status),
+                    joined(next),
+                    joined(wip),
+                    joined(recent),
+                    joined(plans),
+                    joined(yours),
+                    joined(questions),
+                    joined(whole),
+                    joined(releases),
+                    joined(lead),
+                    joined(machines),
+                )
+            });
+            let (status, next, wip, recent) = (status?, next?, wip?, recent?);
+            let mut rids: Vec<i64> = recent.iter().filter_map(|e| e.rid).collect();
+            rids.sort_unstable();
+            rids.dedup();
+            let ids = self.source.ids_of(slug, &rids)?;
+            let mut data = project_data(&ids, status, next, wip, &recent, now());
+            data.plans = plans?;
+            data.yours = yours?;
+            data.questions = questions?.len();
+            if let Ok(whole) = whole {
                 data.progress = whole.progress;
                 data.trend = whole.daily.iter().map(|d| (d.opened, d.closed)).collect();
             }
-            data.releases = self.source.releases(&slug).unwrap_or_default();
-            data.problems = self.source.problems(&slug).unwrap_or_default();
-            data.lead = self.source.lead(&slug).ok();
-            data.machines = self
-                .source
-                .machines()
-                .map(|m| m.machines)
-                .unwrap_or_default();
+            data.releases = releases.unwrap_or_default();
+            data.lead = lead.ok();
+            data.machines = machines.map(|m| m.machines).unwrap_or_default();
             Ok(data)
         };
         match read() {
@@ -357,14 +476,14 @@ fn home_row<S: Source>(source: &S, project: docket_core::rows::ProjectRow) -> Ho
 /// The project page's rows: the moves of the window, or the newest ones when it holds none.
 #[must_use]
 pub fn project_data(
-    board: &Board,
+    ids: &BTreeMap<i64, String>,
     status: docket_core::rows::Status,
     next: Vec<Row>,
     wip: Vec<Row>,
     recent: &[EventRow],
     now: i64,
 ) -> ProjectData {
-    let all = moves_of(board, recent);
+    let all = moves_of(ids, recent);
     let open = i64::try_from(status.open()).unwrap_or(0);
     let windowed: Vec<Move> = all
         .iter()
@@ -387,24 +506,26 @@ pub fn project_data(
         now,
         lead: None,
         machines: Vec::new(),
-        problems: Vec::new(),
         progress: docket_core::metrics::Progress::default(),
         trend: Vec::new(),
+        plans: docket_core::api::Summary::default(),
+        yours: Vec::new(),
+        questions: 0,
     }
 }
 
 /// The days of the trend line.
-pub const TREND_DAYS: u32 = 7;
+pub const TREND_DAYS: u32 = 30;
 
 /// The moves of a project's newest events, oldest first.
-fn moves_of(board: &Board, recent: &[EventRow]) -> Vec<Move> {
+fn moves_of(ids: &BTreeMap<i64, String>, recent: &[EventRow]) -> Vec<Move> {
     let ids: Vec<(i64, String, &EventRow)> = recent
         .iter()
         .rev()
         .filter_map(|e| {
             let rid = e.rid?;
-            let item = board.by_rid(rid)?;
-            Some((epoch(&e.at)?, item.id.clone(), e))
+            let id = ids.get(&rid)?;
+            Some((epoch(&e.at)?, id.clone(), e))
         })
         .collect();
     let logged: Vec<Logged> = ids

@@ -52,8 +52,8 @@ pub async fn priority(
             .event(&call.slug, Some(r.rid), "edited", Some(&note), None, None)
             .await?;
     }
-    let items = item_views(&call.tx.conn, &out).await?;
-    call.tx.commit().await?;
+    let done = call.commit().await?;
+    let items = item_views(&done.db, &out).await?;
     Ok(Json(MovedMany { items }))
 }
 
@@ -73,8 +73,8 @@ pub async fn rate(
     call.tx
         .event(&call.slug, Some(r.rid), "edited", Some(&note), None, None)
         .await?;
-    let item = item_view(&call.tx.conn, &row).await?;
-    call.tx.commit().await?;
+    let done = call.commit().await?;
+    let item = item_view(&done.db, &row).await?;
     Ok(Json(Moved { item }))
 }
 
@@ -176,8 +176,8 @@ pub async fn edit(
             None,
         )
         .await?;
-    let item = item_view(&call.tx.conn, &row).await?;
-    call.tx.commit().await?;
+    let done = call.commit().await?;
+    let item = item_view(&done.db, &row).await?;
     Ok(Json(Moved { item }))
 }
 
@@ -304,9 +304,6 @@ pub async fn link(
         call.tx
             .set_link(a.rid, &req.kind, b.rid, req.remove)
             .await?;
-        if req.kind == "related" && !req.remove {
-            call.tx.set_link(b.rid, "related", a.rid, false).await?;
-        }
         let note = format!(
             "{} {} {}",
             if req.remove { "unlink" } else { "link" },
@@ -316,6 +313,13 @@ pub async fn link(
         call.tx
             .event(&call.slug, Some(a.rid), "edited", Some(&note), None, None)
             .await?;
+        if req.remove && req.kind == "related" {
+            // The removed row no longer ties `b` to the event, so `b` carries one of its own.
+            let back = format!("unlink related {}", a.id);
+            call.tx
+                .event(&call.slug, Some(b.rid), "edited", Some(&back), None, None)
+                .await?;
+        }
     }
     call.tx.commit().await?;
     Ok(Json(Linked {

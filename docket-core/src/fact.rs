@@ -59,7 +59,7 @@ pub const FACTS: &[(&str, &str)] = &[
     ),
     (
         "land_resolve",
-        "a shell command docket land runs in the batch's worktree when a build's replay onto the head conflicts, with the cherry-pick in progress and DOCKET_LAND_ITEM, DOCKET_LAND_BRANCH, DOCKET_LAND_FILES and DOCKET_LAND_BASE set; exit 0 with nothing left unmerged keeps the build in the batch for the gate to judge; unset, a conflicting build is left out for the lead",
+        "a shell command docket land runs in the batch's worktree when a build's replay onto the head conflicts, with the cherry-pick in progress and DOCKET_LAND_ITEM, DOCKET_LAND_BRANCH, DOCKET_LAND_FILES and DOCKET_LAND_BASE set; exit 0 with nothing left unmerged keeps the build in the batch for the gate to judge; unset, a file whose every conflict hunk has an empty base and two sides that are each whole items (both appended at one point) is settled by keeping ours then theirs, and any other conflicting build is left out for the lead",
     ),
     (
         "land_batch",

@@ -27,6 +27,8 @@ export interface Row {
   type?: string;
   group?: string | null;
   superseded_by?: string | null;
+  /** The plan it is under, by id. */
+  parent?: string | null;
   turn?: string | null;
   turn_note?: string | null;
   asked_at?: string | null;
@@ -106,7 +108,6 @@ export interface Whole {
 
 export interface Shown extends Row {
   related: string[];
-  parent?: string | null;
   origin: string[];
   children: string[];
   cites: Cite[];
@@ -173,6 +174,25 @@ export interface EventRow {
   kind: string;
   note?: string | null;
   data?: { end?: string } & Record<string, unknown> | null;
+}
+
+/** The moves of one minute: each verb with the ids it moved. */
+export interface Move {
+  at: string;
+  verbs: [string, string[]][];
+}
+
+/** An event with the item it moved. */
+export interface MoveRow {
+  seq: number;
+  at: string;
+  host: string;
+  branch?: string | null;
+  kind: string;
+  note?: string | null;
+  id: string;
+  title: string;
+  word: string;
 }
 
 export interface Derived {
@@ -254,7 +274,13 @@ export interface Graph {
 }
 
 /** `/deps`: the items an item is tied to, by the tie; mentions carry a snippet, same files a shared count. */
+/** The items tied to one, closed ones too, as full rows. */
 export interface Deps {
+  parent?: Row[];
+  children?: Row[];
+  origin?: Row[];
+  spawned?: Row[];
+  related?: Row[];
   holds?: Row[];
   group?: Row[];
   mentions?: (Row & { snip?: string })[];

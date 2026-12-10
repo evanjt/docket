@@ -124,6 +124,7 @@ pub async fn act(
     let slug = req.common.project.clone();
     let branch = req.common.branch.clone();
     let tx = Tx::begin(&db, &caller.host).await?;
+    tx.touch_project(&slug);
     let minutes = lapse(&tx.conn, &slug).await?;
     let lead = held(&tx.conn, &slug).await?;
     let who = Holder {

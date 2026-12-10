@@ -1,7 +1,7 @@
 //! `project`, `reindex` and `rename`: a checkout's project matched or created, a project's index
 //! rebuilt, and a project moved to a new slug.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use axum::Json;
 use axum::extract::{Extension, State};
@@ -13,7 +13,6 @@ use docket_core::api::{
     RenamedLabel,
 };
 use docket_core::assignment::Held;
-use docket_core::jsontext;
 use docket_core::project::{matches, slug_valid};
 
 use crate::auth::Caller;
@@ -69,6 +68,7 @@ pub async fn project(
         }
     };
     add_remotes(&mut tx, &slug, &req.remotes).await?;
+    tx.touch_project(&slug);
     tx.commit().await?;
     Ok(Json(ProjectResolved {
         slug: Some(slug),
@@ -141,6 +141,7 @@ pub async fn reindex(
     Json(req): Json<Common>,
 ) -> Result<Json<Reindexed>, Failure> {
     let tx = Tx::begin(&db, &caller.host).await?;
+    tx.touch_project(&req.project);
     tx.project(&req.project).await?;
     let rids: Vec<i64> = column(
         &tx.conn,
@@ -167,11 +168,7 @@ const CASCADED: &[&str] = &[
     "areas",
     "labels",
     "publications",
-    "roots",
 ];
-
-/// The tables that carry a slug in a plain column, rewritten by hand.
-const PLAIN: &[&str] = &["pending_dump", "chores"];
 
 #[derive(FromQueryResult)]
 struct LabelRow {
@@ -213,7 +210,7 @@ pub async fn rename(
     refuse_while_held(&call, &old).await?;
     let labels = labels_naming(&call.tx.conn, &old, &new).await?;
     let mut moved = BTreeMap::new();
-    for table in CASCADED.iter().chain(PLAIN.iter()) {
+    for table in CASCADED {
         let n: Option<i64> = scalar(
             &call.tx.conn,
             &format!("SELECT COUNT(*) FROM {table} WHERE project=?"),
@@ -339,32 +336,6 @@ async fn apply_rename(
             vec![new.into(), now.into(), old.into()],
         )
         .await?;
-    for table in PLAIN {
-        call.tx
-            .execute(
-                &format!("UPDATE {table} SET project=? WHERE project=?"),
-                vec![new.into(), old.into()],
-            )
-            .await?;
-    }
-    let pending: Option<String> = scalar(
-        &call.tx.conn,
-        "SELECT v FROM meta WHERE k='pending_dump_projects'",
-        vec![],
-    )
-    .await?;
-    if let Some(v) = pending {
-        let mut slugs: BTreeSet<String> = serde_json::from_str(&v).unwrap_or_default();
-        if slugs.remove(old) {
-            slugs.insert(new.to_string());
-            call.tx
-                .execute(
-                    "UPDATE meta SET v=? WHERE k='pending_dump_projects'",
-                    vec![jsontext::dumps(&serde_json::json!(slugs), false).into()],
-                )
-                .await?;
-        }
-    }
     for (id, label) in labels {
         call.tx
             .execute(

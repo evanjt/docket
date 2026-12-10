@@ -1,5 +1,7 @@
 use super::*;
 
+use std::fmt::Write;
+
 use crate::scratch::Scratch;
 
 const MIGRATIONS: &[&str] = &[
@@ -34,6 +36,14 @@ const MIGRATIONS: &[&str] = &[
     "m20261009_073000_project_rename",
     "m20261029_090535_job_report",
     "m20261029_092904_assignment_land",
+    "m20261210_021341_search_vector_only",
+    "m20261210_040000_drop_unread_state",
+    "m20261210_043000_read_indexes",
+    "m20261210_044500_principle_links",
+    "m20261210_044920_board_versions",
+    "m20261210_045000_links_path_lower",
+    "m20261210_045005_item_bodies",
+    "m20261210_050000_related_both_ways",
 ];
 
 /// A project with one row in every table that references its slug, as the tree stands just before
@@ -214,7 +224,7 @@ async fn test_migrate_applies_once_then_nothing() {
         .db
         .query_one_raw(statement(
             "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema='public' AND table_name IN \
-             ('projects', 'roots', 'items', 'events', 'links', 'search', 'pending_dump', 'chores', 'meta', \
+             ('projects', 'items', 'events', 'links', 'search', 'meta', \
              'machines', 'leads', 'owner_facts', 'assignments', 'dependencies')",
             vec![],
         ))
@@ -223,7 +233,7 @@ async fn test_migrate_applies_once_then_nothing() {
         .unwrap()
         .try_get_by_index::<i64>(0)
         .unwrap();
-    assert_eq!(tables, 14);
+    assert_eq!(tables, 11);
 }
 
 #[tokio::test]
@@ -1270,4 +1280,232 @@ INSERT INTO events (uid, project, rid, at, host, branch, kind, data) VALUES
     .await;
     let want = [("s1", "FAILED"), ("s2", "DONE"), ("s3", ""), ("s4", "-")];
     assert_eq!(got, want.map(|(a, b)| (a.to_string(), b.to_string())));
+}
+
+#[tokio::test]
+async fn test_the_search_table_keeps_the_rid_the_files_and_the_vector_each_equal_to_the_old_one() {
+    let s = Scratch::bare(2).await;
+    Migrator::up(
+        &s.db,
+        Some(steps_before("m20261210_021341_search_vector_only")),
+    )
+    .await
+    .unwrap();
+    s.seed(
+        r"INSERT INTO projects (slug, created_at, updated_at) VALUES ('pottery/kiln', 'c', 'u');
+INSERT INTO areas (id, project, name, position) VALUES (1, 'pottery/kiln', 'wheel', 1);
+INSERT INTO items (rid, project, key, num, title, state, opened_at, updated_at, area_id) VALUES
+  (1, 'pottery/kiln', 'T', 1, 'Wedge the clay', 'open', 'o', 'u', 1);
+INSERT INTO search (rid, id, title, body, files) VALUES
+  (1, 'T1', 'Wedge the clay', 'Knead until smooth, see shed/clay.rs:4', 'shed/clay.rs');",
+    )
+    .await;
+    let old = pairs(&s, "SELECT rid::text, doc::text FROM search").await;
+    Migrator::up(&s.db, Some(1)).await.unwrap();
+    assert_eq!(columns(&s, "search").await, ["doc", "files", "rid"]);
+    assert_eq!(
+        pairs(&s, "SELECT rid::text, doc::text FROM search").await,
+        old
+    );
+    assert_eq!(
+        pairs(&s, "SELECT rid::text, files FROM search").await,
+        [("1".to_string(), "shed/clay.rs".to_string())]
+    );
+    let index = pairs(
+        &s,
+        "SELECT indexname, indexdef FROM pg_indexes WHERE tablename='search' AND indexname='search_doc'",
+    )
+    .await;
+    assert!(index[0].1.contains("gin"), "{index:?}");
+}
+
+#[tokio::test]
+async fn test_the_unread_tables_and_meta_keys_are_gone_after_the_migration() {
+    let s = Scratch::bare(2).await;
+    Migrator::up(
+        &s.db,
+        Some(steps_before("m20261210_040000_drop_unread_state")),
+    )
+    .await
+    .unwrap();
+    s.seed(
+        "INSERT INTO meta (k, v) VALUES ('templates_applied', '1'), ('last_sync', 'x'), \
+         ('pending_dump_projects', '[]'), ('push_now', '1')",
+    )
+    .await;
+    Migrator::up(&s.db, Some(1)).await.unwrap();
+    let tables = pairs(
+        &s,
+        "SELECT table_name, '' FROM information_schema.tables WHERE table_schema='public' \
+         AND table_name IN ('pending_dump', 'roots', 'chores')",
+    )
+    .await;
+    assert_eq!(tables, []);
+    let keys = pairs(&s, "SELECT k, v FROM meta ORDER BY k").await;
+    assert_eq!(keys, [("templates_applied".to_string(), "1".to_string())]);
+}
+
+async fn plan_of(s: &Scratch, query: &str) -> String {
+    s.db.execute_unprepared("SET enable_seqscan = off")
+        .await
+        .ok();
+    let mut text = String::new();
+    for row in
+        s.db.query_all_raw(statement(&format!("EXPLAIN (FORMAT JSON) {query}"), vec![]))
+            .await
+            .unwrap()
+    {
+        text.push_str(
+            &row.try_get_by_index::<serde_json::Value>(0)
+                .unwrap()
+                .to_string(),
+        );
+    }
+    text
+}
+
+#[tokio::test]
+async fn test_the_per_project_scans_and_superseded_lookups_read_from_indexes() {
+    let s = Scratch::new(1).await;
+    let mut sql = String::from(
+        "INSERT INTO projects (slug, created_at, updated_at) VALUES ('a/one', 'c', 'u'), ('b/two', 'c', 'u');",
+    );
+    for i in 1..=200 {
+        let project = if i % 10 == 0 { "a/one" } else { "b/two" };
+        write!(
+            sql,
+            "INSERT INTO items (rid, project, key, num, title, state, opened_at, updated_at) \
+             VALUES ({i}, '{project}', 'T', {i}, 'Item {i}', 'open', 'o', 'u');"
+        )
+        .unwrap();
+    }
+    s.seed(&sql).await;
+    s.db.execute_unprepared("VACUUM ANALYZE").await.unwrap();
+    s.db.execute_unprepared("SET enable_seqscan = off")
+        .await
+        .unwrap();
+
+    let superseded = plan_of(&s, "SELECT * FROM items WHERE superseded_by=7").await;
+    assert!(superseded.contains("items_superseded"), "{superseded}");
+    let members = plan_of(
+        &s,
+        "SELECT rid, parent_rid, state FROM items WHERE project='a/one'",
+    )
+    .await;
+    assert!(members.contains("Index Only Scan"), "{members}");
+    assert!(members.contains("items_project_rid"), "{members}");
+    let origins = plan_of(
+        &s,
+        "SELECT rid, id FROM links WHERE kind='origin' AND to_rid=7",
+    )
+    .await;
+    assert!(origins.contains("links_kind_to"), "{origins}");
+}
+
+#[tokio::test]
+async fn test_each_project_has_its_own_board_version_and_a_bump_moves_only_those_named() {
+    let s = Scratch::bare(2).await;
+    Migrator::up(&s.db, Some(steps_before("m20261210_044920_board_versions")))
+        .await
+        .unwrap();
+    s.seed(
+        "INSERT INTO projects (slug, created_at, updated_at) VALUES \
+         ('garden/shed', 'c', 'u'), ('garden/pond', 'c', 'u'), ('garden/path', 'c', 'u')",
+    )
+    .await;
+    Migrator::up(&s.db, Some(1)).await.unwrap();
+    let read = async || {
+        pairs(
+            &s,
+            "SELECT slug, board_version::text FROM projects ORDER BY slug",
+        )
+        .await
+    };
+    let before = read().await;
+    let distinct: std::collections::BTreeSet<&String> = before.iter().map(|(_, v)| v).collect();
+    assert_eq!(distinct.len(), 3, "{before:?}");
+    bump_boards(&s.db, &["garden/pond".to_string()])
+        .await
+        .unwrap();
+    let after = read().await;
+    let moved: Vec<&str> = before
+        .iter()
+        .zip(&after)
+        .filter(|(b, a)| b.1 != a.1)
+        .map(|(b, _)| b.0.as_str())
+        .collect();
+    assert_eq!(moved, ["garden/pond"]);
+    bump_boards(&s.db, &[]).await.unwrap();
+    let all = read().await;
+    assert!(after.iter().zip(&all).all(|(a, b)| a.1 != b.1), "{all:?}");
+}
+
+#[tokio::test]
+async fn test_each_items_body_moves_to_a_row_of_its_own_and_items_keeps_no_body() {
+    let s = Scratch::bare(2).await;
+    Migrator::up(&s.db, Some(steps_before("m20261210_045005_item_bodies")))
+        .await
+        .unwrap();
+    s.seed(
+        "INSERT INTO projects (slug, created_at, updated_at) VALUES ('pottery/kiln', 'c', 'u'); \
+         INSERT INTO areas (id, project, name, position) VALUES (1, 'pottery/kiln', 'wheel', 1); \
+         INSERT INTO items (rid, project, key, num, title, state, body, opened_at, updated_at, area_id) VALUES \
+           (1, 'pottery/kiln', 'T', 1, 'Wedge the clay', 'open', 'Knead until smooth', 'o', 'u', 1), \
+           (2, 'pottery/kiln', 'T', 2, 'Trim the foot', 'open', '', 'o', 'u', 1)",
+    )
+    .await;
+    Migrator::up(&s.db, Some(1)).await.unwrap();
+    assert!(!columns(&s, "items").await.contains(&"body".to_string()));
+    assert_eq!(columns(&s, "item_bodies").await, ["body", "rid"]);
+    assert_eq!(
+        pairs(&s, "SELECT rid::text, body FROM item_bodies ORDER BY rid").await,
+        [
+            ("1".to_string(), "Knead until smooth".to_string()),
+            ("2".to_string(), String::new())
+        ]
+    );
+    s.db.execute_unprepared("DELETE FROM items WHERE rid=2")
+        .await
+        .unwrap();
+    assert_eq!(
+        pairs(&s, "SELECT rid::text, body FROM item_bodies ORDER BY rid").await,
+        [("1".to_string(), "Knead until smooth".to_string())]
+    );
+}
+
+#[tokio::test]
+async fn test_the_related_repair_drops_an_unlinked_one_way_row_and_mirrors_the_rest() {
+    let s = Scratch::bare(2).await;
+    Migrator::up(
+        &s.db,
+        Some(steps_before("m20261210_050000_related_both_ways")),
+    )
+    .await
+    .unwrap();
+    s.seed(
+        "INSERT INTO projects (slug, created_at, updated_at) VALUES ('garden/shed', 'c', 'u'); \
+         INSERT INTO areas (id, project, name, position) VALUES (1, 'garden/shed', 'tools', 1); \
+         INSERT INTO items (rid, project, key, num, title, state, opened_at, updated_at, area_id) VALUES \
+           (1, 'garden/shed', 'B', 1, 'Oil the hinges', 'open', 'o', 'u', 1), \
+           (2, 'garden/shed', 'B', 2, 'Sand the stands', 'open', 'o', 'u', 1), \
+           (3, 'garden/shed', 'B', 3, 'Glaze the vases', 'open', 'o', 'u', 1), \
+           (4, 'garden/shed', 'B', 4, 'Wax the floor', 'open', 'o', 'u', 1), \
+           (5, 'garden/shed', 'B', 5, 'Stain the deck', 'open', 'o', 'u', 1); \
+         INSERT INTO links (rid, kind, to_rid) VALUES \
+           (2, 'related', 1), (3, 'related', 4), (4, 'related', 5), (5, 'related', 4); \
+         INSERT INTO events (uid, project, rid, at, host, kind, note) VALUES \
+           ('e1', 'garden/shed', 1, 't1', 'bench', 'edited', 'unlink related B2')",
+    )
+    .await;
+    Migrator::up(&s.db, Some(1)).await.unwrap();
+    let rows = pairs(
+        &s,
+        "SELECT rid::text, to_rid::text FROM links WHERE kind='related' ORDER BY rid, to_rid",
+    )
+    .await;
+    let want: Vec<(String, String)> = [(3, 4), (4, 3), (4, 5), (5, 4)]
+        .iter()
+        .map(|(a, b)| (a.to_string(), b.to_string()))
+        .collect();
+    assert_eq!(rows, want);
 }

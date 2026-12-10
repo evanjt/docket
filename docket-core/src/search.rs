@@ -143,6 +143,146 @@ pub fn similar_terms(title: &str, cited_paths: &[String], body: &str) -> Vec<Str
         .collect()
 }
 
+/// The lexemes of a `tsquery` text, negated ones left out, and whether the last carries the
+/// prefix mark `:*`.
+#[must_use]
+pub fn query_terms(tsquery: &str) -> (Vec<String>, bool) {
+    let chars: Vec<char> = tsquery.chars().collect();
+    let mut terms = Vec::new();
+    let mut prefix = false;
+    let mut negated = false;
+    let mut i = 0;
+    while i < chars.len() {
+        match chars[i] {
+            '!' => {
+                negated = true;
+                i += 1;
+            }
+            '\'' => {
+                let mut term = String::new();
+                i += 1;
+                while i < chars.len() {
+                    if chars[i] == '\'' {
+                        if chars.get(i + 1) == Some(&'\'') {
+                            term.push('\'');
+                            i += 2;
+                            continue;
+                        }
+                        break;
+                    }
+                    term.push(chars[i]);
+                    i += 1;
+                }
+                i += 1;
+                let mut marked = false;
+                if chars.get(i) == Some(&':') {
+                    i += 1;
+                    while i < chars.len() && matches!(chars[i], '*' | 'A'..='D') {
+                        marked |= chars[i] == '*';
+                        i += 1;
+                    }
+                }
+                if !negated {
+                    terms.push(term);
+                    prefix = marked;
+                }
+                negated = false;
+            }
+            c => {
+                negated = negated && c.is_whitespace();
+                i += 1;
+            }
+        }
+    }
+    (terms, prefix)
+}
+
+/// How many words a snippet holds at most.
+const SNIPPET_WORDS: usize = 12;
+
+/// A cut of `body` for a search hit: the first window of at most twelve words holding the most
+/// of the query's `terms`, the matched words in brackets. Words are runs of letters and digits,
+/// compared case-folded, and the last term also matches a longer word when `last_is_prefix`. A
+/// body with no match opens with its first words.
+#[must_use]
+pub fn snippet(body: &str, terms: &[String], last_is_prefix: bool) -> String {
+    let wanted: Vec<(String, bool)> = terms
+        .iter()
+        .enumerate()
+        .flat_map(|(n, term)| {
+            let parts: Vec<String> = term
+                .split(|c: char| !c.is_alphanumeric())
+                .filter(|p| !p.is_empty())
+                .map(str::to_lowercase)
+                .collect();
+            let last = parts.len().saturating_sub(1);
+            parts
+                .into_iter()
+                .enumerate()
+                .map(move |(k, part)| (part, last_is_prefix && n + 1 == terms.len() && k == last))
+        })
+        .collect();
+    let mut words: Vec<(usize, usize, Option<usize>)> = Vec::new();
+    let mut start = None;
+    for (at, c) in body
+        .char_indices()
+        .chain(std::iter::once((body.len(), ' ')))
+    {
+        match (start, c.is_alphanumeric()) {
+            (None, true) => start = Some(at),
+            (Some(from), false) => {
+                let word = body[from..at].to_lowercase();
+                let hit = wanted.iter().position(|(t, prefix)| {
+                    word == *t || (*prefix && word.starts_with(t.as_str()))
+                });
+                words.push((from, at, hit));
+                start = None;
+            }
+            _ => {}
+        }
+    }
+    let Some(first) = words.iter().position(|w| w.2.is_some()) else {
+        return words
+            .get(..SNIPPET_WORDS.min(words.len()))
+            .and_then(|w| Some(&body[w.first()?.0..w.last()?.1]))
+            .unwrap_or_default()
+            .to_string();
+    };
+    let distinct = |from: usize| {
+        let mut seen: Vec<usize> = words[from..(from + SNIPPET_WORDS).min(words.len())]
+            .iter()
+            .filter_map(|w| w.2)
+            .collect();
+        seen.sort_unstable();
+        seen.dedup();
+        seen.len()
+    };
+    let mut best = (distinct(first), first);
+    for (from, word) in words.iter().enumerate().skip(first + 1) {
+        if word.2.is_some() {
+            let n = distinct(from);
+            if n > best.0 {
+                best = (n, from);
+            }
+        }
+    }
+    let window = &words[best.1..(best.1 + SNIPPET_WORDS).min(words.len())];
+    let mut out = String::new();
+    let mut at = window[0].0;
+    for (from, to, hit) in window {
+        out.push_str(&body[at..*from]);
+        if hit.is_some() {
+            out.push('[');
+        }
+        out.push_str(&body[*from..*to]);
+        if hit.is_some() {
+            out.push(']');
+        }
+        at = *to;
+    }
+    out
+}
+
 #[cfg(test)]
 #[path = "tests/search.rs"]
 mod tests;

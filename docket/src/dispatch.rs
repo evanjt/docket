@@ -380,12 +380,8 @@ impl Via {
             }
             Via::Ssh(addr, path) => {
                 let mut c = Command::new(ssh_program());
-                c.args([
-                    "-o",
-                    "BatchMode=yes",
-                    addr.as_str(),
-                    &remote_line(args, path.as_deref()),
-                ]);
+                c.args(ssh_options());
+                c.args([addr.as_str(), &remote_line(args, path.as_deref())]);
                 c
             }
         };
@@ -407,6 +403,39 @@ pub fn ssh_program() -> String {
         .ok()
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "ssh".into())
+}
+
+/// The options of every ssh connection: no password prompt, and one master connection per
+/// machine kept for a minute under the job state root, so the calls of a command share a
+/// handshake. A `DOCKET_SSH` stand-in gets the plain options only.
+#[must_use]
+pub fn ssh_options() -> Vec<String> {
+    let mut opts = vec!["-o".to_string(), "BatchMode=yes".to_string()];
+    if std::env::var_os("DOCKET_SSH").is_some_and(|s| !s.is_empty()) {
+        return opts;
+    }
+    opts.extend(control_options(&crate::job::state_root().join("ssh")));
+    opts
+}
+
+/// The options that share a connection through sockets in `dir`, which is made private to the
+/// owner when it can be; ssh falls back to a plain connection when the master cannot start.
+fn control_options(dir: &Path) -> Vec<String> {
+    if std::fs::create_dir_all(dir).is_ok() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+        }
+    }
+    vec![
+        "-o".into(),
+        "ControlMaster=auto".into(),
+        "-o".into(),
+        format!("ControlPath={}/%C", dir.display()),
+        "-o".into(),
+        "ControlPersist=60".into(),
+    ]
 }
 
 fn output(cmd: &mut Command, label: &str) -> Result<String, String> {
@@ -442,7 +471,7 @@ pub fn git(repo: &Path, args: &[&str]) -> Result<String, String> {
     if std::env::var_os("GIT_SSH_COMMAND").is_none() {
         cmd.env(
             "GIT_SSH_COMMAND",
-            format!("{} -o BatchMode=yes", ssh_program()),
+            format!("{} {}", ssh_program(), ssh_options().join(" ")),
         );
     }
     output(&mut cmd, "git")

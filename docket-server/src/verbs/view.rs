@@ -1,4 +1,4 @@
-//! An item in the shape `docket show --json` prints, read inside the write's transaction.
+//! An item in the shape `docket show --json` prints, read from the pool after the write commits.
 
 use sea_orm::{ConnectionTrait, DbErr};
 

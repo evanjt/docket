@@ -3,8 +3,8 @@
   import { project } from '../lib/context';
   import { ASIDE, FLOW, byId, wordVar } from '../lib/flow';
   import { resource } from '../lib/live.svelte';
-  import { GROUPS, SORTS, applies, filterChanges, groupRows, nextParams, pagedParams, parseFilter, searchParams, sortRows } from '../lib/filter';
-  import { caption, countOf, cutToWord, pageSize, queueNodes, wordList } from '../lib/lists';
+  import { GROUPS, SORTS, applies, filterChanges, groupRows, parseFilter, searchParams, sortRows } from '../lib/filter';
+  import { caption, countOf, cutToWord, listQuery, pagedByOffset, queueNodes, sortedByServer, STEP, wordList } from '../lib/lists';
   import { checkIds, releaseOf } from '../lib/releases';
   import { at, go, withParams } from '../lib/router.svelte';
   import { act } from '../lib/session.svelte';
@@ -47,6 +47,8 @@
   let tail = $state<Shape[]>([]);
   let tailFull = $state(true);
   let tailBusy = $state(false);
+  /** The pages of a stored list read past the first. */
+  let pages = $state(0);
 
   const status = resource(() => api.status(ctx.slug));
   const problems = resource(() => (checkKind ? api.check(ctx.slug) : null));
@@ -55,14 +57,15 @@
     if (checkKind) return null;
     if (q) return api.search(ctx.slug, q, SEARCH_PAGE, searchParams(filter));
     if (word && !wordRoute) return filter.under ? api.list('under', ctx.slug, 5000, { under: filter.under }) : null;
-    // With a filter chosen, the whole queue is read: next lists the earlier releases first.
-    if (list === 'next') return api.next(ctx.slug, narrowed ? 5000 : Math.max(200, pageSize(more, false)), nextParams(filter));
+    const { n, offset: _first, ...rest } = listQuery(list ?? 'next', filter, list === 'next' ? more : 0);
+    const params = rest as Record<string, string | undefined>;
+    if (list === 'next') return api.next(ctx.slug, n as number, params);
     if (list === 'derived') {
-      return api.derived(ctx.slug, pageSize(more, narrowed), pagedParams(filter)).then((ds) =>
+      return api.derived(ctx.slug, n as number, params).map((ds) =>
         ds.map((d) => ({ id: d.id, title: d.title, word: d.state, turn_note: `${d.chose ?? ''} (from ${d.basis})` })),
       );
     }
-    return api.list(list ?? 'next', ctx.slug, pageSize(more, narrowed), list === 'groups' ? {} : pagedParams(filter)).then((rows) =>
+    return api.list(list ?? 'next', ctx.slug, n as number, list === 'groups' ? {} : params).map((rows) =>
       list === 'groups' ? rows.map((r) => ({ ...r, aside: r.group ?? '' })) : rows,
     );
   });
@@ -74,7 +77,7 @@
       if (!board || !problems.data) return [];
       return checkIds(problems.data, checkKind).flatMap((id) => {
         const n = board.nodes.get(id);
-        return n ? [{ id, title: n.title, word: n.word, release: n.release, area: n.area }] : [];
+        return [n ? { id, title: n.title, word: n.word, release: n.release, area: n.area } : { id, title: '', word: '' }];
       });
     }
     if (word && !wordRoute) {
@@ -85,16 +88,16 @@
         .sort((a, b) => byId(a.id, b.id))
         .map((n) => ({ id: n.id, title: n.title, word: n.word, release: n.release, area: n.area }));
     }
-    return q ? [...(fetched.data ?? []), ...tail] : cutToWord(fetched.data ?? [], word, wordRoute);
+    return q || (list && pagedByOffset(list)) ? [...(fetched.data ?? []), ...tail] : cutToWord(fetched.data ?? [], word, wordRoute);
   });
 
   /** The rows that pass the filter, each with its release when the project sets releases, in the sort chosen. */
   const shown = $derived(
     sortRows(
       rows
-        .map((r) => ({ ...r, release: releaseOf(r.release ?? ctx.board?.nodes.get(r.id)?.release, ctx.releases), area: r.area ?? ctx.board?.nodes.get(r.id)?.area, plan: ctx.board?.parents.get(r.id)?.[0] }))
+        .map((r) => ({ ...r, release: releaseOf(r.release ?? ctx.board?.nodes.get(r.id)?.release, ctx.releases), area: r.area ?? ctx.board?.nodes.get(r.id)?.area, plan: r.parent ?? ctx.board?.parents.get(r.id)?.[0] }))
         .filter((r) => applies(r, filter, ctx.releases, ctx.priorities)),
-      filter.sort,
+      list && sortedByServer(list, filter.sort) ? '' : filter.sort,
       ctx.priorities,
     ),
   );
@@ -102,8 +105,10 @@
   const groups = $derived(groupRows(shown, filter.group, ctx.releases));
 
   const total = $derived(narrowed || q || word || !list ? null : countOf(list, status.data));
-  const moreResults = $derived(!!q && tailFull && (fetched.data?.length ?? 0) >= SEARCH_PAGE && !tailBusy);
-  const cut = $derived(!narrowed && !q && !word && list !== 'next' && list !== 'groups' && list !== 'derived' && total !== null && total > shown.length);
+  const byOffset = $derived(!q && !word && !!list && pagedByOffset(list));
+  const firstFull = $derived(byOffset ? (fetched.data?.length ?? 0) >= STEP : list === 'next' && !q && !word && (fetched.data?.length ?? 0) >= Number(listQuery('next', filter, more).n));
+  /** Whether the last page read came back full, so another may hold more rows. */
+  const full = $derived(byOffset ? firstFull && tailFull && !tailBusy : q ? tailFull && (fetched.data?.length ?? 0) >= SEARCH_PAGE && !tailBusy : firstFull);
 
   const loading = $derived(checkKind ? problems.loading && !problems.data : word && !wordRoute ? !ctx.board || (!!filter.under && !fetched.data) : fetched.loading && !fetched.data);
   const heading = $derived(checkKind ? `Check: ${checkKind}` : q ? `Search: ${q}` : word ? `Every item ${word}` : LISTS.find((l) => l.name === list)?.label);
@@ -111,32 +116,38 @@
   async function showMoreResults() {
     tailBusy = true;
     try {
-      const batch = await api.search(ctx.slug, q, SEARCH_PAGE, { ...searchParams(filter), offset: String(SEARCH_PAGE + tail.length) });
-      tail = [...tail, ...batch];
-      tailFull = batch.length >= SEARCH_PAGE;
+      if (q) {
+        const batch = await api.search(ctx.slug, q, SEARCH_PAGE, { ...searchParams(filter), offset: String(SEARCH_PAGE + tail.length) });
+        tail = [...tail, ...batch];
+        tailFull = batch.length >= SEARCH_PAGE;
+      } else {
+        const { n, ...params } = listQuery(list ?? 'next', filter, pages + 1);
+        const batch = await api.list(list ?? 'next', ctx.slug, n as number, { ...params, offset: String(params.offset) } as Record<string, string | undefined>);
+        tail = [...tail, ...batch];
+        pages += 1;
+        tailFull = batch.length >= STEP;
+      }
     } finally {
       tailBusy = false;
     }
   }
 
-  const searchKey = $derived(JSON.stringify([q, searchParams(filter)]));
+  function showMore() {
+    if (byOffset || q) void showMoreResults();
+    else more += 1;
+  }
+
+  const readKey = $derived(JSON.stringify([list, q, word, filter]));
 
   $effect(() => {
-    list;
-    q;
-    word;
-    narrowed;
+    readKey;
     more = 0;
-  });
-
-  $effect(() => {
-    searchKey;
+    pages = 0;
     tail = [];
     tailFull = true;
   });
 
-  /** The keys the project's items carry, read from the board. */
-  const keys = $derived([...new Set([...(ctx.board?.nodes.values() ?? [])].map((n) => n.key))].sort());
+  const keys = $derived(ctx.keys);
 
   const CHOICES = $derived<{ name: 'key' | 'priority' | 'complexity' | 'area' | 'state'; label: string; options: readonly string[] }[]>([
     { name: 'key', label: 'Any key', options: keys },
@@ -255,7 +266,7 @@
 
     <div class="caption">
       <h2>{heading}</h2>
-      <span class="faint">{loading ? 'Reading' : caption(shown.length, total)}</span>
+      <span class="faint">{loading ? 'Reading' : caption(shown.length, total, full)}</span>
     </div>
 
     {#if marks.size}
@@ -288,10 +299,8 @@
         {/each}
       </ul>
     {/each}
-    {#if cut}
-      <button class="btn small" onclick={() => (more += 1)}>Show more</button>
-    {:else if moreResults}
-      <button class="btn small" onclick={showMoreResults}>Show more</button>
+    {#if full && !loading}
+      <button class="btn small" onclick={showMore}>Show more</button>
     {/if}
   </div>
 

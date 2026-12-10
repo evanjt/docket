@@ -178,3 +178,33 @@ fn test_docket_command_drops_the_job_environment() {
         assert_eq!(envs.get(std::ffi::OsStr::new(name)), Some(&None), "{name}");
     }
 }
+
+#[test]
+fn test_wip_in_a_bound_checkout_makes_one_request() {
+    let c = Checkout::new();
+    c.server.forget();
+    let out = c.docket("key-owner", &["wip"]);
+    assert!(out.status.success(), "{}", text(&out));
+    assert_eq!(c.server.requests(), ["GET /wip"]);
+}
+
+#[test]
+fn test_named_project_makes_no_lookup_request() {
+    let c = Checkout::new();
+    c.server.forget();
+    let out = c.docket("key-owner", &["-p", "acme/widgets", "wip"]);
+    assert!(out.status.success(), "{}", text(&out));
+    assert_eq!(c.server.requests(), ["GET /wip"]);
+}
+
+#[test]
+fn test_named_unknown_project_is_refused_by_the_first_request() {
+    let c = Checkout::new();
+    let out = c.docket("key-owner", &["-p", "acme/nope", "wip"]);
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out));
+    assert!(
+        text(&out).contains("no project acme/nope"),
+        "{}",
+        text(&out)
+    );
+}

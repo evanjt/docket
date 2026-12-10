@@ -3,6 +3,7 @@
   import { api } from '../lib/api';
   import { provide } from '../lib/context';
   import { board } from '../lib/flow';
+  import { kindOfType } from '../lib/newitem';
   import { escapeTo, fieldText, searchOrigin } from '../lib/searchbox';
   import { releaseList } from '../lib/releases';
   import { parseFilter, searchHref } from '../lib/filter';
@@ -84,6 +85,10 @@
   const todo = resource(() => api.list('todo', slug));
   const questions = resource(() => api.list('questions', slug));
   const facts = resource(() => api.facts(slug));
+  const status = resource(
+    () => api.status(slug),
+    () => live.graph,
+  );
   const areaRows = resource(
     () => api.areas(slug),
     () => live.graph,
@@ -93,8 +98,18 @@
   const priorities = $derived(facts.data?.project === slug ? facts.data.priorities : []);
   const levels = $derived(facts.data?.project === slug ? facts.data.levels : []);
   const b = $derived(graph.data?.project === slug ? board(graph.data) : undefined);
+  const keys = $derived(status.data?.project === slug ? Object.keys(status.data.by_key).sort() : []);
   const yours = $derived(new Set([...(todo.data ?? []), ...(questions.data ?? [])].map((r) => r.id)).size);
   const open = $derived(at.params.get('i'));
+  /** The item open beside the page when the board leaves it out, closed, read for a new item's defaults. */
+  const openShown = resource(() => (creating && open && b && !b.nodes.has(open) ? api.show(slug, open) : null));
+  const from = $derived.by(() => {
+    if (!open) return undefined;
+    const n = b?.nodes.get(open);
+    if (n) return n;
+    const s = openShown.data;
+    return s?.id === open ? { id: s.id, release: s.release, kind: kindOfType(s.type) } : undefined;
+  });
 
   provide({
     get slug() {
@@ -117,6 +132,9 @@
     },
     get levels() {
       return levels;
+    },
+    get keys() {
+      return keys;
     },
     item(id: string) {
       const q = new URLSearchParams(at.params);
@@ -197,7 +215,7 @@
     {/key}
   </div>
 
-  <NewItem bind:open={creating} from={open ? b?.nodes.get(open) : undefined} />
+  <NewItem bind:open={creating} {from} />
 
   {#if open && tab !== 'work'}
     <div class="scrim" role="presentation" onclick={closeItem}></div>

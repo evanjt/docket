@@ -55,6 +55,12 @@ It rewrites the work branch from the lines, one commit per proposal, and refuses
 a line count that does not match. Run `docket squash` again: it offers nothing
 more to publish.
 
+A submodule's commits describe its own changes, not the parent's. `docket squash`
+lists each submodule's proposed commits under `[path]`, with the commits each
+holds. Write its lines from those commits, after the parent's lines, under a line
+`[path]`, oldest first, one per commit listed. A submodule with no section takes
+the parent's lines; a section whose count differs is refused.
+
 ## 5. Never push
 
 End with the push lines it prints, which the push ask carries, for the owner to

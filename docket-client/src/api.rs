@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 
 use docket_core::api::{
     Common, FactRequest, FactSet, Facts, LeadRequest, LeadState, MachineRequest, Machines,
-    ProjectRenameRequest, ProjectRenamed, PublicationRequest, Publications,
+    ProjectRenameRequest, ProjectRenamed, PublicationRequest, Publications, Summary,
 };
 use docket_core::assignment::Held;
 use docket_core::metrics::ReleaseRow;
@@ -177,19 +177,31 @@ pub struct Event {
 }
 
 impl Event {
+    /// The projects a `change` names, or `None` when it names none or its data cannot be read:
+    /// then it may be any project's.
+    #[must_use]
+    pub fn named(&self) -> Option<Vec<String>> {
+        let data = serde_json::from_str::<serde_json::Value>(&self.data).ok()?;
+        let projects = data.get("projects")?.as_array()?;
+        if projects.is_empty() {
+            return None;
+        }
+        Some(
+            projects
+                .iter()
+                .filter_map(|p| p.as_str().map(str::to_string))
+                .collect(),
+        )
+    }
+
     /// Whether a `change` is news to the project `shown`. A change naming other projects is not;
     /// one naming none, or whose data cannot be read, may be any project's, and no `shown` is a
     /// page of no single project.
     #[must_use]
     pub fn concerns(&self, shown: Option<&str>) -> bool {
         let Some(shown) = shown else { return true };
-        let Ok(data) = serde_json::from_str::<serde_json::Value>(&self.data) else {
-            return true;
-        };
-        match data.get("projects").and_then(|p| p.as_array()) {
-            Some(projects) if !projects.is_empty() => projects.iter().any(|p| p == shown),
-            _ => true,
-        }
+        self.named()
+            .is_none_or(|projects| projects.iter().any(|p| p == shown))
     }
 }
 
@@ -299,12 +311,53 @@ impl Api {
         self.get("/metrics", &query)
     }
 
+    /// `/metrics?scope=cadence`: the project's series by `step` over `days` days.
+    ///
+    /// # Errors
+    /// As `get`.
+    pub fn cadence(
+        &self,
+        slug: &str,
+        step: docket_core::metrics::Step,
+        days: u32,
+    ) -> Result<docket_core::metrics::Cadence> {
+        let mut query = of(slug).clone();
+        query.push(("scope", "cadence".to_string()));
+        query.push(("step", step.word().to_string()));
+        query.push(("days", days.to_string()));
+        self.get("/metrics", &query)
+    }
+
     /// `/check`: the integrity problems of a project, each an object with its `kind`.
     ///
     /// # Errors
     /// As `get`.
     pub fn check(&self, slug: &str) -> Result<Vec<Value>> {
         self.get("/check", &of(slug))
+    }
+
+    /// `/summary`: the plan counts, the plans under way, the plans due for audit and the problems.
+    ///
+    /// # Errors
+    /// As `get`.
+    pub fn summary(&self, slug: &str) -> Result<Summary> {
+        self.get("/summary", &of(slug))
+    }
+
+    /// The items of one project with these rids, in pages of at most `PAGE` rids.
+    ///
+    /// # Errors
+    /// As `get`.
+    pub fn items_of(&self, slug: &str, rids: &[i64]) -> Result<Vec<ItemRow>> {
+        let mut out = Vec::new();
+        for chunk in rids.chunks(PAGE) {
+            out.extend(self.all::<ItemRow>(
+                "/items",
+                &json!({ "project": slug, "rid": chunk }),
+                "[\"rid\",\"ASC\"]",
+            )?);
+        }
+        Ok(out)
     }
 
     /// `/next`, under an item when one is named.

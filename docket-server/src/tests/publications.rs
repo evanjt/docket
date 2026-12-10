@@ -193,3 +193,31 @@ async fn test_a_publication_replaces_only_onto_its_own_commit() {
     let (status, out) = send(&app, Method::POST, "/do/publication", Some(body)).await;
     assert_eq!(status, StatusCode::CONFLICT, "{out}");
 }
+
+#[tokio::test]
+async fn test_uncovered_lists_closed_plans_no_publication_covers_with_their_resolutions() {
+    let (_db, app) = scratch().await;
+    let uri = format!("/publications?project={SLUG}&uncovered=true");
+    let (_, out) = send(&app, Method::GET, &uri, None).await;
+    let ids: Vec<&str> = out["uncovered"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, ["A1", "A2"]);
+
+    record(&app, &"a".repeat(40), &["A1"]).await;
+    let (_, out) = send(&app, Method::GET, &uri, None).await;
+    assert_eq!(out["uncovered"].as_array().unwrap().len(), 1);
+    assert_eq!(out["uncovered"][0]["id"], "A2");
+
+    let (_, plain) = send(
+        &app,
+        Method::GET,
+        &format!("/publications?project={SLUG}"),
+        None,
+    )
+    .await;
+    assert!(plain.get("uncovered").is_none());
+}

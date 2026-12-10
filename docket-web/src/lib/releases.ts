@@ -95,6 +95,7 @@ const PHRASES: Record<string, [string, string]> = {
   held_gate: ['hold on closed work', 'holds on closed work'],
   stale_wait: ['stale wait', 'stale waits'],
   no_body: ['item with no body', 'items with no body'],
+  one_way_link: ['one-way related link', 'one-way related links'],
 };
 
 /** One count of the check: its kind, the line `docket_core::check::phrase` words it as, and the Work list of its items. */

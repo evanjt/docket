@@ -2,18 +2,21 @@
   import { inversionsOf, releaseRow } from '../lib/releases';
   import { api } from '../lib/api';
   import { project } from '../lib/context';
-  import { tally } from '../lib/flow';
+  import { bar, knownId, tally } from '../lib/flow';
   import { resource } from '../lib/live.svelte';
   import { render } from '../lib/markdown';
   import { ITEM_KEYS, kindOfType } from '../lib/newitem';
   import { href } from '../lib/route';
   import { ago, stamp } from '../lib/time';
-  import type { Kind } from '../lib/types';
+  import type { Kind, Row } from '../lib/types';
   import Actions from './Actions.svelte';
   import Bar from './Bar.svelte';
   import Word from './Word.svelte';
 
   let { id, onclose }: { id: string; onclose?: () => void } = $props();
+
+  /** An item tied to this one: its word and title once read. */
+  type Tie = { id: string; word?: string; title?: string };
 
   const ctx = project();
   const shown = resource(() => api.show(ctx.slug, id));
@@ -25,16 +28,19 @@
   const node = $derived(ctx.board?.nodes.get(id));
   const kind = $derived<Kind>(node?.kind ?? kindOfType(item?.type));
   const meaning = $derived(ITEM_KEYS.find((t) => t.type === item?.type)?.meaning);
-  const links = $derived({ known: (x: string) => !!ctx.board?.nodes.has(x), item: (x: string) => ctx.item(x) });
+  const links = $derived({ known: (x: string) => knownId(x, ctx.board, ctx.keys), item: (x: string) => ctx.item(x) });
   const body = $derived(item ? render(item.body, links) : '');
-  const parents = $derived(ctx.board?.parents.get(id) ?? []);
-  const children = $derived(ctx.board?.children.get(id) ?? []);
-  const origins = $derived(ctx.board?.origins.get(id) ?? []);
-  const spawned = $derived(ctx.board?.spawned.get(id) ?? []);
-  const related = $derived(ctx.board?.related.get(id) ?? item?.related ?? []);
-  const cites = $derived((item?.cites ?? []).filter((c) => c.path));
-  const t = $derived(ctx.board ? tally(ctx.board, id) : null);
   const dep = $derived(item ? deps.data : undefined);
+  /** The items tied one way: the rows `/deps` reads, closed ones too; the board's open ones until it answers. */
+  const tied = (rows: Row[] | undefined, ids: string[] | undefined): Tie[] =>
+    rows ?? (ids ?? []).map((other) => ctx.board?.nodes.get(other) ?? { id: other });
+  const parents = $derived(tied(dep?.parent, ctx.board?.parents.get(id)));
+  const children = $derived(tied(dep?.children, ctx.board?.children.get(id)));
+  const origins = $derived(tied(dep?.origin, ctx.board?.origins.get(id)));
+  const spawned = $derived(tied(dep?.spawned, ctx.board?.spawned.get(id)));
+  const related = $derived(tied(dep?.related, ctx.board?.related.get(id) ?? item?.related));
+  const cites = $derived((item?.cites ?? []).filter((c) => c.path));
+  const t = $derived(ctx.board && node ? tally(ctx.board, id) : item?.progress ? bar(item.progress) : null);
   const holds = $derived(dep?.holds ?? []);
   const groupMates = $derived(dep?.group ?? []);
   const mentions = $derived(dep?.mentions ?? []);
@@ -118,11 +124,11 @@
       <section>
         <h3>Ties</h3>
         <ul class="ties">
-          {#each parents as p (p)}{@render tie(p, 'its plan')}{/each}
-          {#each origins as o (o)}{@render tie(o, 'spawned it')}{/each}
-          {#each related as r (r)}{@render tie(r, 'related')}{/each}
-          {#each children as c (c)}{@render tie(c, 'under it')}{/each}
-          {#each spawned as c (c)}{@render tie(c, 'it spawned')}{/each}
+          {#each parents as p (p.id)}{@render tie(p, 'its plan')}{/each}
+          {#each origins as o (o.id)}{@render tie(o, 'spawned it')}{/each}
+          {#each related as r (r.id)}{@render tie(r, 'related')}{/each}
+          {#each children as c (c.id)}{@render tie(c, 'under it')}{/each}
+          {#each spawned as c (c.id)}{@render tie(c, 'it spawned')}{/each}
         </ul>
       </section>
     {/if}
@@ -196,12 +202,11 @@
   </li>
 {/snippet}
 
-{#snippet tie(other: string, how: string)}
-  {@const n = ctx.board?.nodes.get(other)}
+{#snippet tie(n: Tie, how: string)}
   <li>
     <span class="how faint">{how}</span>
-    <a class="id" href={ctx.item(other)}>{other}</a>
-    {#if n}<Word word={n.word} plain /><span class="title">{n.title}</span>{/if}
+    <a class="id" href={ctx.item(n.id)}>{n.id}</a>
+    {#if n.word !== undefined}<Word word={n.word} plain /><span class="title">{n.title}</span>{/if}
   </li>
 {/snippet}
 

@@ -2,11 +2,11 @@
 
 use std::collections::{HashMap, HashSet};
 
-use sea_orm::{ConnectionTrait, DbErr, FromQueryResult};
+use sea_orm::{ConnectionTrait, DbErr};
 use serde_json::{Map, Value};
 
 use crate::entities::{item, project};
-use crate::reads::public::{Members, member_counts, public, sql};
+use crate::reads::public::{Members, Shaped, member_counts, public_many, sql};
 use crate::verbs::Failure;
 use docket_core::word::kind_of_type;
 
@@ -26,7 +26,7 @@ pub async fn rows_with<C: ConnectionTrait>(
     let rows = db.query_all_raw(sql(text, values)).await?;
     let mut out = Vec::with_capacity(rows.len());
     for row in rows {
-        let model = item::Model::from_query_result(&row, "")?;
+        let model = crate::store::item_model(&row)?;
         let mut extra = Map::new();
         for name in extras {
             extra.insert((*name).to_string(), column(&row, name));
@@ -84,11 +84,21 @@ pub async fn shaped<C: ConnectionTrait>(
             counts.extend(member_counts(db, &row.project).await?);
         }
     }
-    let mut out = Vec::with_capacity(rows.len());
-    for (row, extra) in rows {
-        let open = counts.get(&row.rid).copied().unwrap_or_default();
-        let kind = kind_of_type(&row.item_type);
-        let mut d = public(db, kind, row, open, None).await?;
+    let (shaped, extras): (Vec<_>, Vec<_>) = rows
+        .into_iter()
+        .map(|(row, extra)| {
+            let shaped = Shaped {
+                kind: kind_of_type(&row.item_type),
+                members: counts.get(&row.rid).copied().unwrap_or_default(),
+                row,
+                tier: None,
+            };
+            (shaped, extra)
+        })
+        .unzip();
+    let views = public_many(db, shaped).await?;
+    let mut out = Vec::with_capacity(views.len());
+    for (mut d, extra) in views.into_iter().zip(extras) {
         d.extend(extra);
         out.push(Value::Object(d));
     }

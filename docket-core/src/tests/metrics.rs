@@ -110,6 +110,49 @@ fn test_time_spent_splits_agent_person_owner_and_blocked() {
     );
 }
 
+#[test]
+fn test_time_spent_blocked_reads_each_claims_next_attempt_on_its_own_item() {
+    let blocked = |item: &str, start, end| {
+        let mut s = span(item, Kind::Claim, Some("claude"), start, Some(end));
+        s.outcome = Some(Outcome::Blocked);
+        s
+    };
+    let mut none_after = blocked("T2", 0, 100);
+    none_after.settled = Some(700);
+    let spans = [
+        blocked("T1", 0, 100),
+        span("T1", Kind::Claim, Some("claude"), 400, Some(450)),
+        span("T1", Kind::Claim, Some("claude"), 900, Some(950)),
+        none_after,
+        span("T3", Kind::Claim, Some("claude"), 150, Some(160)),
+        blocked("T4", 0, 100),
+    ];
+    // T1 waits 300 to its next start; T2 waits to its close; T4 to now, unaffected by other items.
+    assert_eq!(time_spent(&spans, 1000).blocked, 300 + 600 + 900);
+}
+
+#[test]
+fn test_time_spent_finishes_in_a_second_for_many_blocked_claims() {
+    let spans: Vec<Span> = (0..20_000)
+        .map(|i| {
+            let mut s = span(
+                &format!("T{}", i % 40),
+                Kind::Claim,
+                Some("claude"),
+                i * 10,
+                Some(i * 10 + 5),
+            );
+            if i % 2 == 0 {
+                s.outcome = Some(Outcome::Blocked);
+            }
+            s
+        })
+        .collect();
+    let began = std::time::Instant::now();
+    let _ = time_spent(&spans, 1_000_000);
+    assert!(began.elapsed() < std::time::Duration::from_secs(1));
+}
+
 fn run(item: &str, runner: Option<&str>, secs: i64, tokens: (i64, i64), cost: Option<f64>) -> Span {
     let mut s = span(item, Kind::Claim, runner, 0, Some(secs));
     s.tokens_in = Some(tokens.0);
@@ -494,4 +537,168 @@ fn test_an_item_settles_at_its_last_close_or_its_update_and_never_while_open() {
     assert_eq!(dates.settled(7, false, day(20)), Some(day(12)));
     assert_eq!(dates.settled(9, false, day(20)), Some(day(20)));
     assert_eq!(dates.settled(7, true, day(20)), None);
+}
+
+fn stretch(
+    start: i64,
+    end: Option<i64>,
+    outcome: Option<Outcome>,
+    machine: Option<&str>,
+) -> Stretch {
+    Stretch {
+        machine: machine.map(str::to_string),
+        start,
+        end,
+        outcome,
+    }
+}
+
+fn cadence_records() -> Records {
+    const H: i64 = 3600;
+    // The bucket grid ends with the hour of NOW (100 days and 100 seconds in).
+    let top = 100 * DAY;
+    Records {
+        lives: vec![
+            Life {
+                opened: top - 50 * DAY,
+                settled: None,
+            },
+            Life {
+                opened: top - 3 * H + 10,
+                settled: Some(top - H + 5),
+            },
+            Life {
+                opened: top + 20,
+                settled: None,
+            },
+        ],
+        closes: vec![top - H + 5, top - 2 * DAY + 1],
+        drops: vec![top + 50],
+        claims: vec![
+            stretch(
+                top - 3 * H + 100,
+                Some(top - H + 100),
+                Some(Outcome::Landed),
+                None,
+            ),
+            stretch(
+                top - 2 * H,
+                Some(top - 2 * H + 600),
+                Some(Outcome::Gate),
+                None,
+            ),
+            stretch(top - H, Some(top - H + 60), Some(Outcome::Conflict), None),
+            stretch(top - H + 10, None, None, None),
+        ],
+        jobs: vec![
+            stretch(top - 2 * H + 5, Some(top - H + 5), None, Some("alpha")),
+            stretch(top - 10, None, None, Some("beta")),
+        ],
+        gates: vec![
+            (top - 2 * H + 30, top - 2 * H + 90),
+            (top - 2 * H + 40, top - 2 * H + 400),
+        ],
+        waits: Vec::new(),
+    }
+}
+
+#[test]
+fn test_cadence_waiting_and_ready_follow_dependencies_over_three_days() {
+    let day = |n: i64| (NOW.div_euclid(DAY) - 2 + n) * DAY;
+    let records = Records {
+        lives: vec![
+            Life {
+                opened: day(0) + 10,
+                settled: None,
+            },
+            Life {
+                opened: day(0) + 20,
+                settled: Some(day(1) + 500),
+            },
+            Life {
+                opened: day(0) + 30,
+                settled: None,
+            },
+        ],
+        claims: vec![stretch(day(1) + 100, None, None, None)],
+        waits: vec![Wait {
+            from: day(0) + 100,
+            until: Some(day(1) + 500),
+        }],
+        ..Records::default()
+    };
+    let c = cadence(&records, NOW, Step::Day, 3);
+    assert_eq!(c.open, vec![3, 2, 2]);
+    assert_eq!(c.claimed, vec![0, 1, 1]);
+    assert_eq!(c.waiting, vec![1, 0, 0]);
+    assert_eq!(c.ready, vec![2, 1, 1]);
+}
+
+#[test]
+fn test_cadence_ready_is_floored_at_zero() {
+    let records = Records {
+        lives: vec![Life {
+            opened: 0,
+            settled: None,
+        }],
+        claims: vec![
+            stretch(NOW - 10, None, None, None),
+            stretch(NOW - 5, None, None, None),
+        ],
+        waits: vec![Wait {
+            from: NOW - 20,
+            until: None,
+        }],
+        ..Records::default()
+    };
+    let c = cadence(&records, NOW, Step::Hour, 1);
+    assert_eq!(c.waiting, vec![1]);
+    assert_eq!(c.ready, vec![0]);
+}
+
+#[test]
+fn test_cadence_by_hour_counts_depths_and_medians_per_bucket() {
+    let c = cadence(&cadence_records(), NOW, Step::Hour, 4);
+    assert_eq!(c.start, 100 * DAY - 3 * 3600);
+    assert_eq!(c.step, "hour");
+    assert_eq!(c.opened, vec![1, 0, 0, 1]);
+    assert_eq!(c.closed, vec![0, 0, 1, 0]);
+    assert_eq!(c.dropped, vec![0, 0, 0, 1]);
+    assert_eq!(c.open, vec![2, 2, 1, 2]);
+    assert_eq!(c.claimed, vec![1, 2, 3, 1]);
+    assert_eq!(c.running, vec![0, 1, 2, 1]);
+    assert_eq!(c.running_by_machine["alpha"], vec![0, 1, 1, 0]);
+    assert_eq!(c.running_by_machine["beta"], vec![0, 0, 1, 1]);
+    assert_eq!(c.landed, vec![0, 0, 1, 0]);
+    assert_eq!(c.sent_back, vec![0, 1, 0, 0]);
+    assert_eq!(c.failed, vec![0, 0, 1, 0]);
+    assert_eq!(c.claim_close_p50, vec![0, 0, 7200, 0]);
+    assert_eq!(c.claim_close_p90, c.claim_close_p50);
+    assert_eq!(c.gate_p50, vec![0, 60, 0, 0]);
+}
+
+#[test]
+fn test_cadence_by_day_counts_a_claim_across_days_and_reads_empty_days_as_zero() {
+    let c = cadence(&cadence_records(), NOW, Step::Day, 3);
+    assert_eq!(c.closed, vec![1, 1, 0]);
+    assert_eq!(c.opened, vec![0, 1, 1]);
+    assert_eq!(c.open, vec![1, 1, 2]);
+    assert_eq!(c.claimed, vec![0, 4, 1]);
+    assert_eq!(c.landed, vec![0, 1, 0]);
+    assert_eq!(c.claim_close_p50, vec![0, 7200, 0]);
+}
+
+#[test]
+fn test_cadence_percentiles_take_the_rank_and_buckets_are_bounded() {
+    let mut v: Vec<i64> = (1..=10).collect();
+    assert_eq!(percentile(&mut v, 50), 5);
+    assert_eq!(percentile(&mut v, 90), 9);
+    assert_eq!(percentile(&mut [], 50), 0);
+    assert_eq!(
+        cadence(&Records::default(), NOW, Step::Hour, 99_999)
+            .closed
+            .len(),
+        744
+    );
+    assert_eq!(Step::parse("week"), None);
 }

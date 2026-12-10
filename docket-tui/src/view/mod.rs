@@ -1,6 +1,7 @@
 //! Drawing: the crumbs on top, the page, the keys or a message at the foot.
 
 pub mod browser;
+pub mod cadence;
 pub mod help;
 pub mod home;
 pub mod item;
@@ -58,21 +59,20 @@ fn build<S: Source>(app: &App<S>) -> Doc {
     let board = app.page.slug().and_then(|s| app.boards.get(s));
     match &app.page {
         Page::Home(h) => home::doc(&h.rows, full),
-        Page::Project(p) => board.map_or_else(Doc::default, |b| {
-            project::doc(b, p.data.as_ref(), full, p.all_moves)
-        }),
+        Page::Project(p) => project::doc(p.data.as_ref(), full, p.all_moves),
         Page::Browser(b) => b.detail.as_ref().map_or_else(Doc::default, |d| {
             item::doc(board, d, side, crate::load::now())
         }),
         Page::Queue(q) => item::queue_doc(board, q, full),
         Page::Plans(p) => plans::doc(board, p, side),
-        Page::Settings(s) => board.map_or_else(Doc::default, |b| {
+        Page::Settings(s) => board.map_or_else(project::reading, |b| {
             settings::doc(
                 &b.project,
                 full,
                 &settings::Editing::of(s, app.prompt.as_ref()),
             )
         }),
+        Page::Cadence(c) => cadence::doc(c, full),
         Page::Help(_) => help::doc(),
     }
 }
@@ -203,7 +203,7 @@ fn keys(page: &Page) -> &'static str {
     match page {
         Page::Home(_) => "j/k move   Enter open a project   ? what everything means   q quit",
         Page::Project(_) => {
-            "Tab/j/k move   Enter open   m all moves   / search   o yours   t plans   S settings   : verb   ? help   q quit"
+            "Tab/j/k move   Enter open   m all moves   / search   o yours   t plans   p cadence   S settings   : verb   ? help   q quit"
         }
         Page::Browser(_) => {
             "j/k row   Enter open   x mark   a answer   r reply   ! priority   c rate   L link   : verb   ? help"
@@ -217,6 +217,7 @@ fn keys(page: &Page) -> &'static str {
         Page::Settings(_) => {
             "Tab/j/k fact   Enter edit it   : verb   PgUp/PgDn scroll   Esc back   q quit"
         }
+        Page::Cadence(_) => "y 90 days or a year   PgUp/PgDn scroll   Esc back   q quit",
         Page::Help(_) => "PgUp/PgDn scroll   Esc back   g home   q quit",
     }
 }

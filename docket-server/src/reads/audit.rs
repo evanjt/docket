@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, HashMap};
 
 use axum::Json;
 use axum::extract::{Query, State};
-use sea_orm::DatabaseConnection;
+use sea_orm::{DatabaseConnection, FromQueryResult};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
@@ -12,12 +12,12 @@ use docket_core::assignment::Held;
 use docket_core::label;
 use docket_core::member::{Tie, descendants};
 use docket_core::stall::Wait;
-use docket_core::text::{principle_refs, principles};
+use docket_core::text::principles;
 use docket_core::touch::declared_files;
 use docket_core::word::Kind;
 
 use crate::entities::item;
-use crate::reads::public::{Members, member_counts, word_of};
+use crate::reads::public::{Members, member_counts, sql, word_of};
 use crate::reads::rows::{marks, project_model, rows};
 use crate::store;
 use crate::verbs::Failure;
@@ -174,15 +174,24 @@ async fn under(
     let ties = ties(db, slug).await?;
     let mut rids: Vec<i64> = descendants(&ties, t.rid).into_iter().collect();
     rids.sort_unstable();
-    let mut found = Vec::new();
-    for rid in rids {
-        found.extend(rows(db, "SELECT * FROM items WHERE rid=?", vec![rid.into()]).await?);
-    }
+    let found = rows(
+        db,
+        "SELECT * FROM items WHERE rid = ANY(?) ORDER BY rid",
+        vec![rids.into()],
+    )
+    .await?;
     if kind == Kind::Package {
         breakdown.insert("progress".into(), json!(package_progress(db, t.rid).await?));
         breakdown.insert("touches".into(), json!(declared_files(&t.body)));
     }
     Ok(found)
+}
+
+#[derive(FromQueryResult)]
+struct Cited {
+    id: String,
+    state: String,
+    to_line: i64,
 }
 
 /// The target itself, its principles and what cites each and its area.
@@ -201,18 +210,19 @@ async fn about_target(
         .map(|m| listed_row(m, t.held.as_ref(), waiting.get(&m.rid), members)["word"].clone())
         .unwrap_or_default();
     let mut served: Map<String, Value> = Map::new();
-    let citing = rows(
-        db,
-        "SELECT * FROM items WHERE project=? AND body ILIKE ? ESCAPE '' ORDER BY state, rid",
-        vec![slug.into(), format!("%{}#%", t.id).into()],
-    )
+    let citing = Cited::find_by_statement(sql(
+        "SELECT i.id, i.state, l.to_line FROM links l JOIN items i ON i.rid=l.rid \
+         WHERE l.kind='cites_principle' AND l.to_rid=? ORDER BY i.state, i.rid, l.to_line",
+        vec![t.rid.into()],
+    ))
+    .all(db)
     .await?;
-    for r in &citing {
-        for n in principle_refs(&r.body, &t.id) {
-            let entry = served.entry(n.to_string()).or_insert_with(|| json!([]));
-            if let Value::Array(list) = entry {
-                list.push(json!({ "id": r.id, "state": r.state }));
-            }
+    for c in &citing {
+        let entry = served
+            .entry(c.to_line.to_string())
+            .or_insert_with(|| json!([]));
+        if let Value::Array(list) = entry {
+            list.push(json!({ "id": c.id, "state": c.state }));
         }
     }
     let listed = areas::listed(db, slug).await?;

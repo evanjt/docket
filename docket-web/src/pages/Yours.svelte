@@ -1,6 +1,7 @@
 <script lang="ts">
   import { api } from '../lib/api';
   import { project } from '../lib/context';
+  import { knownId } from '../lib/flow';
   import { resource } from '../lib/live.svelte';
   import { render } from '../lib/markdown';
   import { act, session } from '../lib/session.svelte';
@@ -23,7 +24,7 @@
   let expanded = $state(new Set<string>());
 
   const isQuestion = (r: Row) => r.type === 'question';
-  const links = $derived({ known: (x: string) => !!ctx.board?.nodes.has(x), item: (x: string) => ctx.item(x) });
+  const links = $derived({ known: (x: string) => knownId(x, ctx.board, ctx.keys), item: (x: string) => ctx.item(x) });
 
   async function send(r: Row) {
     const text = (drafts[r.id] ?? '').trim();

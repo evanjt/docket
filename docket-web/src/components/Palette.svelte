@@ -1,6 +1,7 @@
 <script lang="ts">
   import { here, panel } from '../lib/here.svelte';
-  import { findItems, score } from '../lib/palette';
+  import { api } from '../lib/api';
+  import { boardItems, findItems, score, type Found } from '../lib/palette';
   import { TABS, href } from '../lib/route';
   import { at, go } from '../lib/router.svelte';
   import { session } from '../lib/session.svelte';
@@ -20,6 +21,29 @@
   let typed = $state('');
   let at_ = $state(0);
   let input: HTMLInputElement | undefined = $state();
+  /** The items answering what was typed: the board's at once, the server's search after a pause when the board misses. */
+  let found = $state<Found[]>([]);
+
+  $effect(() => {
+    const t = typed;
+    const slug = here.slug;
+    const b = here.board;
+    if (!slug || !b) {
+      found = [];
+      return;
+    }
+    found = boardItems(t, b.nodes.values(), 7);
+    let current = true;
+    const timer = setTimeout(() => {
+      void findItems(t, b.nodes.values(), 7, (q, n) => api.search(slug, q, n).run()).then((f) => {
+        if (current) found = f;
+      });
+    }, 200);
+    return () => {
+      current = false;
+      clearTimeout(timer);
+    };
+  });
 
   const itemHref = (slug: string, id: string) => {
     const tab = at.path.startsWith(href(slug)) ? undefined : 'work';
@@ -41,8 +65,8 @@
         }
       }
     }
-    if (slug && here.board) {
-      for (const n of findItems(t, here.board.nodes.values(), 7)) {
+    if (slug) {
+      for (const n of found) {
         out.push({ key: `i:${n.id}`, label: n.title, id: n.id, word: n.word, run: () => go(itemHref(slug, n.id)) });
       }
     }

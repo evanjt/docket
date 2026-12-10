@@ -3,8 +3,7 @@ use std::collections::HashMap;
 use axum::Json;
 use axum::http::StatusCode;
 use sea_orm::{
-    ColumnTrait, ConnectionTrait, DatabaseConnection, DbErr, EntityTrait, FromQueryResult,
-    QueryFilter, Statement,
+    ConnectionTrait, DatabaseConnection, DbErr, EntityTrait, FromQueryResult, Statement,
 };
 use serde_json::{Map, Value, json};
 
@@ -14,13 +13,21 @@ use docket_core::stall::Wait;
 use docket_core::word::{ItemType, Kind, PRIORITIES, Standing, kind_of_type};
 
 use crate::entities::{item, project};
-use crate::store::held_of;
-use crate::verbs::graph::wait_of;
+use crate::store::ITEMS_WITH_BODY;
 
 pub type Failure = (StatusCode, Json<Value>);
 
 pub fn failure(status: StatusCode, message: &str) -> Failure {
     (status, Json(json!({ "error": message })))
+}
+
+/// The query a request to another route would carry, for calling its handler in-process.
+pub fn asked<T: serde::de::DeserializeOwned>(
+    query: &serde_json::Value,
+) -> Result<axum::extract::Query<T>, Failure> {
+    serde_json::from_value(query.clone())
+        .map(axum::extract::Query)
+        .map_err(|e| failure(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))
 }
 
 pub fn internal(e: &DbErr) -> Failure {
@@ -73,17 +80,20 @@ pub async fn item_of(
             &format!("{id:?} is not an id: a key of one to three capitals and a number, like B14"),
         ));
     }
-    item::Entity::find()
-        .filter(item::Column::Project.eq(slug))
-        .filter(item::Column::Id.eq(&id))
-        .one(db)
-        .await
-        .map_err(|e| internal(&e))?
-        .ok_or_else(|| failure(StatusCode::NOT_FOUND, &format!("no item {id} in {slug}")))
+    let (key, num) = docket_core::text::split_id(&id)
+        .map_err(|_| failure(StatusCode::BAD_REQUEST, &format!("{id:?} is not an id")))?;
+    db.query_one_raw(sql(
+        &format!("SELECT * FROM {ITEMS_WITH_BODY} items WHERE project=? AND key=? AND num=?"),
+        vec![slug.into(), key.into(), num.into()],
+    ))
+    .await
+    .and_then(|row| row.as_ref().map(crate::store::item_model).transpose())
+    .map_err(|e| internal(&e))?
+    .ok_or_else(|| failure(StatusCode::NOT_FOUND, &format!("no item {id} in {slug}")))
 }
 
 pub async fn id_of<C: ConnectionTrait>(db: &C, rid: i64) -> Result<Option<String>, DbErr> {
-    Ok(item::Entity::find_by_id(rid).one(db).await?.map(|i| i.id))
+    crate::store::id_of(db, rid).await
 }
 
 pub use docket_core::member::Members;
@@ -152,6 +162,27 @@ pub fn word_of(
         .word()
 }
 
+/// One row to print: what `public` needs beside the stored row.
+pub struct Shaped {
+    pub kind: Kind,
+    pub row: item::Model,
+    pub members: Members,
+    pub tier: Option<usize>,
+}
+
+impl Shaped {
+    /// A row with the priority it carries, its kind read from its type.
+    #[must_use]
+    pub fn of(row: item::Model, members: Members) -> Self {
+        Self {
+            kind: kind_of_type(&row.item_type),
+            row,
+            members,
+            tier: None,
+        }
+    }
+}
+
 /// A row as `--json` prints it: ids instead of rids, with its word, priority, labels and the group
 /// they name. A plan's word reads its `members`; `tier` overrides the item's own priority.
 pub async fn public<C: ConnectionTrait>(
@@ -161,55 +192,194 @@ pub async fn public<C: ConnectionTrait>(
     members: Members,
     tier: Option<usize>,
 ) -> Result<Map<String, Value>, DbErr> {
-    let superseded_by = match row.superseded_by {
-        Some(rid) => id_of(db, rid).await?,
-        None => None,
+    let one = Shaped {
+        kind,
+        row,
+        members,
+        tier,
     };
-    let release: Option<String> = match row.release_id {
-        Some(id) => {
-            crate::store::scalar(db, "SELECT name FROM releases WHERE id=?", vec![id.into()])
-                .await?
-        }
-        None => None,
-    };
-    let area = crate::verbs::areas::name_of(db, Some(row.area_id)).await?;
-    let wait = wait_of(db, row.rid).await?;
-    let held = held_of(db, row.rid).await?;
-    let mut out = Map::new();
-    out.insert(
-        "word".into(),
-        json!(word_of(
-            &row.state,
-            held.as_ref(),
-            wait.is_some(),
-            kind,
-            members
-        )),
-    );
-    out.insert("release".into(), json!(release));
-    out.insert("area".into(), json!(area));
-    let labels: Vec<String> = crate::verbs::labels::carried(db, row.rid)
-        .await?
-        .into_iter()
-        .map(|l| l.name)
-        .collect();
-    out.insert("group".into(), json!(docket_core::label::group_of(&labels)));
-    let repos = crate::verbs::labels::repos(db, row.rid).await?;
-    out.insert("repo".into(), json!(repos.first()));
-    out.insert("repos".into(), json!(repos));
-    out.insert("labels".into(), json!(labels));
-    out.insert(
-        "priority".into(),
-        json!(tier.map_or(row.priority.as_str(), |t| PRIORITIES[t])),
-    );
-    out.insert("superseded_by".into(), json!(superseded_by));
-    let fields = HeldFields::of(&row.state, held.as_ref());
-    if let Value::Object(stored) =
-        serde_json::to_value(StoredFields::of(row, fields, wait.as_ref())).unwrap_or_default()
-    {
-        out.extend(stored);
+    Ok(public_many(db, vec![one]).await?.pop().unwrap_or_default())
+}
+
+/// What a batch of rows needs from the database, each fact read once for all of them.
+struct Facts {
+    /// The id of each item a row names by rid: what supersedes it, and the plan it is under.
+    ids: HashMap<i64, String>,
+    releases: HashMap<i64, String>,
+    areas: HashMap<i64, String>,
+    waits: std::collections::BTreeMap<i64, Wait>,
+    held: HashMap<i64, Held>,
+    /// Each row's own label names, then those of each plan above it, nearest first, each once.
+    labels: HashMap<i64, Vec<String>>,
+    /// The repositories each row changes: the nearest set a repo label names, walking up.
+    repos: HashMap<i64, Vec<String>>,
+}
+
+async fn names<C: ConnectionTrait>(
+    db: &C,
+    text: &str,
+    ids: Vec<i64>,
+) -> Result<HashMap<i64, String>, DbErr> {
+    let mut out = HashMap::new();
+    for r in db.query_all_raw(sql(text, vec![ids.into()])).await? {
+        out.insert(r.try_get_by_index(0)?, r.try_get_by_index(1)?);
     }
     Ok(out)
+}
+
+async fn facts<C: ConnectionTrait>(db: &C, rows: &[Shaped]) -> Result<Facts, DbErr> {
+    let rids: Vec<i64> = rows.iter().map(|s| s.row.rid).collect();
+    let mut named: Vec<i64> = rows
+        .iter()
+        .flat_map(|s| [s.row.superseded_by, s.row.parent_rid])
+        .flatten()
+        .collect();
+    let mut releases: Vec<i64> = rows.iter().filter_map(|s| s.row.release_id).collect();
+    let mut areas: Vec<i64> = rows.iter().map(|s| s.row.area_id).collect();
+    for ids in [&mut named, &mut releases, &mut areas] {
+        ids.sort_unstable();
+        ids.dedup();
+    }
+    let ids = names(db, "SELECT rid, id FROM items WHERE rid = ANY(?)", named).await?;
+    let releases = names(
+        db,
+        "SELECT id, name FROM releases WHERE id = ANY(?)",
+        releases,
+    )
+    .await?;
+    let areas = names(db, "SELECT id, name FROM areas WHERE id = ANY(?)", areas).await?;
+    let waits =
+        crate::verbs::graph::waits_where(db, "d.rid = ANY(?)", vec![rids.clone().into()]).await?;
+    let held = crate::store::held(db, &rids).await?;
+    let mut chains: HashMap<i64, Vec<i64>> = HashMap::new();
+    for r in db
+        .query_all_raw(sql(
+            "WITH RECURSIVE up(start, rid, parent, depth) AS ( \
+               SELECT rid, rid, parent_rid, 0 FROM items WHERE rid = ANY(?) \
+               UNION ALL SELECT up.start, p.rid, p.parent_rid, up.depth + 1 FROM up \
+                 JOIN items p ON p.rid=up.parent WHERE up.depth < 1000) \
+             SELECT start, rid FROM up ORDER BY start, depth",
+            vec![rids.into()],
+        ))
+        .await?
+    {
+        let chain = chains.entry(r.try_get_by_index(0)?).or_default();
+        let at: i64 = r.try_get_by_index(1)?;
+        if !chain.contains(&at) {
+            chain.push(at);
+        }
+    }
+    let mut above: Vec<i64> = chains.values().flatten().copied().collect();
+    above.sort_unstable();
+    above.dedup();
+    let mut own: HashMap<i64, Vec<String>> = HashMap::new();
+    if !above.is_empty() {
+        for r in db
+            .query_all_raw(sql(
+                "SELECT il.rid, l.name FROM item_labels il JOIN labels l ON l.id=il.label_id \
+                 WHERE il.rid = ANY(?) ORDER BY l.name",
+                vec![above.into()],
+            ))
+            .await?
+        {
+            own.entry(r.try_get_by_index(0)?)
+                .or_default()
+                .push(r.try_get_by_index(1)?);
+        }
+    }
+    let mut labels = HashMap::new();
+    let mut repos = HashMap::new();
+    for (start, chain) in &chains {
+        let mut carried: Vec<String> = Vec::new();
+        for name in chain.iter().filter_map(|at| own.get(at)).flatten() {
+            if !carried.contains(name) {
+                carried.push(name.clone());
+            }
+        }
+        labels.insert(*start, carried);
+        let nearest = chain.iter().find_map(|at| {
+            let found = own
+                .get(at)
+                .map(|mine| docket_core::label::repos_of(mine))
+                .unwrap_or_default();
+            (!found.is_empty()).then(|| found.into_iter().map(str::to_string).collect())
+        });
+        repos.insert(*start, nearest.unwrap_or_default());
+    }
+    Ok(Facts {
+        ids,
+        releases,
+        areas,
+        waits,
+        held,
+        labels,
+        repos,
+    })
+}
+
+/// Rows in the `--json` shape, in their order, from a number of statements that does not grow with
+/// the number of rows: each fact is read once for all of them.
+pub async fn public_many<C: ConnectionTrait>(
+    db: &C,
+    rows: Vec<Shaped>,
+) -> Result<Vec<Map<String, Value>>, DbErr> {
+    if rows.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut facts = facts(db, &rows).await?;
+    let mut shaped = Vec::with_capacity(rows.len());
+    for Shaped {
+        kind,
+        row,
+        members,
+        tier,
+    } in rows
+    {
+        let wait = facts.waits.remove(&row.rid);
+        let held = facts.held.remove(&row.rid);
+        let labels = facts.labels.remove(&row.rid).unwrap_or_default();
+        let repos = facts.repos.remove(&row.rid).unwrap_or_default();
+        let mut out = Map::new();
+        out.insert(
+            "word".into(),
+            json!(word_of(
+                &row.state,
+                held.as_ref(),
+                wait.is_some(),
+                kind,
+                members
+            )),
+        );
+        out.insert(
+            "release".into(),
+            json!(row.release_id.and_then(|id| facts.releases.get(&id))),
+        );
+        out.insert("area".into(), json!(facts.areas.get(&row.area_id)));
+        out.insert("group".into(), json!(docket_core::label::group_of(&labels)));
+        out.insert("repo".into(), json!(repos.first()));
+        out.insert("repos".into(), json!(repos));
+        out.insert("labels".into(), json!(labels));
+        out.insert(
+            "priority".into(),
+            json!(tier.map_or(row.priority.as_str(), |t| PRIORITIES[t])),
+        );
+        out.insert(
+            "superseded_by".into(),
+            json!(row.superseded_by.and_then(|rid| facts.ids.get(&rid))),
+        );
+        out.insert(
+            "parent".into(),
+            json!(row.parent_rid.and_then(|rid| facts.ids.get(&rid))),
+        );
+        let fields = HeldFields::of(&row.state, held.as_ref());
+        if let Value::Object(stored) =
+            serde_json::to_value(StoredFields::of(row, fields, wait.as_ref())).unwrap_or_default()
+        {
+            out.extend(stored);
+        }
+        shaped.push(out);
+    }
+    Ok(shaped)
 }
 
 /// Rows of one project in their given order, each in the `--json` shape.
@@ -224,20 +394,25 @@ pub async fn public_rows<C: ConnectionTrait>(
     let counts = member_counts(db, &project.slug)
         .await
         .map_err(|e| internal(&e))?;
-    let mut out = Vec::with_capacity(rows.len());
-    for row in rows {
-        let open = counts.get(&row.rid).copied().unwrap_or_default();
-        let kind = kind_of_type(&row.item_type);
-        out.push(Value::Object(
-            public(db, kind, row, open, None)
-                .await
-                .map_err(|e| internal(&e))?,
-        ));
-    }
-    Ok(out)
+    let shaped = rows
+        .into_iter()
+        .map(|row| Shaped {
+            kind: kind_of_type(&row.item_type),
+            members: counts.get(&row.rid).copied().unwrap_or_default(),
+            row,
+            tier: None,
+        })
+        .collect();
+    Ok(public_many(db, shaped)
+        .await
+        .map_err(|e| internal(&e))?
+        .into_iter()
+        .map(Value::Object)
+        .collect())
 }
 
-/// Items of a project by a raw `SELECT * FROM items WHERE project=? ...` tail, bound after the slug.
+/// Items of a project by a raw `SELECT * FROM items WHERE project=? ...` tail, bound after the slug,
+/// each with an empty body.
 ///
 /// # Errors
 /// The database.
@@ -249,14 +424,13 @@ pub async fn items_where<C: ConnectionTrait>(
 ) -> Result<Vec<item::Model>, Failure> {
     let mut bound: Vec<sea_orm::Value> = vec![slug.into()];
     bound.extend(values);
-    item::Entity::find()
-        .from_raw_sql(sql(
-            &format!("SELECT * FROM items WHERE project=? {tail}"),
-            bound,
-        ))
-        .all(db)
-        .await
-        .map_err(|e| internal(&e))
+    item::Model::find_by_statement(sql(
+        &format!("SELECT * FROM items WHERE project=? {tail}"),
+        bound,
+    ))
+    .all(db)
+    .await
+    .map_err(|e| internal(&e))
 }
 
 /// Refuses a value outside its choices, as the command's parser does.

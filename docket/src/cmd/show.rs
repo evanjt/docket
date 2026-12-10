@@ -42,7 +42,8 @@ fn strs(v: &Value) -> Vec<String> {
 /// The project cannot be resolved, or the item is unknown.
 pub fn show(ctx: &mut Ctx, item: &str) -> Result<i32> {
     let item = id(item)?;
-    let v = ctx.read(&format!("/show/{item}"), &[])?;
+    let with = (!ctx.json).then(|| "context,log".to_string());
+    let v = ctx.read(&format!("/show/{item}"), &[("with", with)])?;
     if ctx.json {
         let mut tail = vec!["related", "parent", "origin", "children", "cites"];
         if v.get("progress").is_some() {
@@ -74,7 +75,7 @@ pub fn show(ctx: &mut Ctx, item: &str) -> Result<i32> {
         ctx.emit(&out);
         return Ok(0);
     }
-    let about = ctx.read(&format!("/context/{item}"), &[])?;
+    let about = v["context"].clone();
     let r = row_of(&v);
     println!("### {}. {}\n", r.id, r.title);
     println!("{}", fmt_row(&r, None));
@@ -82,8 +83,7 @@ pub fn show(ctx: &mut Ctx, item: &str) -> Result<i32> {
     for line in ties(&r, &v, &about) {
         println!("       {line}");
     }
-    let events = ctx.read(&format!("/log/{item}"), &[])?;
-    if let Some(line) = placed_line(events.as_array().map_or(&[], Vec::as_slice)) {
+    if let Some(line) = placed_line(v["log"].as_array().map_or(&[], Vec::as_slice)) {
         println!("       {line}");
     }
     if let Some(line) = published::show_line(ctx, r.resolution.as_deref().unwrap_or_default()) {
@@ -435,13 +435,9 @@ pub fn projects(ctx: &mut Ctx) -> Result<i32> {
 /// # Errors
 /// The project cannot be resolved.
 pub fn graph(ctx: &mut Ctx, dot: bool, no_files: bool) -> Result<i32> {
-    let g = ctx.read("/graph", &[])?;
-    let edges: Vec<&Value> = g["edges"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|e| !(no_files && e["kind"] == "cites"))
-        .collect();
+    let files = if no_files { "false" } else { "true" };
+    let g = ctx.read("/graph", &[("files", Some(files.to_string()))])?;
+    let edges: Vec<&Value> = g["edges"].as_array().into_iter().flatten().collect();
     let nodes = g["nodes"].as_array().cloned().unwrap_or_default();
     if dot {
         println!("digraph docket {{");

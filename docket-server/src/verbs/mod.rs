@@ -72,8 +72,16 @@ impl IntoResponse for Failure {
 
 /// One verb's transaction, project and context, opened together.
 pub struct Call {
+    db: DatabaseConnection,
     pub tx: Tx,
     pub ctx: Ctx,
+    pub slug: String,
+    pub project: ProjectRow,
+}
+
+/// A verb after its COMMIT: the pool its answer is read from.
+pub struct Committed {
+    pub db: DatabaseConnection,
     pub slug: String,
     pub project: ProjectRow,
 }
@@ -94,6 +102,7 @@ impl Call {
             force: common.force,
         };
         Ok(Self {
+            db: db.clone(),
             tx,
             ctx,
             slug: common.project.clone(),
@@ -103,6 +112,18 @@ impl Call {
 
     pub async fn item(&self, id: &str) -> Result<Item, Failure> {
         self.tx.item(&self.slug, id).await
+    }
+
+    /// Commits the write and hands back what the answer is read with. The one order of a write verb:
+    /// rules and writes inside the transaction, then COMMIT, then the views on the pool, so the write
+    /// lock is not held while the answer is built.
+    pub async fn commit(self) -> Result<Committed, DbErr> {
+        self.tx.commit().await?;
+        Ok(Committed {
+            db: self.db,
+            slug: self.slug,
+            project: self.project,
+        })
     }
 
     pub fn branch(&self) -> &str {

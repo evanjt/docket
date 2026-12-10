@@ -133,3 +133,37 @@ fn test_a_plan_holds_what_the_ties_say_at_any_depth() {
     }
     assert_eq!(b.holds(b.get("A1").unwrap()).len(), 3);
 }
+
+#[test]
+fn test_a_board_of_many_parented_items_builds_in_linear_time() {
+    let n: i64 = 40_000;
+    let items: Vec<ItemRow> = (1..=n)
+        .map(|r| {
+            let mut i = item(r, &format!("T{r}"), "open");
+            i.parent_rid = Some(n + 1);
+            i
+        })
+        .collect();
+    let origins: Vec<Tie> = (1..=n)
+        .map(|r| Tie {
+            rid: r,
+            edge: Edge::Origin,
+            to: n + 1,
+        })
+        .collect();
+    let started = std::time::Instant::now();
+    let board = Board::new(project(), items, origins);
+    assert!(started.elapsed() < std::time::Duration::from_secs(1));
+    assert_eq!(board.ties.len(), 80_000);
+}
+
+#[test]
+fn test_a_parent_tie_already_given_is_not_added_again() {
+    let mut a = item(1, "A1", "open");
+    a.parent_rid = Some(2);
+    let mut b = item(3, "T1", "open");
+    b.parent_rid = Some(1);
+    let ties = vec![parent(1, 2), parent(1, 2)];
+    let board = Board::new(project(), vec![a, b], ties);
+    assert_eq!(board.ties, vec![parent(1, 2), parent(1, 2), parent(3, 1)]);
+}

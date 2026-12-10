@@ -7,10 +7,12 @@ pub mod detail;
 pub mod dump;
 pub mod lists;
 pub mod metrics;
+pub mod moves;
 pub(crate) mod public;
 pub mod queue;
 pub(crate) mod rows;
 pub mod search;
+pub mod shared;
 
 use std::sync::Arc;
 
@@ -63,6 +65,7 @@ fn narrow() -> Router<DatabaseConnection> {
         .route("/todo", get(lists::todo))
         .route("/todo/waiting", get(lists::todo_waiting))
         .route("/wip", get(lists::wip))
+        .route("/jobs/claims", get(lists::job_claims))
         .route("/open", get(lists::open))
         .route("/waiting", get(lists::waiting))
         .route("/questions", get(lists::questions))
@@ -74,6 +77,7 @@ fn narrow() -> Router<DatabaseConnection> {
         .route("/under", get(lists::under))
         .route("/search", get(search::search))
         .route("/similar/{id}", get(search::similar))
+        .route("/moves", get(moves::moves))
         .route("/dump", get(dump::dump))
         .route("/whoami", get(board::whoami))
         .route("/counts", get(board::counts))

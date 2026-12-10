@@ -7,13 +7,12 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use sea_orm::{ConnectionTrait, DatabaseConnection, FromQueryResult};
 
-use docket_core::api::{PublicationRequest, Publications};
+use docket_core::api::{PublicationRequest, Publications, UncoveredPlan};
 use docket_core::publication::{Publication, check_sha};
 use docket_core::remap::Map;
 use docket_core::word::ItemType;
 
 use crate::auth::Caller;
-use crate::facts::InProject;
 use crate::store::{Tx, item_of, project, scalar, sql};
 use crate::verbs::Failure;
 
@@ -21,6 +20,14 @@ const LIST: &str = "SELECT p.published_sha, p.work_sha, p.created_at, \
                     COALESCE((SELECT array_agg(i.id ORDER BY i.id) FROM publication_plans pp \
                       JOIN items i ON i.rid=pp.rid WHERE pp.publication=p.id), '{}') AS plans \
                     FROM publications p WHERE p.project=? ORDER BY p.created_at DESC, p.id DESC";
+const UNCOVERED: &str = "SELECT p.id, COALESCE(array_agg(c.resolution) \
+                           FILTER (WHERE c.state='done' AND c.resolution IS NOT NULL), '{}') AS resolutions \
+                         FROM items p LEFT JOIN items c ON c.parent_rid=p.rid \
+                         WHERE p.project=? AND p.type='plan' AND p.state='done' \
+                           AND NOT EXISTS (SELECT 1 FROM publication_plans pp WHERE pp.rid=p.rid) \
+                           AND NOT EXISTS (SELECT 1 FROM items o WHERE o.parent_rid=p.rid \
+                                           AND o.state NOT IN ('done','dropped')) \
+                         GROUP BY p.rid, p.key, p.num, p.id ORDER BY p.key, p.num";
 const RECORDED: &str = "SELECT COUNT(*) FROM publications WHERE project=? AND published_sha=?";
 const RECORD: &str = "INSERT INTO publications (project, published_sha, work_sha, created_at) \
                       VALUES (?, ?, ?, ?) RETURNING id";
@@ -57,19 +64,51 @@ pub(crate) async fn listed<C: ConnectionTrait>(c: &C, slug: &str) -> Result<Publ
     Ok(Publications {
         project: slug.to_string(),
         publications,
+        uncovered: Vec::new(),
     })
 }
 
-/// A project's publications, newest first.
+#[derive(FromQueryResult)]
+struct Plan {
+    id: String,
+    resolutions: Vec<String>,
+}
+
+async fn uncovered<C: ConnectionTrait>(c: &C, slug: &str) -> Result<Vec<UncoveredPlan>, Failure> {
+    let rows = c.query_all_raw(sql(UNCOVERED, vec![slug.into()])).await?;
+    let mut plans = Vec::new();
+    for r in &rows {
+        let p = Plan::from_query_result(r, "")?;
+        plans.push(UncoveredPlan {
+            id: p.id,
+            resolutions: p.resolutions,
+        });
+    }
+    Ok(plans)
+}
+
+#[derive(serde::Deserialize)]
+pub struct Reading {
+    project: String,
+    #[serde(default)]
+    uncovered: bool,
+}
+
+/// A project's publications, newest first; with `uncovered=true` also the closed plans no
+/// publication covers.
 ///
 /// # Errors
 /// 404 for an unknown project.
 pub async fn read(
     State(db): State<DatabaseConnection>,
-    Query(q): Query<InProject>,
+    Query(q): Query<Reading>,
 ) -> Result<Json<Publications>, Failure> {
     project(&db, &q.project).await?;
-    Ok(Json(listed(&db, &q.project).await?))
+    let mut out = listed(&db, &q.project).await?;
+    if q.uncovered {
+        out.uncovered = uncovered(&db, &q.project).await?;
+    }
+    Ok(Json(out))
 }
 
 /// One publication recorded; the project's publications as they stand after, newest first. Any
@@ -91,6 +130,7 @@ pub async fn record(
     }
     let slug = req.common.project.clone();
     let mut tx = Tx::begin(&db, &caller.host).await?;
+    tx.touch_project(&slug);
     tx.project(&slug).await?;
     let recorded: Option<i64> = scalar(
         &tx.conn,

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { applies, filterChanges, groupRows, nextParams, pagedParams, parseFilter, remainingHref, searchHref, searchParams, sortRows } from './filter';
+import { applies, filterChanges, groupRows, parseFilter, remainingHref, searchHref, searchParams, sortRows } from './filter';
 
 const scale = { priorities: ['critical', 'high', 'normal', 'low'], levels: ['high', 'medium', 'low'] };
 const parse = (s: string, on = scale) => parseFilter(new URLSearchParams(s), on);
@@ -34,12 +34,9 @@ describe('filter state', () => {
     expect(parse('priority=high&complexity=low', { priorities: [], levels: [] })).toMatchObject({ priority: 'high', complexity: 'low' });
   });
 
-  it('maps to the parameters /next and /search take', () => {
+  it('maps to the parameters /search takes', () => {
     const f = parse('key=b&priority=high&complexity=low&release=1.1&under=A20&state=open');
-    expect(nextParams(f)).toEqual({ key: 'b', priority: 'high', complexity: 'low', under: 'A20' });
     expect(searchParams(f)).toEqual({ key: 'b', state: 'open', under: 'A20', word: undefined, release: '1.1', area: undefined, priority: 'high', complexity: 'low' });
-    expect(pagedParams(f)).toEqual({ release: '1.1', under: 'A20' });
-    expect(pagedParams(parse(''))).toEqual({ release: undefined, under: undefined });
   });
 
   it('sends the word, release, area, priority and complexity to /search', () => {
@@ -88,8 +85,6 @@ describe('filter state', () => {
     const f = parse('area=kites');
     expect(f.area).toBe('kites');
     expect(rows.filter((r) => applies(r, f, [], scale.priorities)).map((r) => r.id)).toEqual(['B1']);
-    expect(nextParams(f)).not.toHaveProperty('area');
-    expect(pagedParams(f)).not.toHaveProperty('area');
   });
 });
 

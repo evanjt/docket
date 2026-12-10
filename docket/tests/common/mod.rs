@@ -3,7 +3,7 @@
 
 use std::net::SocketAddr;
 use std::process::Command;
-use std::sync::mpsc;
+use std::sync::{Arc, Mutex, mpsc};
 
 use docket_migration::scratch::Scratch;
 use docket_server::app;
@@ -32,8 +32,31 @@ pub fn docket_command() -> Command {
 
 pub struct Server {
     pub addr: SocketAddr,
+    #[allow(
+        dead_code,
+        reason = "this module is compiled into each test crate, and not every one reads requests"
+    )]
+    requests: Arc<Mutex<Vec<String>>>,
     stop: Option<tokio::sync::oneshot::Sender<()>>,
     thread: Option<std::thread::JoinHandle<()>>,
+}
+
+#[allow(
+    dead_code,
+    reason = "this module is compiled into each test crate, and not every one reads requests"
+)]
+impl Server {
+    /// Each request the server has answered since it started or since `forget`, as `"GET /wip"`:
+    /// the method and the path without its query.
+    #[must_use]
+    pub fn requests(&self) -> Vec<String> {
+        self.requests.lock().unwrap().clone()
+    }
+
+    /// Empties the record of requests.
+    pub fn forget(&self) {
+        self.requests.lock().unwrap().clear();
+    }
 }
 
 impl Drop for Server {
@@ -52,6 +75,8 @@ impl Drop for Server {
 pub fn serve(seed: &'static str, keys: &'static str) -> Server {
     let (tx, rx) = mpsc::channel::<SocketAddr>();
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let record = Arc::clone(&requests);
     let thread = std::thread::spawn(move || {
         let rt = tokio::runtime::Runtime::new().unwrap();
         rt.block_on(async move {
@@ -59,7 +84,20 @@ pub fn serve(seed: &'static str, keys: &'static str) -> Server {
             db.seed(seed).await;
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             tx.send(listener.local_addr().unwrap()).unwrap();
-            axum::serve(listener, app(&db.db, Keys::parse(keys).unwrap()))
+            let router = app(&db.db, Keys::parse(keys).unwrap()).layer(axum::middleware::from_fn(
+                move |request: axum::extract::Request, next: axum::middleware::Next| {
+                    let record = Arc::clone(&record);
+                    async move {
+                        record.lock().unwrap().push(format!(
+                            "{} {}",
+                            request.method(),
+                            request.uri().path()
+                        ));
+                        next.run(request).await
+                    }
+                },
+            ));
+            axum::serve(listener, router)
                 .with_graceful_shutdown(async {
                     stopped.await.ok();
                 })
@@ -70,6 +108,7 @@ pub fn serve(seed: &'static str, keys: &'static str) -> Server {
     let addr = rx.recv().unwrap();
     Server {
         addr,
+        requests,
         stop: Some(stop),
         thread: Some(thread),
     }

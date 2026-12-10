@@ -14,7 +14,6 @@ use tokio::sync::{Mutex, OwnedMutexGuard};
 use docket_core::assignment::{self, Ask, Claim, Held};
 use docket_core::clock;
 use docket_core::item::{Field, Item, Project, Refused};
-use docket_core::jsontext;
 use docket_core::text::{citations, split_id};
 use docket_core::word::ItemType;
 use docket_migration::assignments;
@@ -93,6 +92,9 @@ const HELD: &str = "SELECT rid, kind, branch, host, started_at, runner, job, mac
 pub const CLAIMED: &str =
     "rid IN (SELECT rid FROM assignments WHERE ended_at IS NULL AND kind='claim')";
 
+/// A condition on `items.rid`: an open claim made for a job holds the item.
+pub const JOB_CLAIMED: &str = "rid IN (SELECT rid FROM assignments WHERE ended_at IS NULL AND kind='claim' AND job IS NOT NULL)";
+
 /// A condition on `items.rid`: an open ask holds the item, so it is the owner's turn.
 pub const ASKED: &str =
     "rid IN (SELECT rid FROM assignments WHERE ended_at IS NULL AND kind='ask')";
@@ -120,7 +122,7 @@ pub async fn claimed<C: ConnectionTrait>(
         None => String::new(),
     };
     let text = format!(
-        "SELECT * FROM items WHERE project=? AND state='open' AND {CLAIMED}{on} \
+        "SELECT * FROM {ITEMS_WITH_BODY} items WHERE project=? AND state='open' AND {CLAIMED}{on} \
          ORDER BY {HELD_SINCE}, rid"
     );
     items(c, &text, values).await
@@ -204,9 +206,17 @@ pub async fn held_in<C: ConnectionTrait>(c: &C, slug: &str) -> Result<HashMap<i6
     .await
 }
 
-/// The open assignment of one item.
-pub async fn held_of<C: ConnectionTrait>(c: &C, rid: i64) -> Result<Option<Held>, DbErr> {
-    Ok(held(c, &[rid]).await?.remove(&rid))
+/// An item row as read: its body is the row's `body` column when the query selected one, as a read
+/// from `ITEMS_WITH_BODY` does, and empty otherwise. Every raw read of an item row goes through it.
+///
+/// # Errors
+/// The row lacks a column of `items`.
+pub fn item_model(row: &sea_orm::QueryResult) -> Result<item::Model, DbErr> {
+    let mut m = item::Model::from_query_result(row, "")?;
+    if let Ok(body) = row.try_get::<String>("", "body") {
+        m.body = body;
+    }
+    Ok(m)
 }
 
 /// Item rows for a query, each as the rules read it, with its open assignment.
@@ -218,7 +228,7 @@ pub async fn items<C: ConnectionTrait>(
     let rows = c.query_all_raw(sql(text, values)).await?;
     let mut out = rows
         .iter()
-        .map(|r| item::Model::from_query_result(r, "").map(to_item))
+        .map(|r| item_model(r).map(to_item))
         .collect::<Result<Vec<Item>, DbErr>>()?;
     let rids: Vec<i64> = out.iter().map(|i| i.rid).collect();
     let mut held = held(c, &rids).await?;
@@ -273,13 +283,53 @@ pub async fn project<C: ConnectionTrait>(c: &C, slug: &str) -> Result<ProjectRow
 }
 
 pub async fn by_rid<C: ConnectionTrait>(c: &C, rid: i64) -> Result<Option<Item>, DbErr> {
-    item_row(c, "SELECT * FROM items WHERE rid=?", vec![rid.into()]).await
+    item_row(
+        c,
+        &format!("SELECT * FROM {ITEMS_WITH_BODY} items WHERE rid=?"),
+        vec![rid.into()],
+    )
+    .await
 }
 
-/// Every column of `items` but the body, which comes back empty. For reads that only derive an
-/// item's state, so a table of large bodies is never loaded to compute it.
+/// One item as `/items/{rid}` answers it, its body read with it.
+///
+/// # Errors
+/// 404 for an unknown rid; the database.
+pub async fn api_item<C: ConnectionTrait>(
+    db: &C,
+    rid: i64,
+) -> Result<item::Item, crudcrate::ApiError> {
+    let m = item_row_model(db, rid)
+        .await
+        .map_err(crudcrate::ApiError::database)?
+        .ok_or_else(|| crudcrate::ApiError::not_found("item", Some(rid.to_string())))?;
+    let body = m.body.clone();
+    let mut out = item::Item::from(m);
+    out.body = body;
+    Ok(out)
+}
+
+async fn item_row_model<C: ConnectionTrait>(c: &C, rid: i64) -> Result<Option<item::Model>, DbErr> {
+    c.query_one_raw(sql(
+        &format!("SELECT * FROM {ITEMS_WITH_BODY} items WHERE rid=?"),
+        vec![rid.into()],
+    ))
+    .await?
+    .as_ref()
+    .map(item_model)
+    .transpose()
+}
+
+/// The items with their bodies, as a relation to read from in place of `items`: every column of
+/// `items` and the body from `item_bodies`, empty when it has no row. Every read that returns a
+/// body reads it from here; a read that never shows one reads `items` alone, and its rows carry an
+/// empty body.
+pub const ITEMS_WITH_BODY: &str = "(SELECT items.*, COALESCE(item_bodies.body, '') AS body \
+    FROM items LEFT JOIN item_bodies ON item_bodies.rid = items.rid)";
+
+/// Every column of `items`, named, for reads that only derive an item's state.
 pub const STATE_COLUMNS: &str = "rid, project, key, num, id, title, state, decision, decided_at, \
-    resolution, superseded_by, parent_rid, complexity, release_id, area_id, type, priority, '' AS body, \
+    resolution, superseded_by, parent_rid, complexity, release_id, area_id, type, priority, \
     opened_at, updated_at";
 
 pub async fn id_of<C: ConnectionTrait>(c: &C, rid: i64) -> Result<Option<String>, DbErr> {
@@ -295,7 +345,7 @@ pub async fn item_opt<C: ConnectionTrait>(
     let (key, num) = split_id(id)?;
     Ok(item_row(
         c,
-        "SELECT * FROM items WHERE project=? AND key=? AND num=?",
+        &format!("SELECT * FROM {ITEMS_WITH_BODY} items WHERE project=? AND key=? AND num=?"),
         vec![slug.into(), key.into(), num.into()],
     )
     .await?)
@@ -309,9 +359,10 @@ pub async fn item_of<C: ConnectionTrait>(c: &C, slug: &str, id: &str) -> Result<
         .ok_or_else(|| Failure::NotFound(format!("no item {key}{num} in {slug}")))
 }
 
-/// What one column of a change is called and holds.
-fn column_of(f: &Field) -> (&'static str, Value) {
-    match f.clone() {
+/// What one column of `items` a change sets is called and holds; none for the body, which is
+/// written to `item_bodies`.
+fn column_of(f: &Field) -> Option<(&'static str, Value)> {
+    Some(match f.clone() {
         Field::Title(v) => ("title", v.into()),
         Field::State(v) => ("state", v.into()),
         Field::Decision(v) => ("decision", v.into()),
@@ -323,8 +374,13 @@ fn column_of(f: &Field) -> (&'static str, Value) {
         Field::ReleaseId(v) => ("release_id", v.into()),
         Field::AreaId(v) => ("area_id", v.into()),
         Field::Priority(v) => ("priority", v.into()),
-        Field::Body(v) => ("body", v.into()),
-    }
+        Field::Body(_) => return None,
+    })
+}
+
+/// Whether a change touches the text the search row and citation links are built from.
+fn indexed_text(f: &Field) -> bool {
+    matches!(f, Field::Title(_) | Field::Body(_))
 }
 
 /// The columns a new item is inserted with.
@@ -352,7 +408,7 @@ pub struct Tx {
     /// Whose key the writes are made with, owner or agent, recorded on the assignment rows they move.
     pub actor: Option<String>,
     touched: BTreeSet<i64>,
-    touched_projects: BTreeSet<String>,
+    touched_projects: std::sync::Mutex<BTreeSet<String>>,
     _queue: OwnedMutexGuard<()>,
 }
 
@@ -364,15 +420,18 @@ impl Tx {
     pub async fn begin(db: &DatabaseConnection, host: &str) -> Result<Self, DbErr> {
         let queue = Arc::clone(&QUEUE).lock_owned().await;
         let tx = db.begin().await?;
-        tx.execute_unprepared(&format!("SELECT pg_advisory_xact_lock({WRITES})"))
-            .await?;
+        tx.execute_raw(sql(
+            &format!("SELECT pg_advisory_xact_lock({WRITES})"),
+            vec![],
+        ))
+        .await?;
         Ok(Self {
             conn: tx,
             host: host.to_string(),
             now: clock::now(),
             actor: None,
             touched: BTreeSet::new(),
-            touched_projects: BTreeSet::new(),
+            touched_projects: std::sync::Mutex::default(),
             _queue: queue,
         })
     }
@@ -384,13 +443,15 @@ impl Tx {
     /// An item by id, its row locked until the transaction ends.
     pub async fn item(&self, slug: &str, id: &str) -> Result<Item, Failure> {
         let (key, num) = split_id(id)?;
-        item_row(
+        let missing = || Failure::NotFound(format!("no item {key}{num} in {slug}"));
+        let rid = scalar::<_, i64>(
             &self.conn,
-            "SELECT * FROM items WHERE project=? AND key=? AND num=? FOR UPDATE",
+            "SELECT rid FROM items WHERE project=? AND key=? AND num=? FOR UPDATE",
             vec![slug.into(), key.clone().into(), num.into()],
         )
         .await?
-        .ok_or_else(|| Failure::NotFound(format!("no item {key}{num} in {slug}")))
+        .ok_or_else(missing)?;
+        self.by_rid(rid).await?.ok_or_else(missing)
     }
 
     pub async fn by_rid(&self, rid: i64) -> Result<Option<Item>, DbErr> {
@@ -412,48 +473,58 @@ impl Tx {
             .rows_affected())
     }
 
+    fn projects(&self) -> std::sync::MutexGuard<'_, BTreeSet<String>> {
+        self.touched_projects
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     pub fn touch(&mut self, rid: i64) {
         self.touched.insert(rid);
     }
 
-    pub fn touch_project(&mut self, slug: &str) {
-        self.touched_projects.insert(slug.to_string());
+    pub fn touch_project(&self, slug: &str) {
+        self.projects().insert(slug.to_string());
     }
 
-    /// The columns set and the index rebuilt; the row as it reads after.
+    /// The columns set, and the index rebuilt when the title or body changed; the row as it reads after.
     pub async fn update(&mut self, rid: i64, changes: &[Field]) -> Result<Item, Failure> {
         let mut sets = Vec::new();
         let mut values = Vec::new();
-        for (col, v) in changes.iter().map(column_of) {
+        for (col, v) in changes.iter().filter_map(column_of) {
             sets.push(format!("{col}=?"));
             values.push(v);
         }
         sets.push("updated_at=?".to_string());
         values.push(self.now.clone().into());
         values.push(rid.into());
-        let text = format!(
-            "UPDATE items SET {} WHERE rid=? RETURNING *",
-            sets.join(", ")
-        );
-        let row = item_row(&self.conn, &text, values)
-            .await?
-            .ok_or_else(|| Failure::NotFound(format!("no item with rid {rid}")))?;
+        let text = format!("UPDATE items SET {} WHERE rid=?", sets.join(", "));
+        if self.execute(&text, values).await? == 0 {
+            return Err(Failure::NotFound(format!("no item with rid {rid}")));
+        }
+        for f in changes {
+            if let Field::Body(body) = f {
+                self.write_body(rid, body).await?;
+            }
+        }
+        let row = self.fresh(rid).await?;
         self.touch(rid);
-        self.index(rid).await?;
+        if changes.iter().any(indexed_text) {
+            self.index(rid).await?;
+        }
         Ok(row)
     }
 
     pub async fn insert(&mut self, cols: NewItem) -> Result<Item, Failure> {
-        let text = "INSERT INTO items (project, key, num, title, state, body, complexity, \
+        let text = "INSERT INTO items (project, key, num, title, state, complexity, \
                     release_id, area_id, type, priority, opened_at, updated_at) \
-                    VALUES (?, ?, ?, ?, 'open', ?, ?, ?, ?, ?, ?, ?, ?) RETURNING *";
+                    VALUES (?, ?, ?, ?, 'open', ?, ?, ?, ?, ?, ?, ?) RETURNING rid";
         let slug = cols.project.clone();
         let values: Vec<Value> = vec![
             cols.project.into(),
             cols.key.into(),
             cols.num.into(),
             cols.title.into(),
-            cols.body.into(),
             cols.complexity.into(),
             cols.release_id.into(),
             cols.area_id.into(),
@@ -462,15 +533,24 @@ impl Tx {
             self.now.clone().into(),
             self.now.clone().into(),
         ];
-        let row = item_row(&self.conn, text, values)
+        let rid = scalar::<_, i64>(&self.conn, text, values)
             .await?
-            .ok_or_else(|| Failure::Db(DbErr::RecordNotInserted))?;
+            .ok_or(Failure::Db(DbErr::RecordNotInserted))?;
+        self.write_body(rid, &cols.body).await?;
+        let row = self.fresh(rid).await?;
         for name in &cols.labels {
             crate::verbs::labels::give(&self.conn, &slug, row.rid, name).await?;
         }
         self.touch(row.rid);
         self.index(row.rid).await?;
         Ok(row)
+    }
+
+    /// The body of one item, its row in `item_bodies` written or replaced.
+    async fn write_body(&self, rid: i64, body: &str) -> Result<(), DbErr> {
+        self.execute(docket_migration::WRITE_BODY, vec![rid.into(), body.into()])
+            .await?;
+        Ok(())
     }
 
     /// The next number under a key, the key locked until the transaction ends.
@@ -493,20 +573,37 @@ impl Tx {
     pub async fn index(&self, rid: i64) -> Result<(), Failure> {
         let r = self.fresh(rid).await?;
         self.execute(
-            "DELETE FROM links WHERE rid=? AND kind IN ('cites_file', 'cites_test')",
+            "DELETE FROM links WHERE rid=? AND kind IN ('cites_file', 'cites_test', 'cites_principle')",
             vec![rid.into()],
         )
         .await?;
-        let cites = citations(&r.body);
-        for c in &cites {
+        let principles = docket_core::text::principle_cites(&r.body);
+        if !principles.is_empty() {
+            let ids: Vec<String> = principles.iter().map(|(id, _)| id.clone()).collect();
+            let numbers: Vec<i64> = principles
+                .iter()
+                .map(|(_, n)| i64::try_from(*n).unwrap_or(0))
+                .collect();
             self.execute(
-                "INSERT INTO links (rid, kind, to_path, to_line) VALUES (?, ?, ?, ?) ON CONFLICT DO NOTHING",
-                vec![
-                    rid.into(),
-                    c.kind.into(),
-                    c.path.clone().into(),
-                    c.line.into(),
-                ],
+                "INSERT INTO links (rid, kind, to_rid, to_line) \
+                 SELECT ?, 'cites_principle', i.rid, t.n FROM unnest(?::text[], ?::bigint[]) AS t(id, n) \
+                 JOIN items i ON i.project=? AND i.id=t.id \
+                 ON CONFLICT DO NOTHING",
+                vec![rid.into(), ids.into(), numbers.into(), r.project.clone().into()],
+            )
+            .await?;
+        }
+        let cites = citations(&r.body);
+        if !cites.is_empty() {
+            let kinds: Vec<String> = cites.iter().map(|c| c.kind.to_string()).collect();
+            let paths: Vec<String> = cites.iter().map(|c| c.path.clone()).collect();
+            // A missing line goes in as 0, which no citation has, and comes out NULL.
+            let lines: Vec<i64> = cites.iter().map(|c| c.line.unwrap_or(0)).collect();
+            self.execute(
+                "INSERT INTO links (rid, kind, to_path, to_line) \
+                 SELECT ?, k, p, NULLIF(l, 0) FROM unnest(?::text[], ?::text[], ?::bigint[]) AS t(k, p, l) \
+                 ON CONFLICT DO NOTHING",
+                vec![rid.into(), kinds.into(), paths.into(), lines.into()],
             )
             .await?;
         }
@@ -514,16 +611,8 @@ impl Tx {
         files.sort_unstable();
         files.dedup();
         self.execute(
-            "INSERT INTO search (rid, id, title, body, files) VALUES (?, ?, ?, ?, ?) \
-             ON CONFLICT (rid) DO UPDATE SET id=EXCLUDED.id, title=EXCLUDED.title, body=EXCLUDED.body, \
-             files=EXCLUDED.files",
-            vec![
-                rid.into(),
-                r.id.into(),
-                r.title.into(),
-                r.body.into(),
-                files.join(" ").into(),
-            ],
+            &docket_migration::index_item(),
+            vec![files.join(" ").into(), rid.into()],
         )
         .await?;
         Ok(())
@@ -539,6 +628,7 @@ impl Tx {
         branch: Option<&str>,
         data: Option<&Json>,
     ) -> Result<(), DbErr> {
+        self.touch_project(project);
         let given = data.filter(|d| d.as_object().is_some_and(|m| !m.is_empty()));
         let data = given.map_or(Value::Json(None), |d| json(d.clone()));
         let uid = format!(
@@ -620,8 +710,23 @@ impl Tx {
         Ok(())
     }
 
-    /// An item link set or removed. The unique index never collides on item links, so it is checked.
+    /// An item link set or removed. A related link is two rows, one each way, and is set or removed
+    /// as both. The unique index never collides on item links, so it is checked.
     pub async fn set_link(
+        &mut self,
+        rid: i64,
+        kind: &str,
+        to_rid: i64,
+        remove: bool,
+    ) -> Result<(), DbErr> {
+        self.set_link_row(rid, kind, to_rid, remove).await?;
+        if kind == "related" {
+            self.set_link_row(to_rid, kind, rid, remove).await?;
+        }
+        Ok(())
+    }
+
+    async fn set_link_row(
         &mut self,
         rid: i64,
         kind: &str,
@@ -653,39 +758,25 @@ impl Tx {
         Ok(())
     }
 
-    /// The dump marks for every row touched, the change notice, then COMMIT.
+    /// The board version of each project written moved, of every project when none is named, then the
+    /// change notice, then COMMIT. A read that follows the commit sees the new version and builds its
+    /// boards again.
     pub async fn commit(self) -> Result<(), DbErr> {
-        for rid in &self.touched {
-            if let Some(r) = self.by_rid(*rid).await? {
-                self.execute(
-                    "INSERT INTO pending_dump (rid, project) VALUES (?, ?) \
-                     ON CONFLICT (rid) DO UPDATE SET project=EXCLUDED.project",
-                    vec![(*rid).into(), r.project.into()],
-                )
-                .await?;
-            }
-        }
-        if !self.touched_projects.is_empty() {
-            let had: Option<String> = scalar(
+        if !self.touched.is_empty() {
+            let rids: Vec<i64> = self.touched.iter().copied().collect();
+            let named: Vec<String> = column(
                 &self.conn,
-                "SELECT v FROM meta WHERE k='pending_dump_projects'",
-                vec![],
+                "SELECT DISTINCT project FROM items WHERE rid = ANY(?)",
+                vec![rids.into()],
             )
             .await?;
-            let mut slugs: BTreeSet<String> = had
-                .and_then(|v| serde_json::from_str(&v).ok())
-                .unwrap_or_default();
-            slugs.extend(self.touched_projects.iter().cloned());
-            self.execute(
-                "INSERT INTO meta (k, v) VALUES ('pending_dump_projects', ?) \
-                 ON CONFLICT (k) DO UPDATE SET v=EXCLUDED.v",
-                vec![jsontext::dumps(&serde_json::json!(slugs), false).into()],
-            )
-            .await?;
+            self.projects().extend(named);
         }
-        let payload = crate::changes::payload(&self.touched_projects).replace('\'', "''");
-        self.conn
-            .execute_unprepared(&format!("NOTIFY {CHANNEL}, '{payload}'"))
+        let touched_projects = self.projects().clone();
+        let slugs: Vec<String> = touched_projects.iter().cloned().collect();
+        docket_migration::bump_boards(&self.conn, &slugs).await?;
+        let payload = crate::changes::payload(&touched_projects).replace('\'', "''");
+        self.execute(&format!("NOTIFY {CHANNEL}, '{payload}'"), vec![])
             .await?;
         self.conn.commit().await
     }

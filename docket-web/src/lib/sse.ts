@@ -40,6 +40,26 @@ export function concerns(data: string, shown: string | null): boolean {
   }
 }
 
+/** The projects a `change` event's data names, or null when it names none or cannot be read. */
+export function named(data: string): string[] | null {
+  try {
+    const projects: unknown = JSON.parse(data).projects;
+    if (!Array.isArray(projects) || projects.length === 0) return null;
+    return projects.filter((p): p is string => typeof p === 'string');
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * The held projects whose status a refresh reads: those the changes named, or every held project when
+ * they named none (`named` null) or any project not held.
+ */
+export function statusReads(held: string[], named: string[] | null): string[] {
+  if (named === null || named.some((n) => !held.includes(n))) return held;
+  return held.filter((h) => named.includes(h));
+}
+
 /**
  * Calls `fire` for the first request at once and for those after it at most once per `interval`
  * milliseconds: requests arriving inside the interval collapse into one call at its end.

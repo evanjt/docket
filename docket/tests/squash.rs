@@ -117,6 +117,9 @@ INSERT INTO items (rid, project, key, num, title, state, body, type, opened_at, 
   (5, 'acme/kiln', 'T', 3, 'Light the burner', 'done', '', 'task', 'o', 'u', '{} lit', 1, 1),
   (6, 'acme/kiln', 'T', 4, 'Dip the platters', 'done', '', 'task', 'o', 'u', '{} dipped', 2, 1),
   (7, 'acme/kiln', 'T', 5, 'Sweep the floor', 'open', '', 'task', 'o', 'u', NULL, NULL, 1);
+INSERT INTO items (rid, project, key, num, title, state, body, type, opened_at, updated_at, resolution, parent_rid, area_id)
+  SELECT 100 + n, 'acme/kiln', 'T', 100 + n, 'Fire batch ' || n, 'done', '', 'task', 'o', 'u', 'fired', NULL, 1
+  FROM generate_series(1, 1200) AS n;
 "#,
             &closes[0][..10],
             &closes[1][..10],
@@ -721,6 +724,54 @@ fn test_each_squashed_commit_pins_the_submodules_squashed_commit_and_its_push_go
 }
 
 #[test]
+fn test_a_submodule_section_gives_its_grouped_commits_their_own_lines() {
+    let r = Nested::new(false);
+    let file = messages(
+        &r.dir,
+        &format!(
+            "Fire the first bowls\nGlaze the platters\n[{GLAZE}]\nMix the glaze base\nAdd the matte finish\n"
+        ),
+    );
+    let out = r.squash(&["--messages", &file]);
+    assert!(out.status.success(), "{}", text(&out));
+    let inner: Vec<String> = chain(&r.glaze, "main")
+        .iter()
+        .map(|c| sh(&r.glaze, &format!("git log -1 --format=%s {c}")))
+        .collect();
+    assert_eq!(inner, ["Mix the glaze base", "Add the matte finish"]);
+    let outer: Vec<String> = chain(&r.dir, "main")
+        .iter()
+        .map(|c| sh(&r.dir, &format!("git log -1 --format=%s {c}")))
+        .collect();
+    assert_eq!(outer, ["Fire the first bowls", "Glaze the platters"]);
+}
+
+#[test]
+fn test_a_submodule_section_with_the_wrong_count_is_refused_before_anything_is_written() {
+    let r = Nested::new(false);
+    let tip = sh(&r.dir, "git rev-parse main");
+    let inner_tip = sh(&r.glaze, "git rev-parse main");
+    let file = messages(
+        &r.dir,
+        &format!("Fire the first bowls\nGlaze the platters\n[{GLAZE}]\nMix the glaze base\n"),
+    );
+    let out = r.squash(&["--messages", &file]);
+    assert!(!out.status.success());
+    assert!(text(&out).contains(GLAZE), "{}", text(&out));
+    assert_eq!(sh(&r.dir, "git rev-parse main"), tip);
+    assert_eq!(sh(&r.glaze, "git rev-parse main"), inner_tip);
+}
+
+#[test]
+fn test_the_proposals_list_each_submodules_groups() {
+    let r = Nested::new(false);
+    let out = text(&r.squash(&[]));
+    assert!(out.contains(&format!("[{GLAZE}]")), "{out}");
+    assert!(out.contains(&r.pins[0]), "{out}");
+    assert!(out.contains(&r.pins[1]), "{out}");
+}
+
+#[test]
 fn test_a_snapshot_pinning_a_submodule_commit_this_checkout_lacks_is_refused() {
     let r = Nested::new(true);
     let tip = sh(&r.dir, "git rev-parse main");
@@ -770,6 +821,32 @@ fn test_next_offers_a_squash_while_a_closed_plan_is_unpublished_and_stops_after_
     let out = r.squash(&["--messages", &file]);
     assert!(out.status.success(), "{}", text(&out));
     assert!(!docket(&r, &["next"]).contains("Squash:"));
+}
+
+#[test]
+fn test_next_offers_the_squash_without_reading_the_items_of_the_project() {
+    let r = Repo::new();
+    r.server.forget();
+    let next = docket(&r, &["next"]);
+    assert!(
+        next.contains("Squash: A1, A2 closed after the last publication"),
+        "{next}"
+    );
+    let requests = r.server.requests();
+    assert!(
+        !requests.contains(&"GET /items".to_string()),
+        "{requests:?}"
+    );
+}
+
+#[test]
+fn test_next_offers_no_squash_once_the_squashed_branch_is_pushed() {
+    let r = Repo::new();
+    let file = r.messages("Fire the first bowls\nGlaze the platters\n");
+    assert!(r.squash(&["--messages", &file]).status.success());
+    sh(&r.dir, "git update-ref refs/remotes/origin/main main");
+    let next = docket(&r, &["next"]);
+    assert!(!next.contains("Squash:"), "{next}");
 }
 
 #[test]
@@ -827,4 +904,75 @@ fn test_the_push_ask_names_each_submodule_push_first_and_stays_open_until_all_ar
     sh(&r.glaze, "git update-ref refs/remotes/origin/main main");
     let todo = docket_in(&r.dir, &r.config, &r.server, &["todo"]);
     assert!(todo.contains("Nothing waiting on you."), "{todo}");
+}
+
+fn reads(r: &Repo, path: &str) -> usize {
+    r.server
+        .requests()
+        .iter()
+        .filter(|q| *q == &format!("GET {path}"))
+        .count()
+}
+
+#[test]
+fn test_status_reads_the_facts_the_project_row_and_the_publications_once() {
+    let r = Repo::new();
+    r.server.forget();
+    docket(&r, &["status"]);
+    assert_eq!(reads(&r, "/facts"), 1);
+    assert_eq!(reads(&r, "/projects"), 1);
+    assert_eq!(reads(&r, "/publications"), 1);
+}
+
+#[test]
+fn test_show_of_an_open_item_reads_no_facts_row_or_publications() {
+    let r = Repo::new();
+    r.server.forget();
+    docket(&r, &["show", "T5"]);
+    assert_eq!(reads(&r, "/facts"), 0);
+    assert_eq!(reads(&r, "/publications"), 0);
+    assert_eq!(reads(&r, "/projects"), 0);
+}
+
+fn requests_of(r: &Repo, args: &[&str]) -> (String, Vec<String>) {
+    r.server.forget();
+    let out = docket(r, args);
+    (out, r.server.requests())
+}
+
+#[test]
+fn test_each_read_command_makes_one_request_for_its_answer() {
+    let r = Repo::new();
+    for (args, route) in [
+        (vec!["status"], "GET /status"),
+        (vec!["next"], "GET /next"),
+        (vec!["show", "T1"], "GET /show/T1"),
+        (vec!["todo"], "GET /todo"),
+    ] {
+        let (_, seen) = requests_of(&r, &args);
+        eprintln!("{args:?}: {seen:?}");
+        let own: Vec<&String> = seen
+            .iter()
+            .filter(|q| {
+                let path = q.split('?').next().unwrap_or_default();
+                [
+                    "/status",
+                    "/summary",
+                    "/metrics",
+                    "/todo",
+                    "/todo/waiting",
+                    "/next",
+                    "/next/halt",
+                    "/next/stalls",
+                    "/context/T1",
+                    "/log/T1",
+                    "/show/T1",
+                ]
+                .iter()
+                .any(|p| path == format!("GET {p}"))
+            })
+            .collect();
+        assert_eq!(own.len(), 1, "{args:?}: {seen:?}");
+        assert_eq!(own[0].split('?').next().unwrap(), route, "{args:?}");
+    }
 }

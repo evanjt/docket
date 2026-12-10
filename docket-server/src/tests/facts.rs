@@ -108,7 +108,7 @@ async fn test_read_an_unknown_project_is_not_found() {
 }
 
 #[tokio::test]
-async fn test_set_stores_the_fact_and_marks_the_project_for_the_dump() {
+async fn test_set_stores_the_fact() {
     let (db, app) = scratch().await;
     let (status, out) = set_as(&app, "agentkey", "gates", "make test").await;
     assert_eq!(status, StatusCode::OK, "{out}");
@@ -117,19 +117,6 @@ async fn test_set_stores_the_fact_and_marks_the_project_for_the_dump() {
         stored(&db.db).await,
         json!({"gates": "make test", "owner": "Ana", "pool": "local=2"}),
         "a retired fact stays stored"
-    );
-    let row = db
-        .db
-        .query_one_raw(crate::store::sql(
-            "SELECT v FROM meta WHERE k='pending_dump_projects'",
-            vec![],
-        ))
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(
-        row.try_get_by_index::<String>(0).unwrap(),
-        r#"["test/proj"]"#
     );
 }
 

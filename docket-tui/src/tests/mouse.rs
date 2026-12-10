@@ -14,6 +14,7 @@ fn app() -> App<Fixture> {
 }
 
 fn draw(app: &mut App<Fixture>, width: u16, height: u16) -> Buffer {
+    app.settle();
     let mut term = Terminal::new(TestBackend::new(width, height)).unwrap();
     term.draw(|f| view::draw(app, f)).unwrap();
     term.backend().buffer().clone()
@@ -40,6 +41,7 @@ fn event(app: &mut App<Fixture>, kind: MouseEventKind, (column, row): (u16, u16)
         row,
         modifiers: KeyModifiers::NONE,
     });
+    app.settle();
 }
 
 fn click(app: &mut App<Fixture>, at: (u16, u16)) {
@@ -48,7 +50,9 @@ fn click(app: &mut App<Fixture>, at: (u16, u16)) {
 
 fn browse(app: &mut App<Fixture>, listing: Listing) {
     app.open(Target::Project("o/p".into()));
+    app.settle();
     app.open(Target::List(listing));
+    app.settle();
 }
 
 /// The cell of an id in the detail beside a browser's list, drawn at 160 by 40.
@@ -78,6 +82,7 @@ fn test_mouse_click_on_a_drawn_id_opens_it() {
 fn test_mouse_click_on_a_count_opens_its_list() {
     let mut a = app();
     a.open(Target::Project("o/p".into()));
+    a.settle();
     let buf = draw(&mut a, 160, 40);
     let at = find(&buf, "ready 1", 0, 160);
     click(&mut a, (at.0 + 6, at.1));
@@ -88,6 +93,7 @@ fn test_mouse_click_on_a_count_opens_its_list() {
 fn test_mouse_click_on_empty_space_changes_nothing() {
     let mut a = app();
     a.open(Target::Project("o/p".into()));
+    a.settle();
     let buf = draw(&mut a, 160, 40);
     assert_eq!(buf[(159, 1)].symbol(), " ");
     let before = (a.page.title(), a.back.len(), a.cursor().clone());
@@ -114,7 +120,9 @@ fn test_mouse_wheel_over_the_side_pane_scrolls_it_and_not_the_list() {
 fn test_mouse_wheel_over_the_list_moves_its_window_and_keeps_the_selection_in_it() {
     let mut a = app();
     a.open(Target::Project("o/p".into()));
+    a.settle();
     a.key(KeyEvent::from(KeyCode::Char('t')));
+    a.settle();
     let rows = match &a.page {
         Page::Plans(p) => p.rows.len(),
         _ => panic!("not the plans"),
@@ -147,6 +155,7 @@ fn test_mouse_right_click_after_an_open_returns_to_the_page_and_its_selection() 
 fn test_mouse_click_on_a_fact_starts_editing_it() {
     let mut a = app();
     a.open(Target::Project("o/p".into()));
+    a.settle();
     a.open_settings();
     let buf = draw(&mut a, 160, 120);
     let (x, y) = find(&buf, "  gates  ", 0, 160);
@@ -311,6 +320,7 @@ fn test_drawing_the_same_layout_again_keeps_its_generation() {
 fn test_a_release_line_opens_the_queue_for_that_release() {
     let mut a = app();
     a.open(Target::Project("o/p".into()));
+    a.settle();
     let at = find(&draw(&mut a, 160, 80), "4.2.0", 0, 44);
     click(&mut a, at);
     let Page::Browser(b) = &a.page else {
@@ -323,6 +333,7 @@ fn test_a_release_line_opens_the_queue_for_that_release() {
 fn test_a_check_line_opens_the_items_with_that_problem() {
     let mut a = app();
     a.open(Target::Project("o/p".into()));
+    a.settle();
     let at = find(&draw(&mut a, 160, 80), "1 cycle", 0, 44);
     click(&mut a, at);
     let Page::Browser(b) = &a.page else {

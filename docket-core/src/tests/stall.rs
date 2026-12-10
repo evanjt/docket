@@ -308,3 +308,34 @@ fn test_a_gating_stage_older_than_the_job_timeout_is_no_gate_run_going() {
     assert!(gate_going(now, 120, &since));
     assert!(!gate_going(now, 120, &[]));
 }
+
+fn idle_fleet() -> Input {
+    Input {
+        machines: vec![(2, 1)],
+        lead: true,
+        last_dispatch: Some(0),
+        ..Input::default()
+    }
+}
+
+#[test]
+fn test_the_ready_count_is_needed_only_by_an_idle_lead_with_a_free_slot() {
+    let now = 20 * 60;
+    assert!(needs_ready(now, 15, &idle_fleet()));
+    let no_lead = Input {
+        lead: false,
+        ..idle_fleet()
+    };
+    assert!(!needs_ready(now, 15, &no_lead));
+    let full = Input {
+        machines: vec![(2, 2)],
+        ..idle_fleet()
+    };
+    assert!(!needs_ready(now, 15, &full));
+    assert!(!needs_ready(10 * 60, 15, &idle_fleet()));
+    let never = Input {
+        last_dispatch: None,
+        ..idle_fleet()
+    };
+    assert!(!needs_ready(now, 15, &never));
+}

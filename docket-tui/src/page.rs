@@ -19,6 +19,7 @@ pub enum Page {
     Queue(Queue),
     Plans(Plans),
     Settings(Settings),
+    Cadence(Cadence),
     Help(Help),
 }
 
@@ -33,6 +34,7 @@ impl Page {
             Page::Queue(_) => "yours".into(),
             Page::Plans(_) => "plans".into(),
             Page::Settings(_) => "settings".into(),
+            Page::Cadence(_) => "cadence".into(),
             Page::Help(_) => "help".into(),
         }
     }
@@ -67,6 +69,7 @@ impl Page {
             Page::Queue(q) => Some(&q.slug),
             Page::Plans(p) => Some(&p.slug),
             Page::Settings(s) => Some(&s.slug),
+            Page::Cadence(c) => Some(&c.slug),
         }
     }
 }
@@ -101,12 +104,16 @@ pub struct ProjectData {
     /// Who leads the project; `None` when the route could not be read.
     pub lead: Option<LeadState>,
     pub machines: Vec<Machine>,
-    /// The problems `check` finds; none when the route could not be read.
-    pub problems: Vec<serde_json::Value>,
     /// The whole project's progress, as the server works it out.
     pub progress: docket_core::metrics::Progress,
     /// Opened and closed per day for the last week, oldest first.
     pub trend: Vec<(u64, u64)>,
+    /// The plan counts, the plans under way and the plans due for audit, as the server sends them.
+    pub plans: docket_core::api::Summary,
+    /// What waits on the owner, as the owner's queue lists it.
+    pub yours: Vec<Row>,
+    /// The open questions nobody has decided.
+    pub questions: usize,
 }
 
 #[derive(Clone)]
@@ -299,6 +306,44 @@ pub struct Settings {
     pub cursor: Cursor,
     /// The fact whose last value the server refused, and its words.
     pub refused: Option<(String, String)>,
+}
+
+/// The series a cadence page draws and when and how they were read.
+#[derive(Clone, Debug)]
+pub struct CadenceData {
+    /// Hour buckets over the last three days.
+    pub hours: docket_core::metrics::Cadence,
+    /// Day buckets over `days` days.
+    pub days: docket_core::metrics::Cadence,
+    pub read_at: i64,
+}
+
+/// One project's cadence: closes, depth, claim to close, gate time, send-backs and slot use.
+#[derive(Clone)]
+pub struct Cadence {
+    pub slug: String,
+    pub data: Option<CadenceData>,
+    /// The daily series reaches a year back rather than 90 days.
+    pub year: bool,
+    pub cursor: Cursor,
+}
+
+impl Cadence {
+    #[must_use]
+    pub fn new(slug: String) -> Self {
+        Self {
+            slug,
+            data: None,
+            year: false,
+            cursor: Cursor::default(),
+        }
+    }
+
+    /// The days the daily series reads.
+    #[must_use]
+    pub fn day_span(&self) -> u32 {
+        if self.year { 365 } else { 90 }
+    }
 }
 
 #[derive(Clone, Default)]

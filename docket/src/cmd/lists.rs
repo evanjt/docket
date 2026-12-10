@@ -41,9 +41,10 @@ fn opt_id(text: Option<&String>) -> Result<Option<String>> {
 /// # Errors
 /// The project cannot be resolved, or the server refuses.
 pub fn next(ctx: &mut Ctx, q: &Queue) -> Result<i32> {
-    let rows = ctx.read(
+    let answer = ctx.read(
         "/next",
         &[
+            ("full", (!ctx.json).then(|| "true".to_string())),
             ("n", Some(q.n.unwrap_or(10).to_string())),
             ("complexity", q.complexity.clone()),
             ("key", q.key.clone()),
@@ -60,8 +61,13 @@ pub fn next(ctx: &mut Ctx, q: &Queue) -> Result<i32> {
             ),
         ],
     )?;
+    let rows = if ctx.json {
+        answer.clone()
+    } else {
+        answer["rows"].clone()
+    };
     if !ctx.json
-        && let Some(why) = ctx.read("/next/halt", &[])?["halt"].as_str()
+        && let Some(why) = answer["halt"].as_str()
     {
         println!("Halt: {why}\n");
     }
@@ -75,7 +81,7 @@ pub fn next(ctx: &mut Ctx, q: &Queue) -> Result<i32> {
         }
     }
     if !ctx.json {
-        let stalls = ctx.read("/next/stalls", &[])?;
+        let stalls = &answer;
         for line in stalls["stalls"].as_array().into_iter().flatten() {
             if let Some(line) = line.as_str() {
                 println!("Stall: {line}");
@@ -105,14 +111,16 @@ pub fn todo(ctx: &mut Ctx, q: &OwnerQueue) -> Result<i32> {
         ("area", q.area.clone()),
         ("priority", q.priority.clone()),
     ];
-    let rows = ctx.read("/todo", &pairs)?;
     if ctx.json {
+        let rows = ctx.read("/todo", &pairs)?;
         ctx.emit(&items_json(&rows, &[], &["owner_group"]));
         return Ok(0);
     }
-    let waiting = ctx.read("/todo/waiting", &pairs)?["waiting"]
-        .as_u64()
-        .unwrap_or(0);
+    let mut asked = pairs.to_vec();
+    asked.push(("waiting", Some("true".to_string())));
+    let answer = ctx.read("/todo", &asked)?;
+    let rows = answer["rows"].clone();
+    let waiting = answer["waiting"].as_u64().unwrap_or(0);
     let list = rows.as_array().cloned().unwrap_or_default();
     if list.is_empty() {
         println!("Nothing waiting on you.");
@@ -304,7 +312,13 @@ pub fn print_decided_like(ctx: &mut Ctx, r: &Row, qkeys: &[String]) -> Result<()
 /// # Errors
 /// As `next`.
 pub fn questions(ctx: &mut Ctx, label: Option<&String>) -> Result<i32> {
-    let rows = ctx.read("/questions", &[("label", label.cloned())])?;
+    let rows = ctx.read(
+        "/questions",
+        &[
+            ("label", label.cloned()),
+            ("close_to", Some("true".to_string())),
+        ],
+    )?;
     if ctx.json {
         print_rows(ctx, &rows, "Nothing.");
         return Ok(0);

@@ -47,7 +47,7 @@ async fn test_scratch_database_is_dropped_with_its_guard() {
 #[tokio::test]
 async fn test_dead_process_databases_are_dropped_and_live_ones_kept() {
     let live = Scratch::bare(1).await;
-    let dead = format!("docket_test_{}_0", u32::MAX - 1);
+    let dead = format!("docket_test_{}_{}", u32::MAX - 1, std::process::id());
     let root = Database::connect(&live.admin).await.unwrap();
     root.execute_unprepared(&format!("CREATE DATABASE {dead}"))
         .await

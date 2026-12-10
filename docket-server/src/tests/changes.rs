@@ -57,7 +57,7 @@ async fn write(db: &DatabaseConnection) {
 
 /// One write transaction that wrote to the named projects.
 async fn write_to(db: &DatabaseConnection, slugs: &[&str]) {
-    let mut tx = Tx::begin(db, "devbox").await.unwrap();
+    let tx = Tx::begin(db, "devbox").await.unwrap();
     for slug in slugs {
         tx.touch_project(slug);
     }
@@ -138,4 +138,37 @@ fn test_payload_is_left_empty_when_the_slugs_would_not_fit() {
     assert_eq!(super::payload(&few), "[\"o/p\"]");
     let many = (0..2000).map(|i| format!("owner/project-{i}")).collect();
     assert_eq!(super::payload(&many), "");
+}
+
+#[tokio::test]
+async fn test_changes_name_the_project_of_an_item_a_write_touched() {
+    let s = seeded().await;
+    s.seed(
+        "INSERT INTO items (rid, project, key, num, title, state, opened_at, updated_at) \
+         VALUES (1, 'o/p', 'B', 1, 't', 'open', 'c', 'u');",
+    )
+    .await;
+    let resp = subscribe(&s.db, Some("secret")).await;
+    let mut stream = resp.into_body().into_data_stream();
+    frame(&mut stream, Duration::from_secs(2)).await.unwrap();
+
+    let mut tx = Tx::begin(&s.db, "devbox").await.unwrap();
+    tx.touch(1);
+    tx.commit().await.unwrap();
+    let change = frame(&mut stream, Duration::from_secs(3)).await.unwrap();
+    assert!(
+        change.starts_with("event: change\ndata: {\"n\":1,\"projects\":[\"o/p\"]}"),
+        "{change}"
+    );
+
+    let tx = Tx::begin(&s.db, "devbox").await.unwrap();
+    tx.event("o/p", None, "queue", None, None, None)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    let change = frame(&mut stream, Duration::from_secs(3)).await.unwrap();
+    assert!(
+        change.starts_with("event: change\ndata: {\"n\":2,\"projects\":[\"o/p\"]}"),
+        "{change}"
+    );
 }

@@ -329,7 +329,7 @@ async fn moves(d: &mut Dumped) {
         (
             "link",
             json!({ "a": ["B2"], "kind": "related", "b": "B3", "remove": true }),
-            "Link B2",
+            "Link B2; Link B3",
         ),
         ("parent", json!({ "a": ["B3"] }), "Edit B3"),
         ("add", json!({ "title": "Seen on the way" }), "Open B5"),
@@ -344,4 +344,59 @@ async fn test_dump_after_every_verb_equals_a_full_dump_and_names_the_write() {
     questions(&mut d).await;
     moves(&mut d).await;
     assert_eq!(messages(&d.page(0).await.events), d.named);
+}
+
+#[tokio::test]
+async fn test_an_edited_body_reads_back_through_show_search_and_the_dump() {
+    let mut d = Dumped::new().await;
+    d.write(
+        "new",
+        json!({ "key": "B", "title": "Glaze the bowl", "body": "Mix the slip first" }),
+    )
+    .await;
+    d.write(
+        "edit",
+        json!({ "id": "B1", "body": "Fire the kiln to cone six, see `kiln/heat.rs:9`" }),
+    )
+    .await;
+    let want = "Fire the kiln to cone six, see `kiln/heat.rs:9`";
+    let (status, shown) = d
+        .send(
+            Method::GET,
+            &format!("/show/B1?project={SLUG}"),
+            "ownerkey",
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{shown}");
+    assert_eq!(shown["body"], want);
+    let (status, found) = d
+        .send(
+            Method::GET,
+            &format!("/search?project={SLUG}&q=cone&state=any"),
+            "ownerkey",
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{found}");
+    let hits = found.as_array().unwrap();
+    assert_eq!(hits.len(), 1, "{found}");
+    assert!(
+        hits[0]["snippet"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("cone"),
+        "{found}"
+    );
+    let (_, slip) = d
+        .send(
+            Method::GET,
+            &format!("/search?project={SLUG}&q=slip&state=any"),
+            "ownerkey",
+            None,
+        )
+        .await;
+    assert_eq!(slip, json!([]));
+    let page = d.page(0).await;
+    assert_eq!(page.items[0].body, want);
 }

@@ -360,13 +360,30 @@ pub fn gate_going(now: i64, job_timeout: i64, gating_since: &[i64]) -> bool {
     gating_since.iter().any(|at| (now - at) / 60 < job_timeout)
 }
 
+/// Free slots across the machines, each `(slots, running jobs)`.
+#[must_use]
+pub fn free_slots(machines: &[(i64, i64)]) -> i64 {
+    machines.iter().map(|(s, r)| (s - r).max(0)).sum()
+}
+
+/// Whether the ready count can change a line: a lead holds the project, a slot is free and the
+/// newest dispatch is `after` minutes old at `now`. Otherwise the count is not read.
+#[must_use]
+pub fn needs_ready(now: i64, after: i64, input: &Input) -> bool {
+    input.lead
+        && free_slots(&input.machines) > 0
+        && input
+            .last_dispatch
+            .is_some_and(|last| (now - last) / 60 >= after)
+}
+
 /// The lines that say work sits idle, once it has for `after` minutes at `now` (epoch seconds): free
 /// slots and ready items under a lead that has dispatched nothing, and each build waiting to land
 /// while no gate run goes.
 #[must_use]
 pub fn stalls(now: i64, after: i64, input: &Input) -> Vec<String> {
     let mut out = Vec::new();
-    let free: i64 = input.machines.iter().map(|(s, r)| (s - r).max(0)).sum();
+    let free = free_slots(&input.machines);
     if input.lead
         && free > 0
         && input.ready > 0

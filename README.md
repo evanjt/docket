@@ -314,6 +314,48 @@ checkout written before item files carried the assignment rows keeps its cursor 
 `docket.dumpcursor`, so its next pass is a full one, and a restore refuses its older files until
 then.
 
+## Recovery
+
+Two copies can rebuild a server: a `pg_dump` of the database, and the git checkout `docket-dump`
+writes. Restore from the `pg_dump` when there is one; the git checkout is the fallback.
+
+From a custom-format `pg_dump` file (`restore.dump` here), into an empty database owned by `docket`:
+
+```bash
+psql -U postgres -c 'create role docket' -c 'create database docket owner docket'
+pg_restore -U postgres -d docket -j 4 --no-owner --role=docket --exit-on-error restore.dump
+DATABASE_URL=postgres://postgres@localhost/docket DOCKET_KEYS=keys DOCKET_LISTEN=127.0.0.1:8080 docket-server
+curl -f http://127.0.0.1:8080/health
+```
+
+The server applies any migration the restored schema lacks when it starts, so no separate step
+follows the restore. A 56 MB dump restores in about 20 s (14 s with `-j 4`).
+
+From the git checkout, when no `pg_dump` is left:
+
+```bash
+psql -U postgres -c 'create database docket owner docket'
+docket-dump --repo ~/dump --restore --database-url postgres://postgres@localhost/docket
+```
+
+This takes about two minutes for the same data, and the checkout lacks what it does not write: the
+machines, and the areas of history items, which a restore from git brings back as open ones.
+Start the server on the result as above.
+
+To check a restore, compare `docket status` and the newest event of each project against a
+running copy or the last known counts: rows after the newest event the copy holds are the ones the
+restore lacks.
+
+`measure/restore-drill.sh` rehearses the whole procedure against a throwaway container and prints
+the timings and row counts; run it before trusting a backup:
+
+```bash
+DUMP=restore.dump SERVER=target/release/docket-server JOBS=4 measure/restore-drill.sh
+```
+
+Set `GIT_DUMP` to a `docket-dump` binary to rehearse the git restore too, and `REFERENCE` to the URL
+of a newer copy to see which rows the restore lacks.
+
 ## The move onto the core
 
 The move onto the core (releases as rows, dependencies, one parent plan, an origin link, areas,

@@ -16,6 +16,16 @@ pub struct Scratch {
 const PLACEMENT_REQUIRED: &str = "SELECT EXISTS (SELECT 1 FROM information_schema.columns \
     WHERE table_name='items' AND column_name='area_id' AND is_nullable='NO')";
 
+/// Lets a seed write a search row from the id, title, body and files it names, as the table once held
+/// them: each insert into `search_text` becomes a row of `search` with the vector built from them.
+const SEARCH_TEXT_PROBE: &str = "SELECT NOT EXISTS (SELECT 1 FROM information_schema.columns \
+    WHERE table_name='search' AND column_name='title')";
+
+/// Lets a seed write an item's body on its `items` row, as the table once held it: the column is there
+/// while the seed runs, and each body it was given then moves to `item_bodies`, every item having a row.
+const BODIES_APART: &str = "SELECT to_regclass('item_bodies') IS NOT NULL AND NOT EXISTS (SELECT 1 \
+    FROM information_schema.columns WHERE table_name='items' AND column_name='body')";
+
 /// Puts an item written with no area in its project's first area, for the seeds that do not care.
 const PLACE: &str = r"
 CREATE FUNCTION seed_place() RETURNS trigger LANGUAGE plpgsql AS $$
@@ -86,12 +96,49 @@ impl Scratch {
             .expect("read whether an item's area is required")
             .and_then(|r| r.try_get_by_index(0).ok())
             .unwrap_or(false);
+        let searchable: bool = self
+            .db
+            .query_one_raw(crate::statement(SEARCH_TEXT_PROBE, vec![]))
+            .await
+            .expect("read whether the search table holds the text")
+            .and_then(|r| r.try_get_by_index(0).ok())
+            .unwrap_or(false);
+        let apart: bool = self
+            .db
+            .query_one_raw(crate::statement(BODIES_APART, vec![]))
+            .await
+            .expect("read whether the bodies are kept apart from the items")
+            .and_then(|r| r.try_get_by_index(0).ok())
+            .unwrap_or(false);
+        let sql = if apart {
+            format!(
+                "ALTER TABLE items ADD COLUMN body TEXT COLLATE \"C\";\n{sql}\n;\n\
+                 INSERT INTO item_bodies (rid, body) SELECT rid, body FROM items WHERE body IS NOT NULL \
+                 ON CONFLICT (rid) DO UPDATE SET body = EXCLUDED.body;\n\
+                 INSERT INTO item_bodies (rid) SELECT rid FROM items ON CONFLICT (rid) DO NOTHING;\n\
+                 ALTER TABLE items DROP COLUMN body;"
+            )
+        } else {
+            sql.to_string()
+        };
+        let sql = if searchable {
+            let vector = crate::search_vector("NEW.title", "NEW.id", "NEW.files", "NEW.body");
+            format!(
+                "CREATE TABLE search_text (rid BIGINT, id TEXT, title TEXT, body TEXT, files TEXT);\n\
+                 CREATE FUNCTION seed_search() RETURNS trigger LANGUAGE plpgsql AS $f$ BEGIN \
+                 INSERT INTO search (rid, files, doc) VALUES (NEW.rid, NEW.files, {vector}); RETURN NULL; END $f$;\n\
+                 CREATE TRIGGER seed_search BEFORE INSERT ON search_text FOR EACH ROW EXECUTE FUNCTION seed_search();\n\
+                 {sql}\n;\nDROP TABLE search_text; DROP FUNCTION seed_search();"
+            )
+        } else {
+            sql
+        };
         let sql = if required {
             format!(
                 "{PLACE}\n{sql}\n;\nDROP TRIGGER seed_place ON items; DROP FUNCTION seed_place();"
             )
         } else {
-            sql.to_string()
+            sql
         };
         self.db
             .execute_unprepared(&sql)

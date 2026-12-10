@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 
-use crate::member::{Tie, descendants};
+use crate::member::{Tie, below, children_of};
 use crate::word::Kind;
 
 /// The stored facts the ready queue filters and orders by; `tier` is the item's own, 0 for critical.
@@ -118,11 +118,11 @@ pub fn in_current(releases: &[String], release: Option<&str>) -> bool {
 /// The role an open item is taken by: the one owner of the rule, which the job's role follows. A
 /// plan with children is due for its audit once everything under it, at any depth, is closed; before
 /// that it belongs to no role. A question without its decision belongs to the owner.
-fn role_of(c: &Candidate, ties: &[Tie], open: &HashSet<i64>) -> Option<Role> {
+fn role_of(c: &Candidate, children: &HashMap<i64, Vec<i64>>, open: &HashSet<i64>) -> Option<Role> {
     match c.kind {
         Kind::Work => Some(Role::Work),
         Kind::Audit => {
-            let under = descendants(ties, c.rid);
+            let under = below(children, c.rid);
             if under.is_empty() {
                 Some(Role::Plan)
             } else if under.is_disjoint(open) {
@@ -160,13 +160,18 @@ fn unblocked(deps: &[(i64, i64)], open: &HashSet<i64>) -> HashMap<i64, usize> {
     out
 }
 
-fn takeable(c: &Candidate, f: &Filter, ties: &[Tie], open: &HashSet<i64>) -> bool {
+fn takeable(
+    c: &Candidate,
+    f: &Filter,
+    children: &HashMap<i64, Vec<i64>>,
+    open: &HashSet<i64>,
+) -> bool {
     c.open
         && c.turn == Some("agent")
         && !c.claimed
         && !c.waiting
         && !c.kind.is_retired_plan()
-        && role_of(c, ties, open).is_some_and(|r| f.roles.is_empty() || f.roles.contains(&r))
+        && role_of(c, children, open).is_some_and(|r| f.roles.is_empty() || f.roles.contains(&r))
         && f.under.is_none_or(|u| u.contains(&c.rid))
         && f.complexity.is_none_or(|x| c.complexity == Some(x))
         && f.key.is_none_or(|k| c.key == k)
@@ -186,15 +191,16 @@ fn takeable(c: &Candidate, f: &Filter, ties: &[Tie], open: &HashSet<i64>) -> boo
 pub fn next(items: &[Candidate], ties: &[Tie], filter: &Filter, limit: usize) -> Vec<Ranked> {
     let open: HashSet<i64> = items.iter().filter(|c| c.open).map(|c| c.rid).collect();
     let unblocks = unblocked(filter.dependencies, &open);
+    let children = children_of(ties);
     let mut rows: Vec<Ranked> = items
         .iter()
-        .filter(|c| takeable(c, filter, ties, &open))
+        .filter(|c| takeable(c, filter, &children, &open))
         .filter(|c| filter.priority.is_none_or(|p| c.tier <= p))
         .filter_map(|c| {
             Some(Ranked {
                 rid: c.rid,
                 tier: c.tier,
-                role: role_of(c, ties, &open)?,
+                role: role_of(c, &children, &open)?,
                 unblocks: unblocks.get(&c.rid).copied().unwrap_or(0),
             })
         })

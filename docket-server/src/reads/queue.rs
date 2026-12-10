@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::sync::Arc;
 
 use axum::extract::{Extension, Query, State};
 use axum::{Json, http::StatusCode};
@@ -12,14 +13,15 @@ use docket_core::item::turn_of;
 use docket_core::member::{Edge, Tie, descendants};
 use docket_core::pace::epoch;
 use docket_core::queue::{Candidate, Filter, Ranked, Role, next as queue};
-use docket_core::stall::{Input, gate_going, stalls as stalls_of};
+use docket_core::stall::{Input, gate_going, needs_ready, stalls as stalls_of};
 use docket_core::word::{JobEnd, Kind, PRIORITIES};
 
 use crate::auth::Caller;
 use crate::reads::public::{
-    Failure, failure, internal, item_of, items_where, marks, member_counts, one_of, project_of,
-    public, sql, word_of,
+    Failure, Shaped, asked, failure, internal, item_of, items_where, marks, member_counts, one_of,
+    project_of, public_many, sql, word_of,
 };
+use crate::reads::shared::{self, Boards};
 use crate::store::held_in;
 use crate::verbs::graph::{open_dependencies, waits};
 use docket_core::word::kind_of_type;
@@ -38,9 +40,10 @@ struct Slim {
     opened_at: String,
     area_priority: Option<String>,
     area: Option<String>,
+    parent_rid: Option<i64>,
 }
 
-struct Board {
+pub struct Board {
     items: Vec<Slim>,
     ties: Vec<Tie>,
     /// The open items their dependencies hold.
@@ -49,45 +52,39 @@ struct Board {
     held: HashMap<i64, Held>,
 }
 
-#[derive(FromQueryResult)]
-struct TieRow {
-    rid: i64,
-    kind: String,
-    to_rid: i64,
+/// The item statement of the board: release and area names come through joins, not per-row subqueries.
+pub(crate) const BOARD_ITEMS: &str = "SELECT items.rid, items.key, items.type AS item_type, items.state, \
+     items.decision IS NOT NULL AS decided, items.complexity, r.name AS release, items.priority, \
+     items.opened_at, a.priority AS area_priority, a.name AS area, items.parent_rid \
+     FROM items LEFT JOIN releases r ON r.id=items.release_id \
+     LEFT JOIN areas a ON a.id=items.area_id WHERE items.project=? ORDER BY items.rid";
+
+/// The queue board of `slug` at its board version, shared with every read of that version.
+async fn shared_board(
+    db: &DatabaseConnection,
+    boards: &Boards,
+    slug: &str,
+) -> Result<Arc<Board>, Failure> {
+    let version = shared::version(db, slug).await.map_err(|e| internal(&e))?;
+    boards.queue.get(slug, version, || board(db, slug)).await
 }
 
-/// Every item of a project and every item-to-item link leaving one.
+/// Every item of a project and its parent edges; the queue reads no other link.
 async fn board(db: &DatabaseConnection, slug: &str) -> Result<Board, Failure> {
-    let items = Slim::find_by_statement(sql(
-        "SELECT rid, key, type AS item_type, state, decision IS NOT NULL AS decided, complexity, \
-         (SELECT r.name FROM releases r WHERE r.id=items.release_id) AS release, priority, opened_at, \
-         (SELECT a.priority FROM areas a WHERE a.id=items.area_id) AS area_priority, \
-         (SELECT a.name FROM areas a WHERE a.id=items.area_id) AS area \
-         FROM items WHERE project=? ORDER BY rid",
-        vec![slug.into()],
-    ))
-    .all(db)
-    .await
-    .map_err(|e| internal(&e))?;
-    let ties = TieRow::find_by_statement(sql(
-        "SELECT l.rid, l.kind, l.to_rid FROM links l JOIN items i ON i.rid=l.rid \
-         WHERE i.project=? AND l.kind IN ('related', 'origin') AND l.to_rid IS NOT NULL \
-         UNION ALL SELECT rid, 'parent', parent_rid FROM items WHERE project=? AND parent_rid IS NOT NULL \
-         ORDER BY 1, 2, 3",
-        vec![slug.into(), slug.into()],
-    ))
-    .all(db)
-    .await
-    .map_err(|e| internal(&e))?
-    .into_iter()
-    .filter_map(|t| {
-        Some(Tie {
-            rid: t.rid,
-            edge: Edge::parse(&t.kind)?,
-            to: t.to_rid,
+    let items = Slim::find_by_statement(sql(BOARD_ITEMS, vec![slug.into()]))
+        .all(db)
+        .await
+        .map_err(|e| internal(&e))?;
+    let ties = items
+        .iter()
+        .filter_map(|i| {
+            Some(Tie {
+                rid: i.rid,
+                edge: Edge::Parent,
+                to: i.parent_rid?,
+            })
         })
-    })
-    .collect();
+        .collect();
     let waiting = waits(db, slug)
         .await
         .map_err(|e| internal(&e))?
@@ -151,6 +148,9 @@ pub struct NextQuery {
     priority: Option<String>,
     #[serde(default)]
     current_release: bool,
+    /// Answer `{rows, halt, stalls}`: the rows with what `/next/halt` and `/next/stalls` give.
+    #[serde(default)]
+    full: bool,
 }
 
 fn ten() -> usize {
@@ -204,16 +204,38 @@ pub(crate) async fn under_cond(
 /// 400 for a choice outside its options, 404 for an unknown project or `under` id.
 pub async fn next(
     State(db): State<DatabaseConnection>,
+    Extension(boards): Extension<Boards>,
     Query(q): Query<NextQuery>,
 ) -> Result<Json<Value>, Failure> {
-    let (board, picked) = picked(&db, &q).await?;
-    Ok(Json(Value::Array(
-        shaped(&db, &q.project, &board, picked).await?,
-    )))
+    let board = board_of(&db, &boards, &q).await?;
+    let picked = picked(&db, &q, &board).await?;
+    let rows = shaped(&db, &q.project, &board, picked).await?;
+    if q.full {
+        return Ok(Json(json!({
+            "rows": rows,
+            "halt": halt_of(&db, &q.project).await?,
+            "stalls": stall_lines(&db, &boards, &q.project, Some(&board)).await?,
+        })));
+    }
+    Ok(Json(Value::Array(rows)))
 }
 
-/// The board and the queue's rows for a `next` query, before they are shaped for the reader.
-async fn picked(db: &DatabaseConnection, q: &NextQuery) -> Result<(Board, Vec<Ranked>), Failure> {
+/// The queue board of a `next` query's project, after its filters are checked.
+async fn board_of(
+    db: &DatabaseConnection,
+    boards: &Boards,
+    q: &NextQuery,
+) -> Result<Arc<Board>, Failure> {
+    project_of(db, &q.project).await?;
+    shared_board(db, boards, &q.project).await
+}
+
+/// The queue's rows for a `next` query over the board, before they are shaped for the reader.
+async fn picked(
+    db: &DatabaseConnection,
+    q: &NextQuery,
+    board: &Board,
+) -> Result<Vec<Ranked>, Failure> {
     let db = db.clone();
     one_of(
         "complexity",
@@ -226,10 +248,8 @@ async fn picked(db: &DatabaseConnection, q: &NextQuery) -> Result<(Board, Vec<Ra
         roles.extend(Role::parse(name));
     }
     one_of("priority", q.priority.as_deref(), PRIORITIES)?;
-    project_of(&db, &q.project).await?;
-    let board = board(&db, &q.project).await?;
     let under = match &q.under {
-        Some(id) => Some(rids_under(&db, &board, &q.project, id).await?),
+        Some(id) => Some(rids_under(&db, board, &q.project, id).await?),
         None => None,
     };
     let key = q.key.as_deref().map(str::to_uppercase);
@@ -253,7 +273,7 @@ async fn picked(db: &DatabaseConnection, q: &NextQuery) -> Result<(Board, Vec<Ra
         .await
         .map_err(|e| internal(&e))?;
     if let Some(repo) = q.repo.as_deref() {
-        let in_repo = repo_items(&db, &q.project, &board, repo).await?;
+        let in_repo = repo_items(&db, &q.project, board, repo).await?;
         labelled = Some(match labelled {
             Some(l) => l.intersection(&in_repo).copied().collect(),
             None => in_repo,
@@ -276,9 +296,8 @@ async fn picked(db: &DatabaseConnection, q: &NextQuery) -> Result<(Board, Vec<Ra
         current_release_only: q.current_release,
         dependencies: &dependencies,
     };
-    let candidates: Vec<Candidate> = board.items.iter().map(|r| candidate(r, &board)).collect();
-    let picked = queue(&candidates, &board.ties, &filter, q.n);
-    Ok((board, picked))
+    let candidates: Vec<Candidate> = board.items.iter().map(|r| candidate(r, board)).collect();
+    Ok(queue(&candidates, &board.ties, &filter, q.n))
 }
 
 /// The items of the board changing the repository `repo`: by their nearest repo label, else the
@@ -325,24 +344,24 @@ async fn shaped(
     let by_rid: HashMap<i64, _> = rows.into_iter().map(|r| (r.rid, r)).collect();
     let counts = member_counts(db, slug).await.map_err(|e| internal(&e))?;
     let overlaps = overlaps_of(db, slug, &picked).await?;
-    let mut out = Vec::with_capacity(picked.len());
-    for ranked in picked {
+    let mut shaped = Vec::with_capacity(picked.len());
+    for ranked in &picked {
         let Some(row) = by_rid.get(&ranked.rid) else {
             return Err(failure(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 &format!("rid {} vanished", ranked.rid),
             ));
         };
-        let open = counts.get(&ranked.rid).copied().unwrap_or_default();
-        let mut row = public(
-            db,
-            kind_of_type(&row.item_type),
-            row.clone(),
-            open,
-            Some(ranked.tier),
-        )
-        .await
-        .map_err(|e| internal(&e))?;
+        shaped.push(Shaped {
+            kind: kind_of_type(&row.item_type),
+            members: counts.get(&ranked.rid).copied().unwrap_or_default(),
+            row: row.clone(),
+            tier: Some(ranked.tier),
+        });
+    }
+    let views = public_many(db, shaped).await.map_err(|e| internal(&e))?;
+    let mut out = Vec::with_capacity(picked.len());
+    for (ranked, mut row) in picked.into_iter().zip(views) {
         row.insert("role".into(), json!(ranked.role.job()));
         row.insert("unblocks".into(), json!(ranked.unblocks));
         let (by, file) = match overlaps.get(&ranked.rid) {
@@ -455,22 +474,25 @@ pub async fn halt(
     Query(q): Query<InProject>,
 ) -> Result<Json<Value>, Failure> {
     project_of(&db, &q.project).await?;
+    Ok(Json(json!({ "halt": halt_of(&db, &q.project).await? })))
+}
+
+/// The reason to stop working the queue, or null.
+async fn halt_of(db: &DatabaseConnection, slug: &str) -> Result<Value, Failure> {
     let rows = Ended::find_by_statement(sql(
         "SELECT a.outcome FROM assignments a JOIN items i ON i.rid=a.rid \
          WHERE i.project=? AND a.kind='claim' AND a.ended_at IS NOT NULL AND a.outcome IS NOT NULL \
          ORDER BY a.ended_at DESC, a.id DESC LIMIT 3",
-        vec![q.project.clone().into()],
+        vec![slug.into()],
     ))
-    .all(&db)
+    .all(db)
     .await
     .map_err(|e| internal(&e))?;
     let outcomes: Vec<Outcome> = rows
         .iter()
         .filter_map(|r| Outcome::parse(&r.outcome))
         .collect();
-    Ok(Json(
-        json!({ "halt": docket_core::assignment::halt(&outcomes) }),
-    ))
+    Ok(json!(docket_core::assignment::halt(&outcomes)))
 }
 
 /// `GET /next/stalls`: the lines that say a free slot and a ready item sit idle under a lead, or a
@@ -480,16 +502,25 @@ pub async fn halt(
 /// 404 for an unknown project.
 pub async fn stalls(
     State(db): State<DatabaseConnection>,
+    Extension(boards): Extension<Boards>,
     Query(q): Query<InProject>,
 ) -> Result<Json<Value>, Failure> {
     project_of(&db, &q.project).await?;
     Ok(Json(
-        json!({ "stalls": stall_lines(&db, &q.project).await? }),
+        json!({ "stalls": stall_lines(&db, &boards, &q.project, None).await? }),
     ))
 }
 
 /// The stall lines of a project that exists, as `/next/stalls` and `/status` serve them.
-async fn stall_lines(db: &DatabaseConnection, slug: &str) -> Result<Vec<String>, Failure> {
+///
+/// The ready queue is ranked from `board` when given, else from a board built when a line could
+/// read the count.
+async fn stall_lines(
+    db: &DatabaseConnection,
+    boards: &Boards,
+    slug: &str,
+    board: Option<&Board>,
+) -> Result<Vec<String>, Failure> {
     let db = db.clone();
     let q = InProject {
         project: slug.to_string(),
@@ -536,9 +567,29 @@ async fn stall_lines(db: &DatabaseConnection, slug: &str) -> Result<Vec<String>,
         .filter_map(|l| epoch(&l.at))
         .collect();
     let gate_running = gate_going(now, job_timeout, &gating);
-    let ready = picked(
-        &db,
-        &NextQuery {
+    let lead = crate::lead::held(&db, slug).await.map_err(lift)?;
+    let mut input = Input {
+        machines: machines
+            .iter()
+            .map(|m| {
+                let used = claims
+                    .iter()
+                    .filter(|c| c.running() && c.machine.as_deref() == Some(m.name.as_str()))
+                    .count();
+                (m.slots, i64::try_from(used).unwrap_or(0))
+            })
+            .collect(),
+        ready: 0,
+        lead: lead.is_some(),
+        last_dispatch: last_dispatch.max(lead.as_ref().and_then(|l| epoch(&l.since))),
+        landing: claims
+            .iter()
+            .filter_map(|c| Some((c.id.clone(), c.waiting_since()?)))
+            .collect(),
+        gate_running,
+    };
+    if needs_ready(now, after, &input) {
+        let q = NextQuery {
             project: slug.to_string(),
             n: usize::MAX,
             complexity: None,
@@ -552,36 +603,19 @@ async fn stall_lines(db: &DatabaseConnection, slug: &str) -> Result<Vec<String>,
             role: None,
             priority: None,
             current_release: false,
-        },
-    )
-    .await?
-    .1
-    .len();
-    let lead = crate::lead::held(&db, slug).await.map_err(lift)?;
-    let input = Input {
-        machines: machines
-            .iter()
-            .map(|m| {
-                let used = claims
-                    .iter()
-                    .filter(|c| c.running() && c.machine.as_deref() == Some(m.name.as_str()))
-                    .count();
-                (m.slots, i64::try_from(used).unwrap_or(0))
-            })
-            .collect(),
-        ready,
-        lead: lead.is_some(),
-        last_dispatch: last_dispatch.max(lead.as_ref().and_then(|l| epoch(&l.since))),
-        landing: claims
-            .iter()
-            .filter_map(|c| Some((c.id.clone(), c.waiting_since()?)))
-            .collect(),
-        gate_running,
-    };
+            full: false,
+        };
+        input.ready = match board {
+            Some(board) => picked(&db, &q, board).await?.len(),
+            None => picked(&db, &q, &*board_of(&db, boards, &q).await?)
+                .await?
+                .len(),
+        };
+    }
     Ok(stalls_of(now, after, &input))
 }
 
-fn lift(f: crate::verbs::Failure) -> Failure {
+pub(crate) fn lift(f: crate::verbs::Failure) -> Failure {
     use crate::verbs::Failure as V;
     match f {
         V::NotFound(t) => failure(StatusCode::NOT_FOUND, &t),
@@ -648,6 +682,15 @@ struct Ended {
     outcome: String,
 }
 
+#[derive(Deserialize)]
+pub struct StatusQuery {
+    project: String,
+    /// Also carry `summary`, `metrics` (the release's), `whole` (the project's), `yours` and
+    /// `next` (the first 8), the answers of the routes that serve them.
+    #[serde(default)]
+    full: bool,
+}
+
 /// `docket status --json`: the flow counts over the tickets and over every item by key. The host is
 /// the caller's.
 ///
@@ -656,10 +699,11 @@ struct Ended {
 pub async fn status(
     State(db): State<DatabaseConnection>,
     Extension(caller): Extension<Caller>,
-    Query(q): Query<InProject>,
+    Extension(boards): Extension<Boards>,
+    Query(q): Query<StatusQuery>,
 ) -> Result<Json<Value>, Failure> {
     project_of(&db, &q.project).await?;
-    let board = board(&db, &q.project).await?;
+    let board = shared_board(&db, &boards, &q.project).await?;
     let open = member_counts(&db, &q.project)
         .await
         .map_err(|e| internal(&e))?;
@@ -679,12 +723,48 @@ pub async fn status(
         })
         .collect();
     let (total, by_key) = tally(words);
-    Ok(Json(json!({
+    let mut out = json!({
         "project": q.project,
         "host": caller.host,
         "total": total.values().sum::<u64>(),
         "by_word": total,
         "by_key": by_key,
-        "stalls": stall_lines(&db, &q.project).await?,
-    })))
+        "stalls": stall_lines(&db, &boards, &q.project, Some(&board)).await?,
+    });
+    if q.full {
+        let project = json!({ "project": q.project });
+        let Json(summary) = crate::reads::board::summary(
+            State(db.clone()),
+            Extension(boards.clone()),
+            asked(&project)?,
+        )
+        .await
+        .map_err(lift)?;
+        let scoped = |scope: &str| json!({ "project": q.project, "scope": scope });
+        let metrics = crate::reads::metrics::metrics(
+            State(db.clone()),
+            Extension(boards.clone()),
+            asked(&scoped("release"))?,
+        )
+        .await;
+        let whole = crate::reads::metrics::metrics(
+            State(db.clone()),
+            Extension(boards.clone()),
+            asked(&scoped("project"))?,
+        )
+        .await;
+        let Json(yours) = crate::reads::lists::todo(State(db.clone()), asked(&project)?).await?;
+        let Json(next) = next(
+            State(db.clone()),
+            Extension(boards.clone()),
+            asked(&json!({ "project": q.project, "n": 8 }))?,
+        )
+        .await?;
+        out["summary"] = summary;
+        out["metrics"] = metrics.map_or(Value::Null, |Json(v)| v);
+        out["whole"] = whole.map_or(Value::Null, |Json(v)| v);
+        out["yours"] = yours;
+        out["next"] = next;
+    }
+    Ok(Json(out))
 }

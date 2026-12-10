@@ -686,3 +686,23 @@ fn test_owner_queue_narrows_to_one_area_ignoring_case() {
     };
     assert_eq!(owner_ids(&owner_queue(&rows, &kites)), vec![2]);
 }
+
+#[test]
+fn test_next_over_many_plans_and_ties_walks_one_children_map() {
+    // Scenario: 2,000 open plans, each with one open child, among 50,000 parent ties.
+    // Expected behaviour: the ranking finishes well inside a second and keeps the rows.
+    let mut items = Vec::new();
+    let mut ties = Vec::new();
+    for i in 1..=2000 {
+        items.push(item(i, "A", Kind::Audit));
+        items.push(item(10_000 + i, "B", Kind::Work));
+        ties.extend(parent(10_000 + i, i));
+    }
+    for i in 0..48_000 {
+        ties.extend(parent(100_000 + i, 99));
+    }
+    let started = std::time::Instant::now();
+    let rows = next(&items, &ties, &Filter::default(), 5000);
+    assert!(started.elapsed() < std::time::Duration::from_secs(1));
+    assert_eq!(rows.len(), 2000);
+}

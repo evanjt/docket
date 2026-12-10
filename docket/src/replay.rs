@@ -35,6 +35,36 @@ pub fn record(repo: &Path, branch: &str, base: &str) -> Result<(), String> {
 pub fn forget(repo: &Path, branch: &str) {
     let _ = git(repo, &["update-ref", "-d", &base_ref(branch)]);
     let _ = git(repo, &["update-ref", "-d", &gated_ref(branch)]);
+    unpark(repo, branch);
+}
+
+/// The hidden refs holding a build's old tip and the base it was taken from while a rebase of it
+/// is unfinished, beside its base.
+fn parked_refs(branch: &str) -> (String, String) {
+    (
+        format!("refs/docket/old-tip/{branch}"),
+        format!("refs/docket/old-base/{branch}"),
+    )
+}
+
+/// `tip` and its `base` recorded as the change a rebase of `branch` is carrying, so a rebase left
+/// unfinished, which leaves the branch on the head, loses nothing.
+fn park(repo: &Path, branch: &str, tip: &str, base: &str) -> Result<(), String> {
+    let (tip_ref, base_ref) = parked_refs(branch);
+    git(repo, &["update-ref", &tip_ref, tip])?;
+    git(repo, &["update-ref", &base_ref, base]).map(|_| ())
+}
+
+/// The change a rebase of `branch` left unfinished, as its old tip and base.
+fn parked(repo: &Path, branch: &str) -> Option<(String, String)> {
+    let (tip_ref, base_ref) = parked_refs(branch);
+    Some((commit_of(repo, &tip_ref)?, commit_of(repo, &base_ref)?))
+}
+
+fn unpark(repo: &Path, branch: &str) {
+    let (tip_ref, base_ref) = parked_refs(branch);
+    let _ = git(repo, &["update-ref", "-d", &tip_ref]);
+    let _ = git(repo, &["update-ref", "-d", &base_ref]);
 }
 
 /// The hidden ref the tree a build's job gated is recorded under, beside its base.
@@ -134,6 +164,9 @@ pub struct Pinned {
 pub enum Replayed {
     /// The build is the worktree's new head, one commit whose only parent is the old head.
     Clean { sha: String, pins: Vec<Pinned> },
+    /// The replay changes no file of the head: nothing was committed and the worktree is on the
+    /// head as it was.
+    Unchanged,
     /// The replay stopped on these files, its conflict markers in the worktree and the
     /// cherry-pick in progress.
     Conflict {
@@ -169,6 +202,7 @@ pub fn replay(
 
 /// The prepared commit cherry-picked onto `tree`'s head.
 fn pick(tree: &Path, p: &Prepared) -> Result<Replayed, String> {
+    let before = git(tree, &["rev-parse", "HEAD"])?;
     let mut args = NO_HOOKS.to_vec();
     args.extend([
         "cherry-pick",
@@ -188,6 +222,11 @@ fn pick(tree: &Path, p: &Prepared) -> Result<Replayed, String> {
         });
     }
     let sha = git(tree, &["rev-parse", "HEAD"])?;
+    let trees = |c: &str| git(tree, &["rev-parse", &format!("{c}^{{tree}}")]);
+    if trees(&sha)? == trees(&before)? {
+        git(tree, &["reset", "--hard", "--quiet", &before])?;
+        return Ok(Replayed::Unchanged);
+    }
     Ok(Replayed::Clean {
         sha,
         pins: p.pins.clone(),
@@ -299,22 +338,33 @@ pub fn carry_in(
         ));
     }
     let head = commit_of(tree, onto).ok_or_else(|| format!("no commit {onto}"))?;
-    let tip = tip_of(tree, branch)?;
-    let base = base_of(tree, branch, &head)?;
-    if base.sha == head && !has_merges(tree, &head, &tip) {
+    let mut tip = tip_of(tree, branch)?;
+    let mut base = base_of(tree, branch, &head)?.sha;
+    // A branch at or behind the head after an unfinished rebase holds none of its change: the
+    // recorded old tip is the change.
+    if let Some((old_tip, old_base)) = parked(repo, branch).filter(|_| ancestor(tree, &tip, &head))
+    {
+        tip = old_tip;
+        base = old_base;
+    }
+    if base == head && !has_merges(tree, &head, &tip) {
         record(tree, branch, &head)?;
         return Ok((Vec::new(), tip));
     }
     let message = subject(tree, &tip)?;
-    let p = match prepare(tree, repo, &base.sha, &tip, &head, &message)? {
+    let p = match prepare(tree, repo, &base, &tip, &head, &message)? {
         Ok(p) => p,
         Err(files) => return Ok((files, tip)),
     };
+    park(repo, branch, &tip, &base)?;
     git(tree, &["reset", "--hard", "--quiet", &head])?;
     record(tree, branch, &head)?;
     let files = match pick(tree, &p)? {
         Replayed::Conflict { files, .. } | Replayed::Inside { files } => files,
-        Replayed::Clean { .. } => Vec::new(),
+        Replayed::Clean { .. } | Replayed::Unchanged => {
+            unpark(repo, branch);
+            Vec::new()
+        }
     };
     for pin in &p.pins {
         git(&pin.dir, &["branch", "-f", branch, &pin.sha])?;

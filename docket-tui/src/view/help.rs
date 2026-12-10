@@ -64,8 +64,9 @@ Keys
   F                      filter the queue: release:7.2.0 priority:high key:B complexity:low under:A7 area:kites
   Space                  open or close a row's children in the plans; in the other lists, as x
   PgUp / PgDn            scroll
+  y                      on the cadence page, the daily series over 90 days or a year
   m                      on a project, every move of the last day or the last five
-  g home   o yours   t plans   S settings   ? this page   . read everything again   q quit
+  g home   o yours   t plans   p cadence   S settings   ? this page   . read everything again   q quit
 
 Mouse
 

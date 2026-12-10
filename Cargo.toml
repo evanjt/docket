@@ -17,16 +17,17 @@ rand = "0.9"
 ratatui = "0.29"
 regex = "1.13"
 aho-corasick = "1.1"
-reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls"] }
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls", "gzip"] }
 sea-orm = { version = "2.0.0", default-features = false, features = ["sqlx-postgres", "runtime-tokio-rustls", "macros", "with-json"] }
 sea-orm-migration = { version = "2.0.0", default-features = false, features = ["sqlx-postgres", "runtime-tokio-rustls"] }
 serde = { version = "1.0.228", features = ["derive"] }
 serde_json = "1.0.149"
+serde_urlencoded = "0.7.1"
 semver = "1.0.28"
 subtle = "2.6"
 tokio = { version = "1.52.3", features = ["macros", "rt-multi-thread", "net"] }
 tower = { version = "0.5.2", features = ["util"] }
-tower-http = { version = "0.6", features = ["fs"] }
+tower-http = { version = "0.6", features = ["fs", "compression-gzip", "compression-br"] }
 utoipa = "5.5.0"
 utoipa-axum = "0.2.0"
 

@@ -347,6 +347,13 @@ pub struct TimeSpent {
 #[must_use]
 pub fn time_spent(spans: &[Span], now: i64) -> TimeSpent {
     let mut out = TimeSpent::default();
+    let mut starts: HashMap<&str, Vec<i64>> = HashMap::new();
+    for s in spans {
+        starts.entry(s.item.as_str()).or_default().push(s.start);
+    }
+    for v in starts.values_mut() {
+        v.sort_unstable();
+    }
     for s in spans {
         let len = (s.end.unwrap_or(now) - s.start).max(0);
         match (s.kind, &s.runner) {
@@ -355,11 +362,8 @@ pub fn time_spent(spans: &[Span], now: i64) -> TimeSpent {
             (Kind::Claim, None) => out.person += len,
         }
         if let (Kind::Claim, Some(Outcome::Blocked), Some(end)) = (s.kind, s.outcome, s.end) {
-            let next = spans
-                .iter()
-                .filter(|o| o.item == s.item && o.start >= end)
-                .map(|o| o.start)
-                .min();
+            let item = &starts[s.item.as_str()];
+            let next = item.get(item.partition_point(|&t| t < end)).copied();
             out.blocked += (next.or(s.settled).unwrap_or(now) - end).max(0);
         }
     }
@@ -605,6 +609,260 @@ pub fn release_rows<S: std::hash::BuildHasher>(
             }
         })
         .collect()
+}
+
+/// The width of a cadence bucket.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Step {
+    Hour,
+    Day,
+}
+
+impl Step {
+    /// The step named `hour` or `day`.
+    #[must_use]
+    pub fn parse(word: &str) -> Option<Step> {
+        match word {
+            "hour" => Some(Step::Hour),
+            "day" => Some(Step::Day),
+            _ => None,
+        }
+    }
+
+    #[must_use]
+    pub fn word(self) -> &'static str {
+        match self {
+            Step::Hour => "hour",
+            Step::Day => "day",
+        }
+    }
+
+    /// Seconds in one bucket.
+    #[must_use]
+    pub fn seconds(self) -> i64 {
+        match self {
+            Step::Hour => 3600,
+            Step::Day => DAY,
+        }
+    }
+
+    /// The most buckets one answer holds: 31 days of hours, 366 days.
+    #[must_use]
+    pub fn most(self) -> u32 {
+        match self {
+            Step::Hour => 31 * 24,
+            Step::Day => 366,
+        }
+    }
+}
+
+/// One item's time as open: from when it was opened to when it settled, none while it is open.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Life {
+    pub opened: i64,
+    pub settled: Option<i64>,
+}
+
+/// One item's time waiting on other items: from its earliest dependency to when the last item it
+/// waits on settled, none while one of them is open.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Wait {
+    pub from: i64,
+    pub until: Option<i64>,
+}
+
+/// A claim or a job as a stretch of time; none for the end is under way now.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Stretch {
+    /// The machine a job ran on.
+    pub machine: Option<String>,
+    pub start: i64,
+    pub end: Option<i64>,
+    /// How a claim ended.
+    pub outcome: Option<Outcome>,
+}
+
+/// What a cadence series is drawn from.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Records {
+    pub lives: Vec<Life>,
+    /// When each close happened.
+    pub closes: Vec<i64>,
+    /// When each drop happened.
+    pub drops: Vec<i64>,
+    pub claims: Vec<Stretch>,
+    pub jobs: Vec<Stretch>,
+    /// Each gate run as its start and end.
+    pub gates: Vec<(i64, i64)>,
+    /// The items that wait on others. A wait removed before its item settled is not kept, so the
+    /// waiting series is a floor for the past and exact for now.
+    pub waits: Vec<Wait>,
+}
+
+/// The cadence of a project: one entry per bucket in each array, oldest first. A bucket with nothing
+/// in it reads 0.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Cadence {
+    /// Epoch seconds at which the first bucket starts.
+    pub start: i64,
+    pub step: String,
+    pub closed: Vec<u64>,
+    pub opened: Vec<u64>,
+    pub dropped: Vec<u64>,
+    /// Items open when the bucket ends.
+    pub open: Vec<u64>,
+    /// Items waiting on open items when the bucket ends, from their dependencies. A wait removed
+    /// before its item settled is not kept, so this is a floor for the past and exact for now.
+    pub waiting: Vec<u64>,
+    /// `open` less `claimed` less `waiting`, floored at 0.
+    pub ready: Vec<u64>,
+    /// Claims held at any moment of the bucket.
+    pub claimed: Vec<u64>,
+    /// Jobs running at any moment of the bucket.
+    pub running: Vec<u64>,
+    /// `running` by machine.
+    pub running_by_machine: BTreeMap<String, Vec<u64>>,
+    pub landed: Vec<u64>,
+    /// Claims that ended with the gate sending the build back.
+    pub sent_back: Vec<u64>,
+    /// Claims that ended failed or in conflict.
+    pub failed: Vec<u64>,
+    /// Seconds from claim to close, over the landed claims ending in the bucket.
+    pub claim_close_p50: Vec<i64>,
+    pub claim_close_p90: Vec<i64>,
+    /// Seconds a gate run took, over the runs starting in the bucket.
+    pub gate_p50: Vec<i64>,
+}
+
+/// The value at a rank of the sorted seconds, 0 for none; `per_cent` of 50 is the median.
+fn percentile(seconds: &mut [i64], per_cent: usize) -> i64 {
+    if seconds.is_empty() {
+        return 0;
+    }
+    seconds.sort_unstable();
+    let rank = (seconds.len() * per_cent).div_ceil(100).max(1);
+    seconds[rank - 1]
+}
+
+/// Per bucket, how many of `spans` (a start and an end, none while under way) are on at the bucket's
+/// end.
+fn depth<T>(
+    n: usize,
+    start: i64,
+    width: i64,
+    spans: &[T],
+    of: impl Fn(&T) -> (i64, Option<i64>),
+) -> Vec<u64> {
+    (0..n)
+        .map(|b| {
+            let ends = start + (b as i64 + 1) * width;
+            spans
+                .iter()
+                .map(&of)
+                .filter(|&(from, until)| from < ends && until.is_none_or(|u| u >= ends))
+                .count() as u64
+        })
+        .collect()
+}
+
+/// The cadence over the `buckets` ending with the bucket of `now`.
+#[must_use]
+pub fn cadence(records: &Records, now: i64, step: Step, buckets: u32) -> Cadence {
+    let width = step.seconds();
+    let n = buckets.clamp(1, step.most()) as usize;
+    let start = (now.div_euclid(width) - n as i64 + 1) * width;
+    let at = |t: i64| {
+        usize::try_from((t - start).div_euclid(width))
+            .ok()
+            .filter(|b| *b < n)
+    };
+    let count = |times: &[i64]| {
+        let mut out = vec![0u64; n];
+        for b in times.iter().filter_map(|t| at(*t)) {
+            out[b] += 1;
+        }
+        out
+    };
+    let held = |stretches: &[&Stretch]| {
+        let mut out = vec![0u64; n];
+        for s in stretches {
+            let end = s.end.unwrap_or(now).max(s.start + 1);
+            let first = usize::try_from((s.start - start).div_euclid(width)).unwrap_or(0);
+            let last = usize::try_from((end - 1 - start).div_euclid(width)).unwrap_or(0);
+            for slot in out.iter_mut().take(last + 1).skip(first) {
+                *slot += 1;
+            }
+        }
+        out
+    };
+    let ended_as = |wanted: &[Outcome]| {
+        let times: Vec<i64> = records
+            .claims
+            .iter()
+            .filter(|c| c.outcome.is_some_and(|o| wanted.contains(&o)))
+            .filter_map(|c| c.end)
+            .collect();
+        count(&times)
+    };
+    let mut landed_for = vec![Vec::new(); n];
+    for c in &records.claims {
+        if let (Some(Outcome::Landed), Some(end)) = (c.outcome, c.end)
+            && let Some(b) = at(end)
+        {
+            landed_for[b].push((end - c.start).max(0));
+        }
+    }
+    let mut gate_for = vec![Vec::new(); n];
+    for &(from, to) in &records.gates {
+        if let Some(b) = at(from) {
+            gate_for[b].push((to - from).max(0));
+        }
+    }
+    let open = depth(n, start, width, &records.lives, |l| (l.opened, l.settled));
+    let waiting = depth(n, start, width, &records.waits, |w| (w.from, w.until));
+    let claimed = held(&records.claims.iter().collect::<Vec<_>>());
+    let ready = (0..n)
+        .map(|b| {
+            open[b]
+                .saturating_sub(claimed[b])
+                .saturating_sub(waiting[b])
+        })
+        .collect();
+    let all_jobs: Vec<&Stretch> = records.jobs.iter().collect();
+    let mut machines: BTreeMap<String, Vec<u64>> = BTreeMap::new();
+    for machine in records
+        .jobs
+        .iter()
+        .map(|j| j.machine.clone().unwrap_or_default())
+    {
+        machines.entry(machine.clone()).or_insert_with(|| {
+            let of: Vec<&Stretch> = records
+                .jobs
+                .iter()
+                .filter(|j| j.machine.clone().unwrap_or_default() == machine)
+                .collect();
+            held(&of)
+        });
+    }
+    Cadence {
+        start,
+        step: step.word().to_string(),
+        closed: count(&records.closes),
+        opened: count(&records.lives.iter().map(|l| l.opened).collect::<Vec<_>>()),
+        dropped: count(&records.drops),
+        open,
+        waiting,
+        ready,
+        claimed,
+        running: held(&all_jobs),
+        running_by_machine: machines,
+        landed: ended_as(&[Outcome::Landed]),
+        sent_back: ended_as(&[Outcome::Gate]),
+        failed: ended_as(&[Outcome::Failed, Outcome::Conflict]),
+        claim_close_p50: landed_for.iter_mut().map(|v| percentile(v, 50)).collect(),
+        claim_close_p90: landed_for.iter_mut().map(|v| percentile(v, 90)).collect(),
+        gate_p50: gate_for.iter_mut().map(|v| percentile(v, 50)).collect(),
+    }
 }
 
 #[cfg(test)]

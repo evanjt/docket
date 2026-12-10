@@ -60,12 +60,20 @@ async fn rows<C: ConnectionTrait>(
     c: &C,
     text: &str,
     values: Vec<sea_orm::Value>,
-) -> Result<Vec<Machine>, Failure> {
+) -> Result<Vec<Machine>, sea_orm::DbErr> {
     let found = c.query_all_raw(sql(text, values)).await?;
-    Ok(found
+    found
         .iter()
         .map(|r| Row::from_query_result(r, "").map(Machine::from))
-        .collect::<Result<_, _>>()?)
+        .collect()
+}
+
+/// Every machine, by name, as one read sees them.
+///
+/// # Errors
+/// The database fails.
+pub async fn all<C: ConnectionTrait>(c: &C) -> Result<Vec<Machine>, sea_orm::DbErr> {
+    rows(c, ALL, vec![]).await
 }
 
 /// `docket machines`: every machine, by name.

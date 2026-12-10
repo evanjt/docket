@@ -689,7 +689,6 @@ fn test_while_the_head_is_red_one_build_is_gated_at_a_time_and_none_twice_on_one
         paths: vec!["area/x".into()],
         item: "B7".into(),
         tried: vec!["T2".into()],
-        canary: false,
     };
     assert_eq!(ids(&pick(&rows, 6, |_| true, &[], Some(&red))), ["T1"]);
     red.tried.push("T1".into());
@@ -746,7 +745,6 @@ fn test_the_red_line_names_the_head_the_paths_and_the_item_that_fixes_it() {
         paths: vec!["area/x".into(), "area/y".into()],
         item: "B7".into(),
         tried: Vec::new(),
-        canary: false,
     };
     let line = red_line(&red);
     for word in ["abc1234", "area/x", "B7", "docket land --first B7"] {
@@ -765,7 +763,6 @@ fn test_the_red_lines_are_read_from_each_gate_run_directory_of_the_project() {
         paths: vec!["area/x".into()],
         item: "B7".into(),
         tried: Vec::new(),
-        canary: false,
     };
     save_red(&dir, Some(&red));
     assert_eq!(red_lines(root.path(), "o/p"), [red_line(&red)]);
@@ -776,7 +773,7 @@ fn test_the_red_lines_are_read_from_each_gate_run_directory_of_the_project() {
 #[test]
 fn test_a_canary_run_has_its_own_directory_beside_the_gate_runs() {
     let gate = run_dir(Path::new("/s"), "o/p", Path::new("/home/x/src/p"));
-    let canary = sibling_canary(&gate);
+    let canary = sibling_of(&gate, ".canary-");
     assert_ne!(gate, canary);
     assert_eq!(gate.parent(), canary.parent());
     assert!(
@@ -793,11 +790,20 @@ fn test_two_heads_landing_during_one_canary_leave_one_more_queued_on_the_newest(
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path().join("canary");
     assert_eq!(take_canary(&dir), None);
-    queue_canary(&dir, "aaa").unwrap();
-    queue_canary(&dir, "bbb").unwrap();
-    queue_canary(&dir, "ccc").unwrap();
-    assert_eq!(take_canary(&dir).as_deref(), Some("ccc"));
+    assert_eq!(queue_canary(&dir, "aaa").unwrap(), None);
+    assert_eq!(queue_canary(&dir, "bbb").unwrap().as_deref(), Some("aaa"));
+    assert_eq!(queue_canary(&dir, "ccc").unwrap().as_deref(), Some("bbb"));
+    assert_eq!(
+        take_canary(&dir),
+        Some(Queued {
+            head: "ccc".to_string(),
+            replaced: Some("bbb".to_string())
+        })
+    );
     assert_eq!(take_canary(&dir), None);
+    queue_canary(&dir, "ddd").unwrap();
+    assert_eq!(queue_canary(&dir, "ddd").unwrap(), None);
+    assert_eq!(take_canary(&dir).unwrap().replaced, None);
 }
 
 #[test]
@@ -807,98 +813,107 @@ fn test_a_canary_runs_the_fact_in_the_worktree_and_keeps_its_whole_log() {
     fs::create_dir_all(&tree).unwrap();
     let log = tmp.path().join("logs").join("canary.log");
     let command = "echo \"head $DOCKET_LAND_BASE\"; test ! -e broken || { echo 'broken is here' >&2; exit 3; }";
-    assert_eq!(run_canary(command, &tree, "abc", &log), Ok(()));
+    assert_eq!(
+        run_canary(command, &tree, "abc", &log, &tree.join("lanes")),
+        Ok(())
+    );
     fs::write(tree.join("broken"), "").unwrap();
-    let why = run_canary(command, &tree, "def", &log).unwrap_err();
+    let why = run_canary(command, &tree, "def", &log, &tree.join("lanes")).unwrap_err();
     assert!(why.contains("broken is here"), "{why}");
     assert!(why.contains(&log.display().to_string()), "{why}");
     assert!(fs::read_to_string(&log).unwrap().contains("head def"));
 }
 
-fn red_at(head: &str, canary: bool) -> Red {
-    Red {
-        head: head.into(),
-        paths: Vec::new(),
-        item: "B7".into(),
-        tried: vec!["T1".into()],
-        canary,
+fn open_item(item: &str, blocks: &[&str]) -> CanaryItem {
+    CanaryItem {
+        item: item.into(),
+        blocks: blocks.iter().map(|b| (*b).to_string()).collect(),
     }
 }
 
-#[test]
-fn test_a_failing_canary_files_one_item_while_the_head_stays_red_and_a_pass_on_a_later_head_clears_it()
- {
-    assert_eq!(canary_step(None, "abc", false), CanaryStep::File);
-    let held = canary_step(Some(red_at("abc", true)), "def", false);
-    assert_eq!(
-        held,
-        CanaryStep::Keep(Red {
-            tried: Vec::new(),
-            ..red_at("def", true)
-        }),
-        "the same item stays for the next red head"
-    );
-    assert_eq!(
-        canary_step(Some(red_at("abc", true)), "def", true),
-        CanaryStep::Clear
-    );
-    assert_eq!(canary_step(None, "def", true), CanaryStep::Nothing);
+fn blocks(of: &[&str]) -> Vec<String> {
+    of.iter().map(|b| (*b).to_string()).collect()
 }
 
 #[test]
-fn test_a_passing_canary_leaves_a_red_state_a_build_made_alone() {
-    let red = red_at("abc", false);
+fn test_a_failing_canary_with_no_open_item_files_one_and_a_pass_drops_what_is_open() {
+    let none = CanaryRecord::default();
     assert_eq!(
-        canary_step(Some(red.clone()), "def", true),
-        CanaryStep::Keep(red)
+        canary_step(&none, Some(blocks(&["error: x"]))),
+        CanaryStep::File(blocks(&["error: x"]))
     );
+    assert_eq!(canary_step(&none, None), CanaryStep::Nothing);
+    let open = CanaryRecord {
+        passed: Some("aaa".into()),
+        items: vec![open_item("B7", &["error: x"])],
+    };
+    assert_eq!(canary_step(&open, None), CanaryStep::Pass);
 }
 
 #[test]
-fn test_a_failing_canary_over_a_build_red_state_makes_it_the_canary_s() {
-    let held = canary_step(Some(red_at("abc", false)), "def", false);
+fn test_a_failure_whose_blocks_differ_from_every_open_item_files_another() {
+    let open = CanaryRecord {
+        passed: None,
+        items: vec![open_item("B7", &["error: x"])],
+    };
     assert_eq!(
-        held,
-        CanaryStep::Keep(Red {
-            tried: Vec::new(),
-            ..red_at("def", true)
-        })
+        canary_step(&open, Some(blocks(&["error: x"]))),
+        CanaryStep::Nothing
+    );
+    assert_eq!(
+        canary_step(&open, Some(blocks(&["error: y"]))),
+        CanaryStep::File(blocks(&["error: y"]))
     );
 }
 
 #[test]
-fn test_while_a_canary_has_the_head_red_one_build_is_gated_at_a_time() {
+fn test_a_canary_failure_leaves_the_gate_red_state_alone_and_builds_keep_batching() {
     let rows = [
         queued("T1", "normal", "2026-01-01T00:00:00Z"),
         queued("T2", "normal", "2026-01-01T00:00:01Z"),
+        queued("T3", "normal", "2026-01-01T00:00:02Z"),
     ];
-    let red = Red {
-        tried: Vec::new(),
-        ..red_at("abc", true)
-    };
-    assert_eq!(ids(&pick(&rows, 6, |_| true, &[], Some(&red))), ["T1"]);
-}
-
-#[test]
-fn test_the_red_line_of_a_canary_names_the_canary_and_the_item_that_fixes_it() {
-    let line = red_line(&red_at("abc1234", true));
-    for word in ["abc1234", "canary", "B7", "docket land --first B7"] {
-        assert!(line.contains(word), "{line}");
-    }
-    assert!(!line.contains("on its own on"), "{line}");
-}
-
-#[test]
-fn test_a_canary_red_state_is_read_back_from_the_gate_run_directory() {
     let tmp = tempfile::tempdir().unwrap();
-    save_red(tmp.path(), Some(&red_at("abc", true)));
-    assert_eq!(load_red(tmp.path()), Some(red_at("abc", true)));
-    fs::write(
-        tmp.path().join("red.json"),
-        r#"{"head":"abc","paths":["a"],"item":"B7"}"#,
-    )
-    .unwrap();
-    assert!(!load_red(tmp.path()).unwrap().canary);
+    assert_eq!(load_red(tmp.path()), None);
+    let record = CanaryRecord::default();
+    assert!(matches!(
+        canary_step(&record, Some(blocks(&["error: x"]))),
+        CanaryStep::File(_)
+    ));
+    assert_eq!(ids(&pick(&rows, 6, |_| true, &[], None)).len(), 3);
+}
+
+#[test]
+fn test_the_failing_blocks_of_a_log_are_its_failure_lines_sorted_and_once_each() {
+    let log = "running\n  error[E1]: b\ntest a ... FAILED\nerror[E1]: b\nok\n";
+    assert_eq!(
+        failing_blocks(log),
+        blocks(&["error[E1]: b", "test a ... FAILED"])
+    );
+    assert_eq!(failing_blocks("one\ntwo\n\n"), blocks(&["two"]));
+}
+
+#[test]
+fn test_the_items_closed_with_the_commits_between_two_heads_are_named() {
+    let ledger = "T1 abc1234\nT2 def5678 extra\nT3 9999999\n";
+    let commits = "abc1234 Add a thing\n9999999 Other\n";
+    assert_eq!(closed_with(ledger, commits), ["T1", "T3"]);
+}
+
+#[test]
+fn test_the_canary_body_names_the_commits_since_the_last_pass_and_not_one_at_a_time() {
+    let body = canary_body(
+        "bbbbbbbbb",
+        Some("aaaaaaaaa"),
+        "main",
+        "error: x",
+        "ccc1111 Add thing",
+        &["T9".to_string()],
+    );
+    for word in ["aaaaaaa", "bbbbbbb", "ccc1111 Add thing", "T9", "error: x"] {
+        assert!(body.contains(word), "{body}");
+    }
+    assert!(!body.contains("one at a time"), "{body}");
 }
 
 #[test]
@@ -1009,4 +1024,27 @@ fn test_a_second_rebase_after_an_unfinished_one_replays_the_recorded_old_tip() {
 
     assert_eq!(files, ["rows.txt"]);
     assert_eq!(old, tip);
+}
+
+#[test]
+fn test_only_a_build_in_the_conflict_stage_gets_a_conflict_line() {
+    let mut conflicted = claim(
+        "T4",
+        "to land",
+        Some((Stage::Conflict, "2026-10-29T11:00:00Z", None)),
+    );
+    conflicted.claim_land.as_mut().unwrap().note = Some("a.rs, b.rs".into());
+    let rows = [
+        claim(
+            "T3",
+            "to land",
+            Some((Stage::GateFailed, "2026-10-29T11:00:00Z", None)),
+        ),
+        conflicted,
+        claim("T5", "to land", None),
+    ];
+    assert_eq!(
+        conflict_lines(&rows),
+        ["T4 conflicts in a.rs, b.rs: docket rebase T4"]
+    );
 }

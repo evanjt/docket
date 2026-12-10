@@ -567,3 +567,44 @@ fn test_both_lead_variants_squash_whatever_is_claimed_and_never_move_a_ref_by_ha
         assert!(text.contains("Never rewrite or move the work branch by hand"));
     }
 }
+
+fn flat(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+#[test]
+fn test_both_lead_variants_run_the_suite_in_the_canary_and_hold_nothing_for_it() {
+    let lead = SKILLS.iter().find(|s| s.name == "lead").unwrap();
+    for text in [lead.claude, lead.codex] {
+        let text = flat(text);
+        assert!(text.contains("cheap blocking check"));
+        assert!(text.contains("`canary` fact"));
+        assert!(text.contains("A failing canary files an item and holds nothing"));
+        assert!(!text.contains("gates one at a time"));
+        assert!(!text.contains("runs the project's `gates` fact"));
+        assert!(text.contains("`sweep` fact"));
+    }
+}
+
+#[test]
+fn test_work_plan_and_build_extend_the_covering_test_file_first() {
+    let plan = SKILLS.iter().find(|s| s.name == "plan").unwrap();
+    let mut all = work_texts();
+    all.push(("plan/SKILL.md".to_string(), plan.claude));
+    all.push(("plan/SKILL.codex.md".to_string(), plan.codex));
+    for (name, text) in all {
+        let text = flat(text);
+        assert!(
+            text.contains("test file that already covers the unit"),
+            "{name}"
+        );
+    }
+    for (name, text) in work_texts() {
+        let text = flat(text);
+        assert!(text.contains("a new file only when none does"), "{name}");
+        assert!(text.contains("adds no test"), "{name}");
+    }
+    let build = flat(crate::job::BRIEFS[0].1);
+    assert!(build.contains("which test file it extended or added"));
+    assert!(!build.contains("whole suite"));
+}

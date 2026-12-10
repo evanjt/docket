@@ -908,7 +908,7 @@ pub fn rows(root: &Path, at: u64) -> Vec<(Row, u64)> {
     out
 }
 
-/// The gate and canary runs of a project as job rows: each `.land-` and `.canary-` directory under
+/// The gate, canary and sweep runs of a project as job rows: each `.land-`, `.canary-` and `.sweep-` directory under
 /// its jobs, with the batch members or the head its run recorded. A run is running while its process lives and no exit is written.
 #[must_use]
 pub fn gate_runs(root: &Path, slug: &str, at: u64) -> Vec<Value> {
@@ -923,6 +923,8 @@ pub fn gate_runs(root: &Path, slug: &str, at: u64) -> Vec<Value> {
                 "gate"
             } else if name.starts_with(".canary-") {
                 "canary"
+            } else if name.starts_with(".sweep-") {
+                "sweep"
             } else {
                 return None;
             };

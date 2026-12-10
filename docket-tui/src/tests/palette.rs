@@ -314,6 +314,8 @@ const NOT_FOR_THE_SCREEN: &[&str] = &[
     "job-report",
     // the steps of a landing, recorded by the lead and the claim's own session
     "land",
+    // a canary's queued head and verdict, recorded by the canary run after each landing
+    "canary",
     // a checkout resolving its project, posted by every client command
     "project",
     // what a squash wrote, posted by `docket publish`

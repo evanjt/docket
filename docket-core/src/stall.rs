@@ -6,6 +6,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::hash::BuildHasher;
 
+use crate::assignment::{Land, conflict_line};
 use crate::member::{Tie, below, children_of};
 use crate::queue::release_rank;
 
@@ -350,6 +351,42 @@ pub struct Input {
     pub landing: Vec<(String, i64)>,
     /// Whether a gate run is going.
     pub gate_running: bool,
+    /// Each open claim with its landing stage; one in the conflict stage is named at once.
+    pub conflicts: Vec<(String, Land)>,
+    /// The project's recent canary events, empty when no `canary` fact is set.
+    pub canary: Vec<CanaryMark>,
+}
+
+/// One canary event as the stall rule reads it: a head queued after a landing, or a run's verdict.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CanaryMark {
+    pub head: String,
+    /// Whether a run ended on the head; a head queued after a landing has none.
+    pub verdict: bool,
+    /// When it was recorded, in epoch seconds.
+    pub at: i64,
+}
+
+/// The newest landed head with no canary verdict, and when it landed. A verdict covers it when it
+/// names that head, a head landed after it, or a head never recorded as landed (a run started by hand
+/// on the branch's head) and came after it. None when no head landed.
+#[must_use]
+pub fn unverdicted(marks: &[CanaryMark]) -> Option<(&str, i64)> {
+    let landed = marks.iter().filter(|m| !m.verdict).max_by_key(|m| m.at)?;
+    let earlier = |head: &str| {
+        marks
+            .iter()
+            .any(|m| !m.verdict && m.head == head && m.at < landed.at)
+    };
+    let later = |head: &str| {
+        marks
+            .iter()
+            .any(|m| !m.verdict && m.head == head && m.at >= landed.at)
+    };
+    let covered = marks.iter().filter(|m| m.verdict).any(|v| {
+        v.head == landed.head || later(&v.head) || (v.at >= landed.at && !earlier(&v.head))
+    });
+    (!covered).then_some((landed.head.as_str(), landed.at))
 }
 
 /// Whether a gate run is going: some build entered the `gating` stage (epoch seconds, in
@@ -378,8 +415,8 @@ pub fn needs_ready(now: i64, after: i64, input: &Input) -> bool {
 }
 
 /// The lines that say work sits idle, once it has for `after` minutes at `now` (epoch seconds): free
-/// slots and ready items under a lead that has dispatched nothing, and each build waiting to land
-/// while no gate run goes.
+/// slots and ready items under a lead that has dispatched nothing, each build in the conflict stage, each build waiting to land while
+/// no gate run goes, and the newest landed head while it has no canary verdict.
 #[must_use]
 pub fn stalls(now: i64, after: i64, input: &Input) -> Vec<String> {
     let mut out = Vec::new();
@@ -397,6 +434,12 @@ pub fn stalls(now: i64, after: i64, input: &Input) -> Vec<String> {
             ));
         }
     }
+    out.extend(
+        input
+            .conflicts
+            .iter()
+            .filter_map(|(id, land)| conflict_line(id, land)),
+    );
     if !input.gate_running {
         for (id, since) in &input.landing {
             let waited = (now - since) / 60;
@@ -405,6 +448,15 @@ pub fn stalls(now: i64, after: i64, input: &Input) -> Vec<String> {
                     "{id} has waited {waited} minutes to land, no gate run going"
                 ));
             }
+        }
+    }
+    if let Some((head, at)) = unverdicted(&input.canary) {
+        let waited = (now - at) / 60;
+        if waited >= after {
+            out.push(format!(
+                "the head {} landed {waited} minutes ago and has no canary verdict",
+                head.chars().take(7).collect::<String>()
+            ));
         }
     }
     out

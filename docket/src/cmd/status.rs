@@ -3,6 +3,7 @@
 
 use serde_json::Value;
 
+use docket_core::canary::{Run, Trend};
 use docket_core::check;
 use docket_core::flow::GET_GOING;
 use docket_core::metrics::{Forecast, Whole};
@@ -44,8 +45,13 @@ pub struct Read {
     pub now: i64,
     /// The line offering a squash, when one is due.
     pub squash: Option<String>,
-    /// The lines for a free slot and a ready item left idle, or a build left waiting to land.
+    /// The lines for a free slot and a ready item left idle, a build left waiting to land, or a
+    /// landed head with no canary verdict.
     pub stalls: Vec<String>,
+    /// The project's last canary verdict, none when no canary has run.
+    pub canary: Option<Run>,
+    /// The canary's median run time against four weeks ago, none when none was recorded.
+    pub trend: Option<Trend>,
 }
 
 /// # Errors
@@ -70,6 +76,8 @@ pub fn status(ctx: &mut Ctx) -> Result<i32> {
             .flatten()
             .filter_map(|l| l.as_str().map(str::to_string))
             .collect(),
+        canary: serde_json::from_value(status["canary"].clone()).ok(),
+        trend: serde_json::from_value(status["canary_trend"].clone()).ok(),
     };
     if ctx.json {
         let mut out = json_status(&read);
@@ -104,6 +112,8 @@ pub fn json_status(r: &Read) -> Value {
         "metrics": r.metrics,
         "next": r.next,
         "stalls": r.stalls,
+        "canary": r.canary,
+        "canary_trend": r.trend,
     })
 }
 
@@ -123,6 +133,12 @@ pub fn render(slug: &str, r: &Read) -> Vec<String> {
     }
     out.push(flow_line(&r.total));
     out.extend(r.stalls.iter().map(|l| format!("Stall: {l}")));
+    out.extend(
+        r.canary
+            .iter()
+            .map(|c| format!("Canary: {}", c.line(r.now))),
+    );
+    out.extend(r.trend.iter().map(|t| format!("Canary: {}", t.line())));
     let progress = &r.whole.progress;
     #[allow(clippy::cast_precision_loss)]
     out.push(format!(

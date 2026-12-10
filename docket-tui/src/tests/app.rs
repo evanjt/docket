@@ -229,10 +229,7 @@ fn test_settings_list_every_fact_with_its_value_and_meaning() {
         assert!(!s.contains("Nothing is worked"), "{s}");
         assert!(s.contains("  owner           the owner (default)"), "{s}");
         assert!(s.contains("  gates           (not set)"), "{s}");
-        assert!(
-            s.contains("the checks a job reruns after merging main"),
-            "{s}"
-        );
+        assert!(s.contains("the quick checks a job runs"), "{s}");
         assert!(!s.contains("  pool "), "a retired fact is not listed: {s}");
         assert_ne!(colour_of(&mut a, w, "  gates   "), Some(Color::Red));
     }

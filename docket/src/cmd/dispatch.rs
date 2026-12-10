@@ -9,7 +9,7 @@ use serde_json::Value;
 
 use docket_core::api::Facts;
 use docket_core::api::{
-    Common, EditRequest, JobReportRequest, ReleaseRequest, StartRequest, Started,
+    CanaryRuns, Common, EditRequest, JobReportRequest, ReleaseRequest, StartRequest, Started,
 };
 use docket_core::clock;
 use docket_core::fact::{self, Model, Role};
@@ -20,7 +20,7 @@ use crate::dispatch::{
     Here, JobClaim as Claim, Via, any_ended, branch_for, commit_change, commit_message,
     count_canaries, ended_in, gate_run_ended, git, gone, job_claims, land_moved, limited_runners,
     nonce, push_pins, push_to_machine, ranked, read_machines_now, role_for, runner_counts,
-    running_gate_runs,
+    running_gate_runs, with_canary_verdict,
 };
 use crate::fail::{Fail, Result};
 use crate::job::{self, Change};
@@ -391,8 +391,17 @@ pub fn jobs(ctx: &mut Ctx, wait: bool, every: u64, timeout: u64, all: bool) -> R
             );
         }
     }
-    let rows = read_all(&machines, &here, slug.as_deref());
+    let mut rows = read_all(&machines, &here, slug.as_deref());
     record_limits(ctx, &rows);
+    if let Some(slug) = slug.as_deref() {
+        let runs: Option<CanaryRuns> = ctx
+            .api
+            .get("/canary", &[("project", slug.to_string())])
+            .ok()
+            .and_then(|v| serde_json::from_value(v).ok());
+        let now = crate::cmd::status::now();
+        with_canary_verdict(&mut rows, runs.as_ref().and_then(|r| r.last.as_ref()), now);
+    }
     if !ctx.json
         && let Some(slug) = slug.as_deref()
     {
@@ -1313,6 +1322,21 @@ pub(crate) fn where_args(slug: &str, repo: Option<&str>) -> Vec<String> {
     args
 }
 
+/// The `job where` arguments for the checkout of `repo`, a repository of the project whose root is
+/// `root`: none naming a repository when it is the `checkout` fact's, else `--repo` with its path
+/// under the root.
+pub(crate) fn head_where_args(slug: &str, root: &Path, repo: &Path, checkout: &str) -> Vec<String> {
+    if repo == crate::local::expand(&root.display().to_string(), checkout) {
+        return where_args(slug, None);
+    }
+    let rel = repo
+        .strip_prefix(root)
+        .unwrap_or(repo)
+        .display()
+        .to_string();
+    where_args(slug, Some(&rel))
+}
+
 /// The model the job runs on: the one asked for, else the `models` fact's for its role and
 /// complexity.
 fn model(
@@ -1693,7 +1717,8 @@ fn strings(words: &[&str]) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{line, unserved_repos};
+    use super::{head_where_args, line, unserved_repos};
+    use std::path::Path;
 
     #[test]
     fn test_labels_naming_a_repository_the_served_repos_lack_are_refused() {
@@ -1707,5 +1732,16 @@ mod tests {
     fn test_a_gate_run_row_prints_its_members() {
         let r = serde_json::json!({"machine": "", "name": ".land-x", "state": "running", "role": "gate", "minutes": 3, "report": "T1 T2"});
         assert!(line(&r).contains("T1 T2"));
+    }
+
+    #[test]
+    fn test_a_shared_head_names_its_repository_unless_it_is_the_checkout() {
+        let root = Path::new("/srv/proj");
+        let other = head_where_args("o/p", root, Path::new("/srv/proj/web"), ".");
+        assert_eq!(other, ["-p", "o/p", "job", "where", "--repo", "web"]);
+        let own = head_where_args("o/p", root, Path::new("/srv/proj"), ".");
+        assert_eq!(own, ["-p", "o/p", "job", "where"]);
+        let sub = head_where_args("o/p", root, Path::new("/srv/proj/app"), "app");
+        assert_eq!(sub, ["-p", "o/p", "job", "where"]);
     }
 }

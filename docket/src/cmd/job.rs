@@ -42,33 +42,7 @@ pub fn job(flags: &Flags, what: &JobCmd) -> Result<i32> {
             },
         ),
         JobCmd::Status { job: name } => {
-            let rows: Vec<Row> = job::rows(&root, job::now())
-                .into_iter()
-                .map(|(r, _)| r)
-                .filter(|r| name.as_ref().is_none_or(|n| &r.name == n))
-                .filter(|r| flags.project.as_ref().is_none_or(|p| &r.project == p))
-                .collect();
-            let gates = match (&name, &flags.project) {
-                (None, Some(p)) => job::gate_runs(&root, p, job::now()),
-                _ => Vec::new(),
-            };
-            if flags.json {
-                let mut all: Vec<serde_json::Value> = rows
-                    .iter()
-                    .filter_map(|r| serde_json::to_value(r).ok())
-                    .collect();
-                all.extend(gates);
-                println!("{}", serde_json::Value::Array(all));
-            } else if rows.is_empty() && gates.is_empty() {
-                println!("no jobs on this machine");
-            } else {
-                for r in &rows {
-                    println!("{}", line(r));
-                }
-                for g in &gates {
-                    println!("{}", crate::cmd::dispatch::line(g));
-                }
-            }
+            status(flags, &root, name.as_ref());
             Ok(0)
         }
         JobCmd::Where { repo } => {
@@ -414,3 +388,59 @@ fn repos_to_place(mut named: Vec<String>, checkout_fact: &str) -> Vec<String> {
 #[cfg(test)]
 #[path = "../tests/cmd_job.rs"]
 mod tests;
+
+/// The lines naming the builds left out of gate runs for a conflict, empty when the server cannot
+/// be read: the rows of jobs on this machine stand without it.
+fn left_out(flags: &Flags) -> Vec<String> {
+    let Ok(mut ctx) = Ctx::new(flags.json, flags.project.clone(), None) else {
+        return Vec::new();
+    };
+    ctx.read("/wip", &[])
+        .map(|v| crate::cmd::land::conflict_lines(&crate::row::rows_of(&v)))
+        .unwrap_or_default()
+}
+
+/// `docket job status`: the jobs on this machine, the gate runs of the project and the builds a gate
+/// run left out for a conflict.
+fn status(flags: &Flags, root: &std::path::Path, name: Option<&String>) {
+    let rows: Vec<Row> = job::rows(root, job::now())
+        .into_iter()
+        .map(|(r, _)| r)
+        .filter(|r| name.is_none_or(|n| &r.name == n))
+        .filter(|r| flags.project.as_ref().is_none_or(|p| &r.project == p))
+        .collect();
+    let gates = match (&name, &flags.project) {
+        (None, Some(p)) => job::gate_runs(root, p, job::now()),
+        _ => Vec::new(),
+    };
+    let conflicts = if gates.is_empty() {
+        Vec::new()
+    } else {
+        left_out(flags)
+    };
+    if flags.json {
+        let mut all: Vec<serde_json::Value> = rows
+            .iter()
+            .filter_map(|r| serde_json::to_value(r).ok())
+            .collect();
+        all.extend(gates.into_iter().map(|mut g| {
+            if g["role"] == "gate" {
+                g["conflicts"] = serde_json::json!(conflicts);
+            }
+            g
+        }));
+        println!("{}", serde_json::Value::Array(all));
+    } else if rows.is_empty() && gates.is_empty() {
+        println!("no jobs on this machine");
+    } else {
+        for r in &rows {
+            println!("{}", line(r));
+        }
+        for g in &gates {
+            println!("{}", crate::cmd::dispatch::line(g));
+        }
+        for c in &conflicts {
+            println!("{c}");
+        }
+    }
+}

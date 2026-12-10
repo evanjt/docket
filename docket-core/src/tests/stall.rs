@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::*;
+use crate::assignment::{Land, Stage};
 use crate::member::Edge;
 
 fn holds(pairs: &[(i64, i64)]) -> BTreeMap<i64, Vec<i64>> {
@@ -255,6 +256,8 @@ fn input() -> Input {
         last_dispatch: Some(100 * DAY - 20 * 60),
         landing: vec![],
         gate_running: false,
+        conflicts: vec![],
+        canary: vec![],
     }
 }
 
@@ -338,4 +341,76 @@ fn test_the_ready_count_is_needed_only_by_an_idle_lead_with_a_free_slot() {
         ..idle_fleet()
     };
     assert!(!needs_ready(now, 15, &never));
+}
+
+fn mark(head: &str, verdict: bool, at: i64) -> CanaryMark {
+    CanaryMark {
+        head: head.to_string(),
+        verdict,
+        at,
+    }
+}
+
+#[test]
+fn test_a_head_landed_past_stall_after_with_no_canary_verdict_gives_the_canary_line() {
+    let now = 100 * DAY;
+    let mut i = input();
+    i.lead = false;
+    i.canary = vec![mark("aaaaaaaaaa", false, now - 20 * 60)];
+    assert_eq!(
+        stalls(now, 15, &i),
+        ["the head aaaaaaa landed 20 minutes ago and has no canary verdict"]
+    );
+    assert_eq!(stalls(now, 30, &i).len(), 0);
+}
+
+#[test]
+fn test_a_verdict_on_the_landed_head_or_a_later_one_gives_no_canary_line() {
+    let now = 100 * DAY;
+    let landed = mark("aaaaaaaaaa", false, now - 20 * 60);
+    let own = vec![landed.clone(), mark("aaaaaaaaaa", true, now - 2 * 60)];
+    assert_eq!(unverdicted(&own), None);
+    let later_landed = vec![
+        landed.clone(),
+        mark("bbbbbbbbbb", false, now - 19 * 60),
+        mark("bbbbbbbbbb", true, now - 60),
+    ];
+    assert_eq!(unverdicted(&later_landed), None);
+    let later_by_hand = vec![landed.clone(), mark("cccccccccc", true, now - 60)];
+    assert_eq!(unverdicted(&later_by_hand), None);
+}
+
+#[test]
+fn test_a_verdict_on_an_earlier_head_leaves_the_newest_without_one() {
+    let now = 100 * DAY;
+    let marks = vec![
+        mark("aaaaaaaaaa", false, now - 30 * 60),
+        mark("bbbbbbbbbb", false, now - 20 * 60),
+        mark("aaaaaaaaaa", true, now - 10 * 60),
+    ];
+    assert_eq!(unverdicted(&marks), Some(("bbbbbbbbbb", now - 20 * 60)));
+    assert_eq!(unverdicted(&[]), None);
+    assert_eq!(unverdicted(&[mark("cccccccccc", true, now)]), None);
+}
+
+#[test]
+fn test_a_build_in_the_conflict_stage_gives_a_line_at_once_with_its_files_and_the_rebase_command() {
+    let now = 100 * DAY;
+    let mut i = input();
+    i.lead = false;
+    i.conflicts = vec![(
+        "T9".to_string(),
+        Land {
+            stage: Stage::Conflict,
+            at: "2026-10-29T11:48:00Z".to_string(),
+            note: Some("a.rs".to_string()),
+            batch: None,
+        },
+    )];
+    assert_eq!(
+        stalls(now, 15, &i),
+        ["T9 conflicts in a.rs: docket rebase T9"]
+    );
+    i.conflicts[0].1.stage = Stage::GateFailed;
+    assert_eq!(stalls(now, 15, &i).len(), 0);
 }

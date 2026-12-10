@@ -87,6 +87,21 @@ impl Land {
     }
 }
 
+/// The line that names a build left out of a gate run for a conflict, with its files and the command
+/// that carries it onto the head; none for a build in any other stage. A conflict never settles by
+/// waiting, so every reader that shows landing builds shows this line.
+#[must_use]
+pub fn conflict_line(id: &str, land: &Land) -> Option<String> {
+    if land.stage != Stage::Conflict {
+        return None;
+    }
+    let files = land.note.as_deref().filter(|n| !n.is_empty());
+    Some(match files {
+        Some(files) => format!("{id} conflicts in {files}: docket rebase {id}"),
+        None => format!("{id} conflicts with the head: docket rebase {id}"),
+    })
+}
+
 /// What an attempt is: an agent's claim, or the item handed to the owner.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

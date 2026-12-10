@@ -771,6 +771,9 @@ pub enum Cmd {
         /// be the canary run, on this work branch, as docket land starts it
         #[arg(long, hide = true, value_name = "BRANCH", conflicts_with = "run")]
         canary: Option<String>,
+        /// be the sweep run, on this work branch, as docket land starts it
+        #[arg(long, hide = true, value_name = "BRANCH", conflicts_with_all = ["run", "canary"])]
+        sweep: Option<String>,
         /// put this build at the front of the queue, ahead of every priority, queuing it when it
         /// is not: the fix for a red head
         #[arg(long, value_name = "ID", conflicts_with_all = ["ids", "back", "log"])]

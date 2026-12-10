@@ -39,7 +39,7 @@ Run from the project root. Note the branch the session started on (`git branch
    and `$n`, from the branch the session started on. `docket skills traps`
    says what breaks in a fresh worktree. Write the failing test first, see it
    fail, then name the one owner of the fact or its full inventory (every write
-   site, caller and copy), then fix through it. Never `git stash`. Run the gates `AGENTS.md` names.
+   site, caller and copy), then fix through it. Put the failing case in the test file that already covers the unit, and make a new file only when none does; a change with no behaviour (copy, layout, a rename) adds no test. Never `git stash`. Run the gates `AGENTS.md` names.
 4. Where the `gate` fact is set (`docket skills gate`), do not merge or gate
    here: hand the branch to the gate queue with `docket land T14` and take the
    next ticket while the gate runs. Before claiming another, look after your

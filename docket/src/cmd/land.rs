@@ -19,12 +19,12 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use docket_core::api::{
-    CloseRequest, Closed, Common, DropRequest, Dropped, LandRequest, LinkRequest, Linked,
-    MovedMany, NewRequest, Opened,
+    CanaryRequest, CanaryRuns, CloseRequest, Closed, Common, DropRequest, Dropped, EditRequest,
+    LandRequest, LinkRequest, Linked, MovedMany, NewRequest, Opened,
 };
-use docket_core::assignment::Stage;
-use docket_core::fact;
+use docket_core::assignment::{Stage, conflict_line};
 use docket_core::rows::Row;
+use docket_core::{canary, fact, sweep};
 
 use crate::cmd::write::refuse_in_job;
 use crate::ctx::Ctx;
@@ -57,6 +57,8 @@ pub struct Ask<'a> {
     pub run: Option<&'a str>,
     /// Run the canary loop itself on this work branch, as a landing starts it.
     pub canary: Option<&'a str>,
+    /// Run the sweep itself on this work branch, as a landing starts it.
+    pub sweep: Option<&'a str>,
     /// The build put at the front of the queue, queued first when it is not.
     pub first: Option<&'a str>,
 }
@@ -77,6 +79,9 @@ pub fn land(ctx: &mut Ctx, ask: &Ask) -> Result<i32> {
     }
     if let Some(work) = ask.canary {
         return canary_loop(ctx, &slug, &here, work);
+    }
+    if let Some(work) = ask.sweep {
+        return sweep_loop(ctx, &slug, &here, work);
     }
     gate_of(ctx, &slug)?;
     sweep_expired(ctx, &slug, &here)?;
@@ -108,6 +113,7 @@ pub fn land(ctx: &mut Ctx, ask: &Ask) -> Result<i32> {
         |b| has_branch(&here.repo, b),
         &firsts(&here.dir),
     );
+    let conflicts = conflict_lines(&rows);
     let started = if run_wanted(&queued, &waiting) {
         Some(keep_running(
             &slug,
@@ -121,11 +127,12 @@ pub fn land(ctx: &mut Ctx, ask: &Ask) -> Result<i32> {
         let out = serde_json::json!({
             "queued": queued, "refused": refused, "started": started,
             "queue": waiting.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
+            "conflicts": conflicts,
             "log": here.logs(),
         });
         println!("{out}");
     } else {
-        say(&queued, &refused, started, &waiting, &here);
+        say(&queued, &refused, started, &waiting, &conflicts, &here);
     }
     Ok(i32::from(!refused.is_empty()))
 }
@@ -215,7 +222,14 @@ pub fn rebase(ctx: &mut Ctx, id: &str, dir: Option<&Path>) -> Result<i32> {
 }
 
 /// What a `docket land` that queued did, in lines.
-fn say(queued: &[String], refused: &[String], started: Option<bool>, waiting: &[Row], here: &Here) {
+fn say(
+    queued: &[String],
+    refused: &[String],
+    started: Option<bool>,
+    waiting: &[Row],
+    conflicts: &[String],
+    here: &Here,
+) {
     if !queued.is_empty() {
         println!("queued {}", queued.join(", "));
     }
@@ -231,7 +245,17 @@ fn say(queued: &[String], refused: &[String], started: Option<bool>, waiting: &[
         let ids: Vec<&str> = waiting.iter().map(|r| r.id.as_str()).collect();
         println!("to gate: {}", ids.join(", "));
     }
+    for line in conflicts {
+        println!("{line}");
+    }
     println!("log: docket land --log [ID], or {}", here.logs().display());
+}
+
+/// The lines naming each build in the conflict stage, left out of every gate run until it is rebased.
+pub(crate) fn conflict_lines(rows: &[Row]) -> Vec<String> {
+    rows.iter()
+        .filter_map(|r| conflict_line(&r.id, r.claim_land.as_ref()?))
+        .collect()
 }
 
 /// The checkout a gate run lands in: its repository and its gate run's directory.
@@ -248,17 +272,22 @@ impl Here {
 
     /// The directory of this checkout's canary run, beside its gate run's.
     fn canary(&self) -> PathBuf {
-        sibling_canary(&self.dir)
+        sibling_of(&self.dir, ".canary-")
+    }
+
+    /// The directory of this checkout's sweep run, beside its gate run's.
+    fn sweep(&self) -> PathBuf {
+        sibling_of(&self.dir, ".sweep-")
     }
 }
 
-/// The canary run's directory for a gate run's: `.canary-` for `.land-`, the same checkout name.
-fn sibling_canary(gate_dir: &Path) -> PathBuf {
+/// A run's directory beside a gate run's: `prefix` for `.land-`, the same checkout name.
+fn sibling_of(gate_dir: &Path, prefix: &str) -> PathBuf {
     let name = gate_dir
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
-    gate_dir.with_file_name(name.replacen(".land-", ".canary-", 1))
+    gate_dir.with_file_name(name.replacen(".land-", prefix, 1))
 }
 
 /// The main worktree of the repository `dir` is in, which a linked worktree shares: the checkout
@@ -536,6 +565,26 @@ fn keep_canary_running(slug: &str, here: &Here, work: &str) -> Result<bool> {
     Ok(true)
 }
 
+/// A sweep run started in the background unless one already holds this checkout's sweep lock.
+fn keep_sweep_running(slug: &str, here: &Here, work: &str) -> Result<bool> {
+    let dir = here.sweep();
+    if lock(&dir)?.is_none() {
+        return Ok(false);
+    }
+    let exe = std::env::current_exe()
+        .map_err(|e| Fail::refused(format!("docket land: the running docket: {e}")))?;
+    for file in ["exit", "pid", "pgid", "stderr", "events.jsonl"] {
+        let _ = fs::remove_file(dir.join(file));
+    }
+    let argv: Vec<String> = ["-p", slug, "land", "--sweep", work]
+        .iter()
+        .map(|w| (*w).to_string())
+        .collect();
+    job::detach(&dir, &here.repo, &exe.display().to_string(), &argv)
+        .map_err(|e| Fail::refused(format!("docket land: cannot start the sweep run: {e}")))?;
+    Ok(true)
+}
+
 /// This checkout's gate run lock, taken; `None` while another process holds it. Released when the
 /// file is closed, so a gate run that dies leaves it free.
 fn lock(dir: &Path) -> Result<Option<fs::File>> {
@@ -624,16 +673,21 @@ pub fn share_head(ctx: &mut Ctx, slug: &str, repo: &Path, work: &str, tip: &str)
             return;
         }
     };
+    let args = match shared_head_args(ctx, slug, repo) {
+        Ok(a) => a,
+        Err(e) => {
+            eprintln!("the head was shared with no machine: {e}");
+            return;
+        }
+    };
     let refspec = format!("+{tip}:{}", crate::settle::head_ref(work));
     for m in &machines {
         let via = crate::dispatch::Via::of(m, &here);
-        let shared = via
-            .docket(&crate::cmd::dispatch::where_args(slug, None))
-            .and_then(|checkout| {
-                let url = via.git_url(&checkout);
-                crate::dispatch::push_to_machine(repo, &url, &refspec)?;
-                Ok(crate::dispatch::push_pins(repo, tip, &url))
-            });
+        let shared = via.docket(&args).and_then(|checkout| {
+            let url = via.git_url(&checkout);
+            crate::dispatch::push_to_machine(repo, &url, &refspec)?;
+            Ok(crate::dispatch::push_pins(repo, tip, &url))
+        });
         match shared {
             Ok(missed) => {
                 for why in missed {
@@ -643,6 +697,26 @@ pub fn share_head(ctx: &mut Ctx, slug: &str, repo: &Path, work: &str, tip: &str)
             Err(why) => eprintln!("{}: the head was not shared, {why}", m.name),
         }
     }
+}
+
+/// The `job where` arguments that find `repo`'s checkout on a machine.
+fn shared_head_args(ctx: &mut Ctx, slug: &str, repo: &Path) -> Result<Vec<String>> {
+    let cwd = crate::local::realpath(&ctx.cwd);
+    let root = crate::ctx::root_at(&ctx.roots.roots, slug, &cwd, None)
+        .ok_or_else(|| Fail::refused(format!("{slug} has no root on this machine")))?;
+    let facts = ctx.facts_of(slug)?;
+    let checkout = facts
+        .skills
+        .get("checkout")
+        .map(String::as_str)
+        .filter(|c| !c.is_empty())
+        .unwrap_or(".");
+    Ok(crate::cmd::dispatch::head_where_args(
+        slug,
+        Path::new(&root),
+        repo,
+        checkout,
+    ))
 }
 
 /// The gate run started again for the builds queued while a squash held the lock, when a `gate`
@@ -756,6 +830,7 @@ fn lander(ctx: &mut Ctx, slug: &str, here: &Here, work: &str) -> Result<i32> {
             lines: fact::land_log_lines(&skills),
             resolve: resolve.as_deref(),
             canary: canary.as_deref(),
+            sweep_every: fact::effective(&skills, "sweep").map(|_| sweep::every_hours(&skills)),
             clean: job::Clean::of(&skills),
         };
         sweep_expired(ctx, slug, here)?;
@@ -829,7 +904,7 @@ fn canary_loop(ctx: &mut Ctx, slug: &str, here: &Here, work: &str) -> Result<i32
         let Some(command) = fact::effective(&skills, "canary") else {
             return Ok(0);
         };
-        let Some(head) = take_canary(&dir) else {
+        let Some(queued) = take_canary(&dir) else {
             drop(lease);
             if !dir.join("queued").exists() {
                 return Ok(0);
@@ -849,10 +924,60 @@ fn canary_loop(ctx: &mut Ctx, slug: &str, here: &Here, work: &str) -> Result<i32
             lines: fact::land_log_lines(&skills),
             resolve: None,
             canary: Some(&command),
+            sweep_every: None,
             clean: job::Clean::of(&skills),
         };
-        run.canary_on(ctx, &command, &head)?;
+        run.canary_on(ctx, &command, &queued, canary::budget(&skills))?;
     }
+}
+
+/// The sweep run: waits for a running canary to end, then, when a sweep is due, runs the `sweep`
+/// fact's command on the work branch's head in a worktree of its own. Its verdict only moves the
+/// sweep item, never the red state.
+fn sweep_loop(ctx: &mut Ctx, slug: &str, here: &Here, work: &str) -> Result<i32> {
+    let dir = here.sweep();
+    let Some(_lease) = lock(&dir)? else {
+        return Ok(0);
+    };
+    let skills = ctx.facts_of(slug)?.skills;
+    let Some(command) = fact::effective(&skills, "sweep") else {
+        return Ok(0);
+    };
+    let every = sweep::every_hours(&skills);
+    if !sweep::due(last_sweep(&dir), now_secs(), every) {
+        return Ok(0);
+    }
+    while lock(&here.canary())?.is_none() {
+        std::thread::sleep(std::time::Duration::from_secs(5));
+    }
+    let _ = fs::write(dir.join("last"), now_secs().to_string());
+    let run = Run {
+        slug,
+        here,
+        work,
+        gate: "",
+        bisect: false,
+        lines: fact::land_log_lines(&skills),
+        resolve: None,
+        canary: None,
+        sweep_every: None,
+        clean: job::Clean::of(&skills),
+    };
+    run.sweep_on(ctx, &command)?;
+    Ok(0)
+}
+
+/// The seconds since the epoch the last sweep started, if one did.
+fn last_sweep(dir: &Path) -> Option<i64> {
+    fs::read_to_string(dir.join("last"))
+        .ok()
+        .and_then(|t| t.trim().parse().ok())
+}
+
+fn now_secs() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
 }
 
 /// One batch's gate run in this checkout.
@@ -868,6 +993,8 @@ struct Run<'a> {
     resolve: Option<&'a str>,
     /// The `canary` fact's command, run on the head after each landed batch.
     canary: Option<&'a str>,
+    /// The `sweep_every` hours, when the `sweep` fact is set.
+    sweep_every: Option<i64>,
     /// The `job_clean` facts: the kept worktree is cleaned between batches only while the disk is
     /// short, since its warm build is what makes a gate run quick.
     clean: job::Clean,
@@ -997,7 +1124,7 @@ impl Run<'_> {
             return Ok(None);
         };
         let head = self.head()?;
-        if head == red.head || red.canary {
+        if head == red.head {
             return Ok(Some(red));
         }
         if self.head_fails(&head, &red.paths)?.is_some() {
@@ -1023,7 +1150,18 @@ impl Run<'_> {
 
     /// The item filed for a red head dropped once the head passes, when nobody holds it.
     fn retire(&self, ctx: &mut Ctx, red: &Red, head: &str) {
-        let Ok(item) = ctx.read(&format!("/show/{}", red.item), &[]) else {
+        let why = format!(
+            "the head {} of {} passes the gate on {}",
+            short(head),
+            self.work,
+            red.paths.join(", ")
+        );
+        self.drop_open(ctx, &red.item, why);
+    }
+
+    /// `id` dropped with `why` when it is open and nobody holds it.
+    fn drop_open(&self, ctx: &mut Ctx, id: &str, why: String) {
+        let Ok(item) = ctx.read(&format!("/show/{id}"), &[]) else {
             return;
         };
         if item["state"] != "open" || !item["claim_branch"].is_null() {
@@ -1031,17 +1169,12 @@ impl Run<'_> {
         }
         let req = DropRequest {
             common: self.common_of(None),
-            id: red.item.clone(),
-            why: Some(format!(
-                "the head {} of {} passes the gate on {}",
-                short(head),
-                self.work,
-                red.paths.join(", ")
-            )),
+            id: id.to_string(),
+            why: Some(why),
             superseded_by: None,
         };
         if let Err(Fail::Refused(why)) = ctx.api.post::<Dropped>("drop", &req) {
-            eprintln!("{} is kept: {why}", red.item);
+            eprintln!("{id} is kept: {why}");
         }
     }
 
@@ -1167,7 +1300,6 @@ impl Run<'_> {
                 paths: paths.to_vec(),
                 item: self.file_red(ctx, rows, head, paths, log)?,
                 tried: ids.clone(),
-                canary: false,
             },
         };
         save_red(&self.here.dir, Some(&red));
@@ -1208,19 +1340,45 @@ impl Run<'_> {
             self.work
         );
         let body = red_body(head, self.work, paths, log, &ids);
-        self.open_red(ctx, rows, title, body)
+        self.open_item(ctx, rows, title, body, "critical")
     }
 
-    /// The critical item a canary's red head is filed as.
-    fn file_canary(&self, ctx: &mut Ctx, head: &str, log: &str) -> Result<String> {
+    /// The critical item a failing canary is filed as, naming what landed since `passed`.
+    fn file_canary(
+        &self,
+        ctx: &mut Ctx,
+        passed: Option<&str>,
+        head: &str,
+        log: &str,
+    ) -> Result<String> {
         let title = format!("The head {} of {} fails the canary", short(head), self.work);
-        let body = canary_body(head, self.work, log);
-        self.open_red(ctx, &[], title, body)
+        let commits = passed
+            .and_then(|p| {
+                git(
+                    &self.here.repo,
+                    &["log", "--format=%h %s", &format!("{p}..{head}")],
+                )
+                .ok()
+            })
+            .unwrap_or_default();
+        let closed = closed_with(
+            &fs::read_to_string(self.here.dir.join("landed-items")).unwrap_or_default(),
+            &commits,
+        );
+        let body = canary_body(head, passed, self.work, log, &commits, &closed);
+        self.open_item(ctx, &[], title, body, "critical")
     }
 
-    /// A critical item under the area of the last build landed here, else of `rows`, in the
+    /// An item of `priority` under the area of the last build landed here, else of `rows`, in the
     /// current release, or the backlog when there is no current release.
-    fn open_red(&self, ctx: &mut Ctx, rows: &[Row], title: String, body: String) -> Result<String> {
+    fn open_item(
+        &self,
+        ctx: &mut Ctx,
+        rows: &[Row],
+        title: String,
+        body: String,
+        priority: &str,
+    ) -> Result<String> {
         let landed = fs::read_to_string(self.here.dir.join("landed")).unwrap_or_default();
         let area = Some(landed.trim())
             .filter(|id| !id.is_empty())
@@ -1232,7 +1390,7 @@ impl Run<'_> {
             key: "B".to_string(),
             title,
             body: Some(body),
-            priority: Some("critical".to_string()),
+            priority: Some(priority.to_string()),
             release: Some(docket_core::release::CURRENT.to_string()),
             area,
             ..NewRequest::default()
@@ -1446,7 +1604,8 @@ impl Run<'_> {
         }
         share_head(ctx, self.slug, &self.here.repo, self.work, tip);
         self.close(ctx, merged)?;
-        self.canary_after_landing();
+        self.canary_after_landing(ctx);
+        self.sweep_after_landing();
         Ok(())
     }
 
@@ -1675,6 +1834,7 @@ impl Run<'_> {
                     };
                     let _: Closed = ctx.api.post("close", &req)?;
                     eprintln!("landed {} as {resolution}", m.row.id);
+                    note_closed(&self.here.dir, &m.row.id, &resolution);
                 }
             }
             let _ = fs::write(self.here.dir.join("landed"), &m.row.id);
@@ -1763,9 +1923,10 @@ impl Run<'_> {
         }
     }
 
-    /// A canary queued on the work branch's head, and one started unless it is running: there is
-    /// none without the `canary` fact. A failure to start is told, never fails the landing.
-    fn canary_after_landing(&self) {
+    /// A canary queued on the work branch's head, recorded on the server, and one started unless it
+    /// is running: there is none without the `canary` fact. A failure to queue, record or start is
+    /// told, never fails the landing.
+    fn canary_after_landing(&self, ctx: &mut Ctx) {
         if self.canary.is_none() {
             return;
         }
@@ -1773,18 +1934,151 @@ impl Run<'_> {
             return;
         };
         let dir = self.here.canary();
-        if let Err(e) = queue_canary(&dir, &head) {
-            eprintln!("the canary is not queued: {e}");
-            return;
-        }
+        let replaced = match queue_canary(&dir, &head) {
+            Ok(r) => r,
+            Err(e) => {
+                eprintln!("the canary is not queued: {e}");
+                return;
+            }
+        };
+        self.record_canary(
+            ctx,
+            CanaryRequest {
+                step: canary::QUEUED.to_string(),
+                head,
+                replaced,
+                ..CanaryRequest::default()
+            },
+        );
         if let Err(why) = keep_canary_running(self.slug, self.here, self.work) {
             eprintln!("the canary is not started: {why:?}");
         }
     }
 
-    /// The canary command run on `head` in a worktree of its own, not the gate's, and the red state
-    /// moved by its verdict.
-    fn canary_on(&self, ctx: &mut Ctx, command: &str, head: &str) -> Result<()> {
+    /// A sweep run started unless one is going, when the `sweep` fact is set and a sweep is due. A
+    /// failure to start is told, never fails the landing.
+    fn sweep_after_landing(&self) {
+        let Some(every) = self.sweep_every else {
+            return;
+        };
+        if !sweep::due(last_sweep(&self.here.sweep()), now_secs(), every) {
+            return;
+        }
+        if let Err(why) = keep_sweep_running(self.slug, self.here, self.work) {
+            eprintln!("the sweep is not started: {why:?}");
+        }
+    }
+
+    /// The sweep command run on the work branch's head in a worktree of its own, and its item moved
+    /// by the verdict.
+    fn sweep_on(&self, ctx: &mut Ctx, command: &str) -> Result<()> {
+        let head = self.head()?;
+        let dir = self.here.sweep();
+        let tree = dir.join("tree");
+        self.ready_at(&tree, &head)?;
+        let _ = fs::write(dir.join("members"), format!("head {}", short(&head)));
+        let name = self.fresh(&format!(
+            "{}-sweep-{}-{}",
+            job::name_of(self.work),
+            short(&head),
+            job::now()
+        ));
+        let logs = self.here.logs();
+        let _ = fs::create_dir_all(&logs);
+        prune_logs(&logs);
+        let verdict = run_check(
+            "the sweep",
+            command,
+            &tree,
+            &head,
+            &logs.join(format!("{name}.log")),
+            None,
+        );
+        clear_tree(&tree);
+        eprintln!(
+            "the sweep on {} {}",
+            short(&head),
+            if verdict.is_ok() { "passed" } else { "failed" }
+        );
+        self.apply_sweep(ctx, &head, verdict.err().as_deref())
+    }
+
+    /// The sweep item moved by a verdict: filed on the first failure, its body replaced while it
+    /// is open, dropped by a pass while it is unclaimed.
+    fn apply_sweep(&self, ctx: &mut Ctx, head: &str, failure: Option<&str>) -> Result<()> {
+        let file = self.here.sweep().join("item");
+        let id = fs::read_to_string(&file).ok().map(|t| t.trim().to_string());
+        let shown = id
+            .as_deref()
+            .filter(|i| !i.is_empty())
+            .and_then(|i| ctx.read(&format!("/show/{i}"), &[]).ok());
+        let open = shown
+            .as_ref()
+            .filter(|v| v["state"] == "open")
+            .map(|v| sweep::Open {
+                claimed: !v["claim_branch"].is_null(),
+            });
+        let body = sweep_body(head, self.work, failure.unwrap_or_default());
+        match (sweep::step(open, failure.is_none()), id) {
+            (sweep::Step::File, _) => {
+                let item = self.open_item(ctx, &[], sweep::title(self.work), body, "normal")?;
+                let _ = fs::write(&file, &item);
+                eprintln!("the sweep fails on {}: {item} is filed", short(head));
+            }
+            (sweep::Step::Replace, Some(id)) => {
+                let req = EditRequest {
+                    common: self.common_of(None),
+                    id,
+                    body: Some(body),
+                    ..EditRequest::default()
+                };
+                if let Err(Fail::Refused(why)) = ctx.api.post::<serde_json::Value>("edit", &req) {
+                    eprintln!("the sweep item is kept as it was: {why}");
+                }
+            }
+            (sweep::Step::Drop, Some(id)) => {
+                let req = DropRequest {
+                    common: self.common_of(None),
+                    id: id.clone(),
+                    why: Some(format!("the sweep passes on the head {}", short(head))),
+                    superseded_by: None,
+                };
+                if let Err(Fail::Refused(why)) = ctx.api.post::<Dropped>("drop", &req) {
+                    eprintln!("{id} is kept: {why}");
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// A canary step recorded on the project, under the work branch, from this machine. A server that
+    /// refuses it is told, and the canary goes on.
+    fn record_canary(&self, ctx: &mut Ctx, step: CanaryRequest) {
+        let req = CanaryRequest {
+            common: self.common(self.work),
+            machine: Some(machine()),
+            ..step
+        };
+        if let Err(e) = ctx.api.post::<CanaryRuns>("canary", &req) {
+            eprintln!(
+                "the canary's {} on {} is not recorded: {e}",
+                req.step,
+                short(&req.head)
+            );
+        }
+    }
+
+    /// The canary command run on the queued head in a worktree of its own, not the gate's, its
+    /// verdict and wall time recorded on the server, and the red state moved by its verdict.
+    fn canary_on(
+        &self,
+        ctx: &mut Ctx,
+        command: &str,
+        queued: &Queued,
+        budget: Option<i64>,
+    ) -> Result<()> {
+        let head = queued.head.as_str();
         let dir = self.here.canary();
         let tree = dir.join("tree");
         self.ready_at(&tree, head)?;
@@ -1798,50 +2092,99 @@ impl Run<'_> {
         let logs = self.here.logs();
         let _ = fs::create_dir_all(&logs);
         prune_logs(&logs);
-        let verdict = run_canary(command, &tree, head, &logs.join(format!("{name}.log")));
+        let started = std::time::Instant::now();
+        let summary = logs.join(format!("{name}.summary"));
+        let verdict = run_canary(
+            command,
+            &tree,
+            head,
+            &logs.join(format!("{name}.log")),
+            &summary,
+        );
+        let wall = i64::try_from(started.elapsed().as_secs()).unwrap_or(i64::MAX);
         clear_tree(&tree);
         if verdict.is_ok() {
             let dir = self.here.dir.join("verdicts");
             let _ = fs::create_dir_all(&dir);
             let _ = fs::write(dir.join(canary_verdict_name(head)), CANARY_PASS);
         }
-        eprintln!(
-            "the canary on {} {}",
-            short(head),
-            if verdict.is_ok() { "passed" } else { "failed" }
+        let step = if verdict.is_ok() { "passed" } else { "failed" };
+        eprintln!("the canary on {} {step}", short(head));
+        self.record_canary(
+            ctx,
+            CanaryRequest {
+                step: step.to_string(),
+                head: head.to_string(),
+                replaced: queued.replaced.clone(),
+                wall: Some(wall),
+                ..CanaryRequest::default()
+            },
         );
+        if verdict.is_ok() {
+            let lanes = fs::read_to_string(&summary).unwrap_or_default();
+            self.apply_budget(ctx, budget, head, wall, &lanes);
+        }
         self.apply_canary(ctx, head, verdict.err().as_deref())
     }
 
-    /// The red state moved by a canary's verdict: the item filed when a head first goes red, and
-    /// retired when a later head passes.
-    fn apply_canary(&self, ctx: &mut Ctx, head: &str, failure: Option<&str>) -> Result<()> {
-        let red = load_red(&self.here.dir);
-        match canary_step(red.clone(), head, failure.is_none()) {
-            CanaryStep::Nothing => {}
-            CanaryStep::Clear => {
-                save_red(&self.here.dir, None);
-                if let Some(red) = red {
-                    self.retire(ctx, &red, head);
-                }
-            }
-            CanaryStep::Keep(red) => save_red(&self.here.dir, Some(&red)),
-            CanaryStep::File => {
-                let item = self.file_canary(ctx, head, failure.unwrap_or_default())?;
+    /// The one item a passing canary over the `suite_budget` files, none while the one it filed is
+    /// open. A failure to file is told, never fails the canary.
+    fn apply_budget(&self, ctx: &mut Ctx, budget: Option<i64>, head: &str, wall: i64, lanes: &str) {
+        let file = self.here.canary().join("budget");
+        let open = fs::read_to_string(&file)
+            .ok()
+            .map(|t| t.trim().to_string())
+            .filter(|i| !i.is_empty())
+            .and_then(|i| ctx.read(&format!("/show/{i}"), &[]).ok())
+            .is_some_and(|v| v["state"] == "open");
+        let Some(minutes) = budget.filter(|_| canary::over_budget(wall, budget, open)) else {
+            return;
+        };
+        let body = canary::budget_body(head, self.work, wall, minutes, lanes);
+        let title = canary::budget_title(wall, minutes);
+        match self.open_item(ctx, &[], title, body, "normal") {
+            Ok(item) => {
+                let _ = fs::write(&file, &item);
                 eprintln!(
-                    "the head {} fails the canary: {item} is filed, builds are gated one at a time",
+                    "the canary on {} ran over the suite budget: {item} is filed",
                     short(head)
                 );
-                let red = Red {
-                    head: head.to_string(),
-                    paths: Vec::new(),
-                    item,
-                    tried: Vec::new(),
-                    canary: true,
-                };
-                save_red(&self.here.dir, Some(&red));
+            }
+            Err(e) => eprintln!("the suite budget item is not filed: {e:?}"),
+        }
+    }
+
+    /// The canary's own record moved by its verdict: an item filed for a failure no open item
+    /// has, the items nobody holds dropped when a later head passes. The gate's red state is never
+    /// written, so builds keep batching.
+    fn apply_canary(&self, ctx: &mut Ctx, head: &str, failure: Option<&str>) -> Result<()> {
+        let path = self.here.canary().join("canary.json");
+        let mut record = load_canary(&path);
+        match canary_step(&record, failure.map(failing_blocks)) {
+            CanaryStep::Nothing => {}
+            CanaryStep::Pass => {
+                for open in std::mem::take(&mut record.items) {
+                    let why = format!(
+                        "the head {} of {} passes the canary",
+                        short(head),
+                        self.work
+                    );
+                    self.drop_open(ctx, &open.item, why);
+                }
+                record.passed = Some(head.to_string());
+            }
+            CanaryStep::File(blocks) => {
+                let item = self.file_canary(
+                    ctx,
+                    record.passed.as_deref(),
+                    head,
+                    failure.unwrap_or_default(),
+                )?;
+                eprintln!("the head {} fails the canary: {item} is filed", short(head));
+                record.items.push(CanaryItem { item, blocks });
             }
         }
+        save_canary(&path, &record);
         Ok(())
     }
 
@@ -2229,23 +2572,50 @@ pub fn pick(
     }
 }
 
+/// A head on the canary's queue, with the head it replaced there before a run took it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Queued {
+    head: String,
+    replaced: Option<String>,
+}
+
+/// The queue file's head on its first line and the head it replaced on its second.
+fn read_queued(path: &Path) -> Option<Queued> {
+    let text = fs::read_to_string(path).ok()?;
+    let mut lines = text.lines().map(str::trim);
+    let head = lines.next().filter(|h| !h.is_empty())?.to_string();
+    let replaced = lines.next().filter(|h| !h.is_empty()).map(str::to_string);
+    Some(Queued { head, replaced })
+}
+
 /// `head` queued for the canary, replacing a head still waiting: at most one is queued, the newest.
+/// The head it replaced is kept with it and returned; queuing the waiting head again replaces none.
 ///
 /// # Errors
 /// The directory or file cannot be written.
-fn queue_canary(dir: &Path, head: &str) -> std::io::Result<()> {
+fn queue_canary(dir: &Path, head: &str) -> std::io::Result<Option<String>> {
     fs::create_dir_all(dir)?;
+    let waiting = read_queued(&dir.join("queued"));
+    let replaced = match waiting {
+        Some(w) if w.head == head => w.replaced,
+        Some(w) => Some(w.head),
+        None => None,
+    };
     let tmp = dir.join("queued.tmp");
-    fs::write(&tmp, head)?;
-    fs::rename(&tmp, dir.join("queued"))
+    fs::write(
+        &tmp,
+        format!("{head}\n{}\n", replaced.as_deref().unwrap_or_default()),
+    )?;
+    fs::rename(&tmp, dir.join("queued"))?;
+    Ok(replaced)
 }
 
 /// The queued head, taken off the queue.
-fn take_canary(dir: &Path) -> Option<String> {
+fn take_canary(dir: &Path) -> Option<Queued> {
     let path = dir.join("queued");
-    let head = fs::read_to_string(&path).ok()?;
+    let queued = read_queued(&path);
     fs::remove_file(&path).ok()?;
-    Some(head.trim().to_string()).filter(|h| !h.is_empty())
+    queued
 }
 
 /// The canary command run in `tree` with `DOCKET_LAND_BASE` set to `head`. Its output is the whole
@@ -2256,22 +2626,40 @@ fn run_canary(
     tree: &Path,
     head: &str,
     log: &Path,
+    summary: &Path,
+) -> std::result::Result<(), String> {
+    run_check("the canary", command, tree, head, log, Some(summary))
+}
+
+/// A named check's command, run as `run_canary` runs the canary's.
+fn run_check(
+    what: &str,
+    command: &str,
+    tree: &Path,
+    head: &str,
+    log: &Path,
+    summary: Option<&Path>,
 ) -> std::result::Result<(), String> {
     if let Some(dir) = log.parent() {
         fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     }
     let out = fs::File::create(log).map_err(|e| format!("{}: {e}", log.display()))?;
     let err = out.try_clone().map_err(|e| e.to_string())?;
-    let status = Command::new("sh")
+    let mut shell = Command::new("sh");
+    shell
         .arg("-c")
         .arg(command)
         .current_dir(tree)
-        .env("DOCKET_LAND_BASE", head)
+        .env("DOCKET_LAND_BASE", head);
+    if let Some(summary) = summary {
+        shell.env("DOCKET_LAND_SUMMARY", summary);
+    }
+    let status = shell
         .stdin(Stdio::null())
         .stdout(out)
         .stderr(err)
         .status()
-        .map_err(|e| format!("the canary could not start: {e}"))?;
+        .map_err(|e| format!("{what} could not start: {e}"))?;
     if status.success() {
         return Ok(());
     }
@@ -2280,47 +2668,158 @@ fn run_canary(
     Err(gate_note(&status.to_string(), &text, None, 80, &at))
 }
 
-/// What a canary's verdict on a head does to the red state.
+/// What a canary's verdict does to its own record.
 #[derive(Debug, PartialEq, Eq)]
-enum CanaryStep {
-    /// The head is red and nothing is held for it yet: an item is filed.
-    File,
-    /// The head is red and the state holds on, now for this head.
-    Keep(Red),
-    /// The head passes: the canary's red state is cleared.
-    Clear,
+pub enum CanaryStep {
+    /// A failure whose blocks no open item has: an item is filed for them.
+    File(Vec<String>),
+    /// The head passes: the open items nobody holds are dropped.
+    Pass,
     Nothing,
 }
 
-/// The red state after a canary ran on `head`. A failure makes the head red on the whole suite,
-/// keeping the item already filed; a pass clears a red state a canary made, and leaves one a build
-/// made alone, which is cleared by gating its paths.
-fn canary_step(red: Option<Red>, head: &str, passed: bool) -> CanaryStep {
-    match (red, passed) {
-        (None, true) => CanaryStep::Nothing,
-        (None, false) => CanaryStep::File,
-        (Some(red), true) if red.canary => CanaryStep::Clear,
-        (Some(red), true) => CanaryStep::Keep(red),
-        (Some(mut red), false) => {
-            if red.head != head {
-                red.tried.clear();
-            }
-            red.head = head.to_string();
-            red.canary = true;
-            CanaryStep::Keep(red)
-        }
+/// The items a canary has open and the last head it passed, kept in the canary run's directory.
+/// It is apart from the gate's red state.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct CanaryRecord {
+    /// The last head the canary passed.
+    #[serde(default)]
+    pub passed: Option<String>,
+    /// The items filed for failures since.
+    #[serde(default)]
+    pub items: Vec<CanaryItem>,
+}
+
+/// An item a failing canary filed and the blocks it failed on.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct CanaryItem {
+    pub item: String,
+    pub blocks: Vec<String>,
+}
+
+fn load_canary(path: &Path) -> CanaryRecord {
+    fs::read_to_string(path)
+        .ok()
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .unwrap_or_default()
+}
+
+fn save_canary(path: &Path, record: &CanaryRecord) {
+    if let Ok(text) = serde_json::to_string(record) {
+        let _ = fs::write(path, text);
     }
 }
 
-/// The body of the item a failing canary files.
-fn canary_body(head: &str, work: &str, log: &str) -> String {
+/// The failing blocks of a canary's log: its lines that name an error or a failure, trimmed,
+/// sorted and once each; the last line when none does.
+#[must_use]
+pub fn failing_blocks(log: &str) -> Vec<String> {
+    let mut blocks: Vec<String> = log
+        .lines()
+        .map(str::trim)
+        .filter(|l| {
+            let lower = l.to_lowercase();
+            lower.starts_with("error")
+                || lower.starts_with("fail")
+                || l.contains(" FAILED")
+                || l.contains("panicked at")
+                || lower.contains("not found")
+        })
+        .map(str::to_string)
+        .collect();
+    if blocks.is_empty() {
+        blocks.extend(
+            log.lines()
+                .map(str::trim)
+                .rfind(|l| !l.is_empty())
+                .map(str::to_string),
+        );
+    }
+    blocks.sort();
+    blocks.dedup();
+    blocks
+}
+
+/// What a canary's verdict does to its record: a failure files unless an open item already has
+/// the same failing blocks; a pass drops the open items. `failure` is the failing blocks.
+#[must_use]
+pub fn canary_step(record: &CanaryRecord, failure: Option<Vec<String>>) -> CanaryStep {
+    match failure {
+        None if record.items.is_empty() => CanaryStep::Nothing,
+        None => CanaryStep::Pass,
+        Some(blocks) if record.items.iter().any(|i| i.blocks == blocks) => CanaryStep::Nothing,
+        Some(blocks) => CanaryStep::File(blocks),
+    }
+}
+
+/// The ids of the items closed with the commits in `commits` (`%h %s` lines), from the ledger of
+/// lines `ID RESOLUTION` kept as builds land.
+#[must_use]
+pub fn closed_with(ledger: &str, commits: &str) -> Vec<String> {
+    let shas: Vec<&str> = commits
+        .lines()
+        .filter_map(|l| l.split_whitespace().next())
+        .collect();
+    ledger
+        .lines()
+        .filter_map(|l| l.split_once(' '))
+        .filter(|(_, res)| shas.iter().any(|s| res.contains(s)))
+        .map(|(id, _)| id.to_string())
+        .collect()
+}
+
+/// The body of the item a failing canary files: what landed since the last passing head.
+fn canary_body(
+    head: &str,
+    passed: Option<&str>,
+    work: &str,
+    log: &str,
+    commits: &str,
+    closed: &[String],
+) -> String {
+    let indent = |text: &str| {
+        text.lines()
+            .map(|l| format!("    {l}"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let landed = match passed {
+        None => "No passing head is recorded, so the commits since it are not known.".to_string(),
+        Some(p) if commits.trim().is_empty() => {
+            format!(
+                "No commits are found between {} and {}.",
+                short(p),
+                short(head)
+            )
+        }
+        Some(p) => format!(
+            "Landed between the last passing head {} and {}:\n\n{}",
+            short(p),
+            short(head),
+            indent(commits.trim())
+        ),
+    };
+    let items = if closed.is_empty() {
+        String::new()
+    } else {
+        format!("\n\nItems closed with them: {}.", closed.join(", "))
+    };
+    format!(
+        "**Evidence.** The canary, which runs the whole suite on the head of {work} after each landed batch, fails on {}.\n\n{landed}{items}\n\nThe failing blocks:\n\n{}\n\n**Fix.** Make the head pass the canary, and land the fix first with docket land --first and this item's id.\n\n**Release.** current: a red canary hides what broke the suite.",
+        short(head),
+        indent(log)
+    )
+}
+
+/// The body of the item a failing sweep files or is replaced with.
+fn sweep_body(head: &str, work: &str, log: &str) -> String {
     let indent = log
         .lines()
         .map(|l| format!("    {l}"))
         .collect::<Vec<_>>()
         .join("\n");
     format!(
-        "**Evidence.** The canary, which runs the whole suite on the head of {work} after each landed batch, fails on {}:\n\n{indent}\n\n**Fix.** Make the head pass the canary, and land the fix first with docket land --first and this item's id. Until a later head passes it, builds are gated one at a time.\n\n**Release.** current: a red head holds every build behind it.",
+        "**Evidence.** The sweep, which runs the style checks on the head of {work} once a day after a landing, fails on {}:\n\n{indent}\n\n**Fix.** Clear the findings; the next passing sweep drops this item.\n\n**Release.** current: style findings are cleared in the release that carries them.",
         short(head)
     )
 }
@@ -2338,10 +2837,6 @@ pub struct Red {
     /// The builds already gated on this head, which are not gated on it again.
     #[serde(default)]
     pub tried: Vec<String>,
-    /// Set by a failing canary: the head is red on the whole suite, not on paths, and only a
-    /// passing canary on a later head clears it.
-    #[serde(default)]
-    pub canary: bool,
 }
 
 fn load_red(dir: &Path) -> Option<Red> {
@@ -2358,6 +2853,18 @@ pub fn save_red(dir: &Path, red: Option<&Red>) {
         None => {
             let _ = fs::remove_file(path);
         }
+    }
+}
+
+/// `id` and the resolution it closed with, added to the ledger the canary reads.
+fn note_closed(dir: &Path, id: &str, resolution: &str) {
+    use std::io::Write;
+    if let Ok(mut f) = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(dir.join("landed-items"))
+    {
+        let _ = writeln!(f, "{id} {resolution}");
     }
 }
 
@@ -2440,14 +2947,6 @@ pub fn red_line(red: &Red) -> String {
         0 => shown,
         more => format!("{shown} and {more} more"),
     };
-    if red.canary {
-        return format!(
-            "Red: the head {} fails the canary: {} fixes it; dispatch it at once and land it with docket land --first {}",
-            short(&red.head),
-            red.item,
-            red.item
-        );
-    }
     format!(
         "Red: the head {} fails the gate on its own on {paths}: {} fixes it; dispatch it at once and land it with docket land --first {}",
         short(&red.head),

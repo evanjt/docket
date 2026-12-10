@@ -495,8 +495,9 @@ async fn halt_of(db: &DatabaseConnection, slug: &str) -> Result<Value, Failure> 
     Ok(json!(docket_core::assignment::halt(&outcomes)))
 }
 
-/// `GET /next/stalls`: the lines that say a free slot and a ready item sit idle under a lead, or a
-/// build waits to land with no gate run, for the project's `stall_after` minutes. Empty when none.
+/// `GET /next/stalls`: the lines that say a build is left out of a gate run for a conflict, a free slot and a ready item sit idle under a lead, a build
+/// waits to land with no gate run, or the newest landed head has no canary verdict while a `canary`
+/// fact is set, for the project's `stall_after` minutes. Empty when none.
 ///
 /// # Errors
 /// 404 for an unknown project.
@@ -587,6 +588,11 @@ async fn stall_lines(
             .filter_map(|c| Some((c.id.clone(), c.waiting_since()?)))
             .collect(),
         gate_running,
+        conflicts: claims
+            .iter()
+            .filter_map(|c| Some((c.id.clone(), c.land()?)))
+            .collect(),
+        canary: canary_marks(&db, slug, &skills).await?,
     };
     if needs_ready(now, after, &input) {
         let q = NextQuery {
@@ -613,6 +619,41 @@ async fn stall_lines(
         };
     }
     Ok(stalls_of(now, after, &input))
+}
+
+/// The median canary run time of the last seven days against the seven days ending four weeks
+/// before, over the passing runs; none while the project has recorded none in either.
+async fn canary_trend(
+    db: &DatabaseConnection,
+    slug: &str,
+) -> Result<Option<docket_core::canary::Trend>, crate::verbs::Failure> {
+    let now = i64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs()),
+    )
+    .unwrap_or(0);
+    let from = docket_core::clock::stamp(u64::try_from(now - 36 * 86400).unwrap_or(0));
+    let runs = crate::canary::passed_since(db, slug, &from).await?;
+    let trend = docket_core::canary::trend(&runs, now);
+    Ok((trend.recent.is_some() || trend.before.is_some()).then_some(trend))
+}
+
+/// The project's recent canary events as the stall rule reads them, none without a `canary` fact.
+async fn canary_marks(
+    db: &DatabaseConnection,
+    slug: &str,
+    skills: &BTreeMap<String, String>,
+) -> Result<Vec<docket_core::stall::CanaryMark>, Failure> {
+    if docket_core::fact::effective(skills, "canary").is_none() {
+        return Ok(Vec::new());
+    }
+    Ok(crate::canary::recent(db, slug)
+        .await
+        .map_err(lift)?
+        .iter()
+        .filter_map(docket_core::canary::Run::mark)
+        .collect())
 }
 
 pub(crate) fn lift(f: crate::verbs::Failure) -> Failure {
@@ -730,6 +771,10 @@ pub async fn status(
         "by_word": total,
         "by_key": by_key,
         "stalls": stall_lines(&db, &boards, &q.project, Some(&board)).await?,
+        "canary": docket_core::canary::last_verdict(
+            &crate::canary::recent(&db, &q.project).await.map_err(lift)?
+        ),
+        "canary_trend": canary_trend(&db, &q.project).await.map_err(lift)?,
     });
     if q.full {
         let project = json!({ "project": q.project });

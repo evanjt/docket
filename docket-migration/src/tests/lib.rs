@@ -44,6 +44,7 @@ const MIGRATIONS: &[&str] = &[
     "m20261210_045000_links_path_lower",
     "m20261210_045005_item_bodies",
     "m20261210_050000_related_both_ways",
+    "m20261210_211810_canary_runs",
 ];
 
 /// A project with one row in every table that references its slug, as the tree stands just before

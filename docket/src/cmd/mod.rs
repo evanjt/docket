@@ -194,6 +194,7 @@ fn run_lead(ctx: &mut Ctx, cmd: &Cmd) -> Result<i32> {
             log,
             run,
             canary,
+            sweep,
             first,
         } => {
             let back = match back.as_slice() {
@@ -208,6 +209,7 @@ fn run_lead(ctx: &mut Ctx, cmd: &Cmd) -> Result<i32> {
                     log: log.as_deref(),
                     run: run.as_deref(),
                     canary: canary.as_deref(),
+                    sweep: sweep.as_deref(),
                     first: first.as_deref(),
                 },
             )

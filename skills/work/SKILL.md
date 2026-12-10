@@ -71,6 +71,9 @@ worktree here.
 Write the failing test first, at the lowest level that can fail for the right
 reason, and see it fail against the unfixed code. Then fix. Before fixing, name the one owner of the fact, or the full inventory
 of it (every write site, caller and copy), and fix the listed items through it.
+Put the failing case in the test file that already covers the unit, and make
+a new file only when none does. A change with no behaviour (copy, layout, a
+rename) adds no test.
 Never `git stash`;
 use a patch file. Run the project's gates (its `AGENTS.md` names them) before
 merging.

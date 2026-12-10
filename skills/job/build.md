@@ -18,7 +18,7 @@ landed under another id is not written twice.
 
 Write the failing test first, at the lowest level that can fail for the right reason, and see it
 fail against the unfixed code. Then name the one owner of the fact, or its full inventory (every write site,
-caller and copy), and fix the listed items through it. Run the project's gates. Leave every change in this
+caller and copy), and fix the listed items through it. Put the failing case in the test file that already covers the unit, and make a new file only when none does; a change with no behaviour (copy, layout, a rename) adds no test. Run the project's quick checks on what you changed: its types and the tests you wrote or changed. Leave every change in this
 worktree and never commit: the lead takes your change and commits it on its own machine, the only
 place a commit is made. Never `git stash`, never rebase, never touch another worktree.
 
@@ -82,7 +82,7 @@ For example: `Retry failed uploads, log each attempt`.
 End with your report as the last lines of your final message:
 
     OBSERVE something seen on the way, below the bar for an item (a line each, as many as there are)
-    NOTE what was done, in one line: the test that proves it, anything filed
+    NOTE what was done, in one line: the test that proves it and which test file it extended or added, anything filed
     MESSAGE the commit message for your change, in the style above
     DONE
 

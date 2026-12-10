@@ -804,6 +804,33 @@ pub struct UncoveredPlan {
     pub resolutions: Vec<String>,
 }
 
+/// A canary step on the project: a head queued after a landing, or a run's verdict on it.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CanaryRequest {
+    #[serde(flatten)]
+    pub common: Common,
+    /// One of `canary::STEPS`.
+    pub step: String,
+    pub head: String,
+    /// The head this one replaced in the queue before a run took it.
+    #[serde(default)]
+    pub replaced: Option<String>,
+    /// The run's wall time in seconds, named by a verdict.
+    #[serde(default)]
+    pub wall: Option<i64>,
+    /// The machine that ran it or queued it.
+    #[serde(default)]
+    pub machine: Option<String>,
+}
+
+/// The project's recent canary events, newest first, and the newest run's verdict among them.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CanaryRuns {
+    pub project: String,
+    pub runs: Vec<crate::canary::Run>,
+    pub last: Option<crate::canary::Run>,
+}
+
 /// `docket lead take`, `renew` or `give`: the act, and the session naming the holder on its host.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LeadRequest {

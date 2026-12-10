@@ -90,7 +90,45 @@ fn read() -> Read {
         now: 1000 + 3 * 3600,
         squash: None,
         stalls: Vec::new(),
+        canary: None,
+        trend: None,
     }
+}
+
+#[test]
+fn test_status_text_shows_the_last_canary_verdict_and_its_run_time() {
+    let mut r = read();
+    assert!(!render("o/p", &r).join("\n").contains("Canary"));
+    r.canary = Some(docket_core::canary::Run {
+        head: "aaaaaaaaaa".to_string(),
+        step: "failed".to_string(),
+        at: "1970-01-01T00:16:40Z".to_string(),
+        wall: Some(125),
+        replaced: None,
+        machine: Some("kiln".to_string()),
+    });
+    let lines = render("o/p", &r);
+    assert!(
+        lines.contains(&"Canary: failed aaaaaaa in 2m on kiln, 3h 00m ago".to_string()),
+        "{lines:?}"
+    );
+}
+
+#[test]
+fn test_status_text_shows_the_canary_run_time_against_four_weeks_ago() {
+    let mut r = read();
+    r.trend = Some(docket_core::canary::Trend {
+        recent: Some(720),
+        before: Some(300),
+    });
+    let lines = render("o/p", &r);
+    assert!(
+        lines.contains(
+            &"Canary: suite 12m over the last 7 days, 5m over the 7 days ending 4 weeks ago"
+                .to_string()
+        ),
+        "{lines:?}"
+    );
 }
 
 #[test]

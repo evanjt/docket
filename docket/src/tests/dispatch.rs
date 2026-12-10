@@ -44,6 +44,34 @@ fn test_a_running_canary_takes_a_slot_of_its_machine() {
 }
 
 #[test]
+fn test_a_canary_row_reads_the_last_verdict_and_its_run_time() {
+    let mut rows = serde_json::json!([
+        {"machine": "a", "role": "canary", "state": "running", "name": ".canary-x", "report": "head bbbbbbb"},
+        {"machine": "a", "role": "gate", "state": "running", "name": ".land-x", "report": "T1"},
+    ]);
+    let last = docket_core::canary::Run {
+        head: "aaaaaaaaaa".to_string(),
+        step: "passed".to_string(),
+        at: "2026-03-01T12:00:00Z".to_string(),
+        wall: Some(580),
+        replaced: None,
+        machine: Some("kiln".to_string()),
+    };
+    let now = docket_core::pace::epoch("2026-03-01T12:30:00Z").unwrap();
+    with_canary_verdict(rows.as_array_mut().unwrap(), Some(&last), now);
+    assert_eq!(
+        rows[0]["report"],
+        "head bbbbbbb; last passed aaaaaaa in 9m on kiln, 30m ago"
+    );
+    assert_eq!(rows[1]["report"], "T1");
+    with_canary_verdict(rows.as_array_mut().unwrap(), None, now);
+    assert_eq!(
+        rows[0]["report"],
+        "head bbbbbbb; last passed aaaaaaa in 9m on kiln, 30m ago"
+    );
+}
+
+#[test]
 fn test_the_machines_fact_filters_the_fleet() {
     let fleet = || {
         vec![

@@ -57,7 +57,9 @@ reads:
   working tree, never quoted from a document.
 - **Fix.** What the change does, and where its one owner lives.
 - **Failing case.** The test that fails until the fix lands, at the lowest
-  level that can fail for the right reason.
+  level that can fail for the right reason, in the test file that already
+  covers the unit (a new file only when none does; a change with no behaviour
+  adds no test).
 
 A defect is a `B` rather than a `T`.
 

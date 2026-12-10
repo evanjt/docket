@@ -303,6 +303,27 @@ pub fn count_canaries(counts: &mut BTreeMap<String, usize>, rows: &[serde_json::
     }
 }
 
+/// Each canary row's report followed by the project's last canary verdict and its run time, as the
+/// server recorded it at `now` (epoch seconds). None leaves the rows as they are.
+pub fn with_canary_verdict(
+    rows: &mut [serde_json::Value],
+    last: Option<&docket_core::canary::Run>,
+    now: i64,
+) {
+    let Some(last) = last else {
+        return;
+    };
+    for r in rows.iter_mut().filter(|r| r["role"] == "canary") {
+        let head = r["report"].as_str().unwrap_or_default().trim();
+        let verdict = format!("last {}", last.line(now));
+        r["report"] = serde_json::Value::String(if head.is_empty() {
+            verdict
+        } else {
+            format!("{head}; {verdict}")
+        });
+    }
+}
+
 /// A word for a POSIX shell, quoted so it reaches the program as it is.
 #[must_use]
 pub fn quote(word: &str) -> String {

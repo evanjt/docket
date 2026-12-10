@@ -706,3 +706,16 @@ fn test_no_list_in_the_workspace_states_its_length() {
         found.join("\n")
     );
 }
+
+#[test]
+fn test_sweep_is_a_command_with_a_daily_interval() {
+    assert!(meaning("sweep").is_some_and(|m| m.contains("never")));
+    assert_eq!(effective(&skills(&[]), "sweep"), None);
+    assert!(check("sweep", "cargo clippy").is_ok());
+    assert_eq!(
+        effective(&skills(&[]), "sweep_every").as_deref(),
+        Some("24")
+    );
+    assert!(check("sweep_every", "0").is_err());
+    assert_eq!(check("sweep_every", "12"), Ok(()));
+}

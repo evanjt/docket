@@ -1,6 +1,7 @@
 //! The docket server: one process over one database, read by every client through these routes.
 
 pub mod auth;
+mod canary;
 pub mod changes;
 pub mod entities;
 pub mod exact;
@@ -154,6 +155,7 @@ fn routes(db: &DatabaseConnection, keys: Keys, stopping: watch::Receiver<bool>) 
         .merge(facts::router())
         .merge(machines::router())
         .merge(lead::router())
+        .merge(canary::router())
         .merge(private::router())
         .merge(publications::router())
         .nest("/do", verbs::router())

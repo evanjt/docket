@@ -53,10 +53,15 @@ ssh by `docket`, never by you. A refused `lead take` means another lead holds
 the project: say who in one line and stop.
 
 Read `docket skills gate`. When `gate` is unset, `docket land` refuses, so set it
-before the loop: `docket skills set gate "..."` to a shell command that runs the
-project's `gates` fact in a fresh worktree, with what the `traps` fact says a
-fresh worktree needs (installing dependencies, the test database). Say in your
-first report line that the setting is derived from the `gates` fact.
+before the loop: `docket skills set gate "..."` to a shell command that is the
+cheap blocking check: the landed tree builds and its generated files are current.
+It is the same command in a job's settle step and at landing. Run it in a fresh
+worktree, with what the `traps` fact says a fresh worktree needs (installing
+dependencies, the test database). The whole suite and the slow guards go in the
+`canary` fact; style, lint and format checks go in the `sweep` fact, never in
+`gate`, `gates` or `canary`; a formatter runs in the gate only as a step that
+commits its fix. Say in your first report line that the setting is
+derived from the `gates` fact.
 
 Read `docket skills job_clean`. Jobs run in slot worktrees that keep their
 build output, so with nothing set each slot's build grows until the disk fills.
@@ -90,12 +95,13 @@ nothing, see the running jobs through, then stop. run: carry on.
 Each row carries the role it is taken in. A `Halt:` line above the rows means the
 last three ended attempts all failed: dispatch nothing more and stop after the
 running jobs. A `Stall:` line means a slot is free and an item is ready, or a build waits
-to land with no gate run: dispatch or `docket land` it in this pass. A `Red:` line
+to land with no gate run: dispatch or `docket land` it in this pass. One naming a head
+with no canary verdict means no canary run ended on the landed head: read the
+canary's row in `docket jobs` and its log, and file what keeps it from running. A `Red:` line
 means the work branch's head fails the gate on its own on the paths it names, or
-fails the canary (the `canary` fact, the whole suite run on the head after each
-landed batch, shown in `docket jobs` as a `canary` row), so every build touching
-them fails until it is fixed: `land` queues those builds
-again without sending them back and gates one at a time. Dispatch the item it
+the canary (the `canary` fact: the whole suite and the slow guards, run on the head after each
+landed batch, shown in `docket jobs` as a `canary` row) fails. A failing canary files an item and holds nothing:
+builds keep batching and landing. Dispatch the item it
 names at once, ahead of everything, and land it first:
 
     docket dispatch B12

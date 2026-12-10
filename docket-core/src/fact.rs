@@ -51,11 +51,11 @@ pub const FACTS: &[(&str, &str)] = &[
     ),
     (
         "gates",
-        "the checks a job reruns after merging main, in words a job can follow",
+        "the quick checks a job runs on what it changed before DONE, in words a job can follow: its types and the tests it wrote or changed, never the whole suite or style checks",
     ),
     (
         "gate",
-        "the shell command docket land runs in a batch's worktree, whose exit 0 lets the batch land; unset, docket land refuses. The worktree is kept between batches with its ignored files, so build caches stay warm; DOCKET_LAND_BASE names the head the batch was carried onto and DOCKET_LAND_PATHS the paths it changes, one per line, for a gate that scopes its lanes to them; a commit the gate makes lands with the batch. DOCKET_LAND_SUMMARY names a file the gate may write its failing blocks to; a failed build carries that file's first 300 lines, else the last land_log_lines lines of the log, and the whole log is kept under the run's directory. Before a failing build is sent back, the head is gated alone on its paths, and a head that fails is red. A build's settle step runs it in the job's worktree as well, with DOCKET_JOB_GATE=1, before the job's DONE stands",
+        "the shell command docket land runs in a batch's worktree, whose exit 0 lets the batch land; unset, docket land refuses. It is the cheap blocking check that the landed tree builds and its generated files are current, the same command in a build's settle step and at landing; the whole suite and the slow guards go in canary, style checks in sweep. The worktree is kept between batches with its ignored files, so build caches stay warm; DOCKET_LAND_BASE names the head the batch was carried onto and DOCKET_LAND_PATHS the paths it changes, one per line, for a gate that scopes its lanes to them; a commit the gate makes lands with the batch. DOCKET_LAND_SUMMARY names a file the gate may write its failing blocks to; a failed build carries that file's first 300 lines, else the last land_log_lines lines of the log, and the whole log is kept under the run's directory. Before a failing build is sent back, the head is gated alone on its paths, and a head that fails is red. A build's settle step runs it in the job's worktree as well, with DOCKET_JOB_GATE=1, before the job's DONE stands",
     ),
     (
         "land_resolve",
@@ -75,7 +75,16 @@ pub const FACTS: &[(&str, &str)] = &[
     ),
     (
         "canary",
-        "a shell command run on the work branch's head after each landed batch, in a worktree of its own so the gate is not slowed, with DOCKET_LAND_BASE naming the head; at most one runs and a newer head replaces a queued one. It shows in docket jobs as canary, its whole log is kept with the gate runs', and a failure marks the head red: one critical item, a Red line, and builds gated one at a time until a later head passes it; unset, no canary runs",
+        "a shell command run on the work branch's head after each landed batch, in a worktree of its own so the gate is not slowed, with DOCKET_LAND_BASE naming the head; at most one runs and a newer head replaces a queued one. Each queued head and each run's verdict, wall time and machine are recorded on the server, and docket jobs shows the canary with its last verdict and run time, docket status with a Canary line; its whole log is kept with the gate runs', and a failure files one critical item naming the commits landed since the last passing head, another for each failure with different failing blocks, and drops them when a later head passes; builds keep batching; unset, no canary runs",
+    ),
+    (
+        "sweep",
+        "a shell command for style, lint and format checks, run on the work branch's head in the canary's worktree after a landing, when no sweep has run for sweep_every hours and no canary is running, with DOCKET_LAND_BASE naming the head; its failure never marks the head red and holds no landing, job or canary. It shows in docket jobs as sweep. One normal item, \"style sweep of WORK\", keeps the newest findings: filed on the first failure, its body replaced while it is open, filed anew after it closes, and dropped by a passing sweep while it is unclaimed. Style checks go here, never in gate, gates or canary; unset, no sweep runs",
+    ),
+    ("sweep_every", "the hours between sweeps; default 24"),
+    (
+        "suite_budget",
+        "minutes a passing canary may take; a passing run over it files one normal item, \"the suite ran M min on HEAD, over its budget of N min\", with the canary's lane timings where it wrote a summary to DOCKET_LAND_SUMMARY, and files no other while that one is open, and docket status shows the median canary run time of the last seven days against the seven days ending four weeks ago; unset, no budget",
     ),
     (
         "mode",
@@ -111,7 +120,7 @@ pub const FACTS: &[(&str, &str)] = &[
     ),
     (
         "stall_after",
-        "minutes a free slot with a ready item, or a build waiting to land with no gate run, may sit idle before status and next print a Stall line",
+        "minutes a free slot with a ready item, a build waiting to land with no gate run, or, while the canary fact is set, the newest landed head with no canary verdict, may sit idle before status and next print a Stall line",
     ),
     (
         "dispatch_overlap",
@@ -200,6 +209,7 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     ("sendback_limit", "2"),
     ("sendback_grace", "30"),
     ("land_batch", "6"),
+    ("sweep_every", "24"),
     ("land_log_lines", "80"),
     ("land_bisect", "on"),
 ];
@@ -425,6 +435,8 @@ pub const COUNTS: &[&str] = &[
     "sendback_limit",
     "sendback_grace",
     "land_batch",
+    "sweep_every",
+    "suite_budget",
     "land_log_lines",
     "job_clean_below",
 ];

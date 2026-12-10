@@ -12,7 +12,7 @@ pub struct Skill {
     pub codex: &'static str,
 }
 
-pub const SKILLS: [Skill; 7] = [
+pub const SKILLS: &[Skill] = &[
     Skill {
         name: "plan",
         claude: include_str!("../../skills/plan/SKILL.md"),
@@ -51,7 +51,7 @@ pub const SKILLS: [Skill; 7] = [
 ];
 
 /// Skills an earlier docket installed that the three roles replace.
-pub const RETIRED: [&str; 8] = [
+pub const RETIRED: &[&str] = &[
     "start-queue",
     "start-research",
     "start-audit",
@@ -63,13 +63,13 @@ pub const RETIRED: [&str; 8] = [
 ];
 
 /// Each tool and the directory under the home it reads skills from.
-pub const TOOLS: [(&str, &str); 2] = [("claude", ".claude/skills"), ("codex", ".agents/skills")];
+pub const TOOLS: &[(&str, &str)] = &[("claude", ".claude/skills"), ("codex", ".agents/skills")];
 
 pub const BLOCK: &str = include_str!("../../skills/docket-block.md");
 pub const BEGIN: &str = "<!-- docket:begin, from docket skills/docket-block.md; docket instructions install rewrites it -->";
 pub const END: &str = "<!-- docket:end -->";
 /// Headings that open a block pasted by hand, the current one and an earlier template's.
-const PASTED: [&str; 2] = ["## The docket", "## The consolidation audit"];
+const PASTED: &[&str] = &["## The docket", "## The consolidation audit"];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Action {
@@ -124,7 +124,7 @@ pub fn skill_steps(home: &Path, tools: &[&str]) -> Vec<Step> {
             }
         }
     }
-    for s in &SKILLS {
+    for s in SKILLS {
         for (tool, dir) in &dirs {
             let text = if *tool == "codex" { s.codex } else { s.claude };
             let path = dir.join(s.name).join("SKILL.md");

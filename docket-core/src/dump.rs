@@ -28,7 +28,7 @@ const PROJECT: Style = Style {
 };
 
 /// Written only when set.
-pub const OPTIONAL: [&str; 7] = [
+pub const OPTIONAL: &[&str] = &[
     "release",
     "area",
     "parent",
@@ -39,7 +39,7 @@ pub const OPTIONAL: [&str; 7] = [
 ];
 
 /// The frontmatter of an item file, in order.
-pub const FIELDS: [&str; 20] = [
+pub const FIELDS: &[&str] = &[
     "id",
     "title",
     "state",
@@ -181,7 +181,7 @@ pub fn render_item(item: &ItemDump) -> String {
         return String::new();
     };
     let mut text = String::from("---\n");
-    for k in FIELDS {
+    for k in FIELDS.iter().copied() {
         let mut v = fields.get(k).cloned().unwrap_or(Value::Null);
         if OPTIONAL.contains(&k) && v.is_null() {
             continue;

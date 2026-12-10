@@ -15,7 +15,7 @@ use std::process::Command;
 use crate::dispatch::{git, index_git, scratch};
 
 /// Commits and merges here run no hooks: the landing's gate is the gate.
-const NO_HOOKS: [&str; 2] = ["-c", "core.hooksPath=/dev/null"];
+const NO_HOOKS: &[&str] = &["-c", "core.hooksPath=/dev/null"];
 
 /// The hidden ref a build's base is recorded under, beside its branch.
 #[must_use]

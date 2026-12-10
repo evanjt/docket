@@ -86,7 +86,7 @@ async fn owner_rows(
     q: &OwnerQuery,
     limit: Option<usize>,
 ) -> Result<(Vec<Value>, usize), Failure> {
-    one_of("priority", q.priority.as_deref(), &PRIORITIES)?;
+    one_of("priority", q.priority.as_deref(), PRIORITIES)?;
     project_of(db, &q.project).await?;
     let qkeys = decision_keys();
     let mut values: Vec<sea_orm::Value> = qkeys.iter().map(|k| k.clone().into()).collect();

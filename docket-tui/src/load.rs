@@ -420,7 +420,7 @@ fn moves_of(board: &Board, recent: &[EventRow]) -> Vec<Move> {
 }
 
 /// The tree's sections in order, each with the kinds it holds.
-const SECTIONS: [(&str, Kind); 3] = [
+const SECTIONS: &[(&str, Kind)] = &[
     ("PLANS", Kind::Audit),
     ("STORIES", Kind::Story),
     ("PACKAGES", Kind::Package),
@@ -431,7 +431,7 @@ const SECTIONS: [(&str, Kind); 3] = [
 #[must_use]
 pub fn plan_rows(board: &Board, open: &std::collections::BTreeSet<String>) -> Vec<PlanRow> {
     let mut out = Vec::new();
-    for (heading, kind) in SECTIONS {
+    for (heading, kind) in SECTIONS.iter().copied() {
         let roots = board.open_of(&[kind]);
         if roots.is_empty() {
             continue;

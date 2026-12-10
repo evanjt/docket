@@ -222,10 +222,10 @@ async fn picked(db: &DatabaseConnection, q: &NextQuery) -> Result<(Board, Vec<Ra
     )?;
     let mut roles = Vec::new();
     for name in q.role.as_deref().into_iter().flat_map(|r| r.split(',')) {
-        one_of("role", Some(name), &Role::NAMES)?;
+        one_of("role", Some(name), Role::NAMES)?;
         roles.extend(Role::parse(name));
     }
-    one_of("priority", q.priority.as_deref(), &PRIORITIES)?;
+    one_of("priority", q.priority.as_deref(), PRIORITIES)?;
     project_of(&db, &q.project).await?;
     let board = board(&db, &q.project).await?;
     let under = match &q.under {

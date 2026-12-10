@@ -5,11 +5,11 @@ use super::*;
 
 /// What a template must never carry: a project's own path or an unfilled placeholder. Real project
 /// and owner names are kept out of every tracked file by `docket private check`.
-const NAMED: [&str; 3] = ["{{", "~/projects/", "/home/"];
+const NAMED: &[&str] = &["{{", "~/projects/", "/home/"];
 
 fn texts() -> Vec<(String, &'static str)> {
     let mut out = vec![("docket-block.md".to_string(), BLOCK)];
-    for s in &SKILLS {
+    for s in SKILLS {
         out.push((format!("{}/SKILL.md", s.name), s.claude));
         out.push((format!("{}/SKILL.codex.md", s.name), s.codex));
     }
@@ -56,7 +56,7 @@ fn test_each_skill_names_itself_and_its_role() {
             "squash"
         ]
     );
-    for s in &SKILLS {
+    for s in SKILLS {
         for text in [s.claude, s.codex] {
             assert!(
                 text.starts_with(&format!("---\nname: {}\n", s.name)),
@@ -403,7 +403,7 @@ fn test_no_text_orders_the_queue_by_priority_alone() {
 
 /// Where the word names a release of the project (the theme an item ships in), not the act of
 /// giving a claim back or freeing a waiter.
-const RELEASE_NOUN: [&str; 33] = [
+const RELEASE_NOUN: &[&str] = &[
     "--release",
     "skills releases",
     "the releases",

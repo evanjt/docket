@@ -21,8 +21,8 @@ use docket_migration::statement;
 
 use crate::tree;
 
-const LIST_COLUMNS: [&str; 3] = ["remotes", "cite_roots", "repos"];
-const TEXT_COLUMNS: [&str; 6] = [
+const LIST_COLUMNS: &[&str] = &["remotes", "cite_roots", "repos"];
+const TEXT_COLUMNS: &[&str] = &[
     "fleet_repo",
     "integration_ref",
     "worktree_hint",

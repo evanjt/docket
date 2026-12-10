@@ -20,14 +20,14 @@ const WIDE: usize = 120;
 const SIDE: usize = 44;
 const GAP: usize = 2;
 /// The flow counts the sidebar always shows; the rest only when something carries them.
-const FLOW: [&str; 3] = ["ready", "in progress", "to land"];
-const ASIDE: [&str; 4] = ["job failed", "blocked", "waiting on owner", "parked"];
+const FLOW: &[&str] = &["ready", "in progress", "to land"];
+const ASIDE: &[&str] = &["job failed", "blocked", "waiting on owner", "parked"];
 /// Rows each sidebar block shows before it says how many more.
 const ROWS: usize = 5;
 /// Rows of NEXT, and of MOVES until `m` shows them all.
 const NEXT: usize = 5;
 /// Cell heights of the trend lines, lowest first.
-const SPARK: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
+const SPARK: &[char] = &['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
 const MOVES: usize = 5;
 
 #[must_use]
@@ -408,7 +408,7 @@ fn more(d: &mut Doc, n: usize) {
 /// TO GET GOING: a session per role, each started with its skill.
 fn get_going(d: &mut Doc, width: usize) {
     d.plain("TO GET GOING  a session per role", style::bold());
-    for (skill, what) in GET_GOING {
+    for (skill, what) in GET_GOING.iter().copied() {
         d.line(fit(
             vec![
                 seg(format!(" {skill:<8}"), style::word("ready")),
@@ -423,7 +423,7 @@ fn get_going(d: &mut Doc, width: usize) {
 fn lists(d: &mut Doc, board: &Board, width: usize) {
     let mut line = vec![seg("LISTS", style::bold())];
     let mut used = 5;
-    for r in Route::ALL {
+    for r in Route::ALL.iter().copied() {
         let text = match r {
             Route::Questions => format!("questions {}", board.undecided()),
             _ => r.name().to_string(),

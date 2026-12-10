@@ -16,7 +16,7 @@ use crate::dispatch::git;
 use crate::fail::{Fail, Result};
 
 /// The extensions whose comments are searched for item ids.
-const CODE: [&str; 11] = [
+const CODE: &[&str] = &[
     "rs", "ts", "js", "svelte", "toml", "yml", "yaml", "sh", "sql", "css", "html",
 ];
 

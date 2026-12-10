@@ -48,9 +48,9 @@ struct Spec {
     flags: &'static [(&'static str, &'static str)],
 }
 
-const RUN: [(&str, &str); 2] = [("--runner", "runner"), ("--model", "model")];
+const RUN: &[(&str, &str)] = &[("--runner", "runner"), ("--model", "model")];
 
-const SPECS: [Spec; 27] = [
+const SPECS: &[Spec] = &[
     Spec {
         names: &["new"],
         route: "new",
@@ -257,7 +257,7 @@ const SPECS: [Spec; 27] = [
 ];
 
 /// The list routes the palette opens as a page.
-const LISTS: [(&str, Route); 12] = [
+const LISTS: &[(&str, Route)] = &[
     ("next", Route::Next),
     ("todo", Route::Todo),
     ("questions", Route::Questions),

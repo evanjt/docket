@@ -318,7 +318,7 @@ pub mod order {
 
 /// The events that move an item forward. Edits, links, labels and release moves are bookkeeping and
 /// leave an item as idle as it was.
-const FORWARD: [&str; 11] = [
+const FORWARD: &[&str] = &[
     "opened", "claimed", "released", "waited", "resumed", "asked", "replied", "decided", "closed",
     "dropped", "reopened",
 ];

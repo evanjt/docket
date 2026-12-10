@@ -66,7 +66,7 @@ pub async fn log(
 
 /// The queries `docket deps` reads, by the tie each names, in the order it prints them. Each list
 /// comes in a fixed order: by rid, by link, or by the link's target.
-const TIES: [(&str, &str); 9] = [
+const TIES: &[(&str, &str)] = &[
     (
         "holds",
         "SELECT i.* FROM dependencies d JOIN items i ON i.rid=d.rid WHERE d.on_rid=? AND i.state='open' \
@@ -126,7 +126,7 @@ pub async fn deps(
     let project = project_model(&db, &q.project).await?;
     let r = store::item_of(&db, &q.project, &id).await?;
     let mut out = Map::new();
-    for (tie, text) in TIES {
+    for (tie, text) in TIES.iter().copied() {
         let values: Vec<sea_orm::Value> = match tie {
             "related" => vec![r.rid.into(), r.rid.into()],
             _ => vec![r.rid.into()],

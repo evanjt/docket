@@ -2,17 +2,22 @@
 
 use clap::{Args, CommandFactory, Parser, Subcommand};
 
-const COMPLEXITIES: [&str; 3] = ["high", "medium", "low"];
-const PRIORITIES: [&str; 4] = ["critical", "high", "normal", "low"];
-const TURNS: [&str; 2] = docket_core::assignment::TURNS;
-const STATES: [&str; 4] = ["open", "done", "dropped", "any"];
-const RUNNERS: [&str; 3] = docket_core::assignment::CLAIM_RUNNERS;
-const ROLES: [&str; 5] = docket_core::assignment::ROLES;
-const OUTCOMES: [&str; 6] = docket_core::assignment::OUTCOMES;
-const NEEDS: [&str; 4] = docket_core::queue::NEEDS;
-const WAITS: [&str; 2] = ["item", "condition"];
-const QUEUE_ROLES: [&str; 3] = ["plan", "work", "audit"];
-const JOB_ROLES: [&str; 3] = ["build", "audit", "plan"];
+const COMPLEXITIES: &[&str] = &["high", "medium", "low"];
+const PRIORITIES: &[&str] = &["critical", "high", "normal", "low"];
+const TURNS: &[&str] = docket_core::assignment::TURNS;
+const STATES: &[&str] = &["open", "done", "dropped", "any"];
+const RUNNERS: &[&str] = docket_core::assignment::CLAIM_RUNNERS;
+const ROLES: &[&str] = docket_core::assignment::ROLES;
+const OUTCOMES: &[&str] = docket_core::assignment::OUTCOMES;
+const NEEDS: &[&str] = docket_core::queue::NEEDS;
+const WAITS: &[&str] = &["item", "condition"];
+const QUEUE_ROLES: &[&str] = &["plan", "work", "audit"];
+const JOB_ROLES: &[&str] = &["build", "audit", "plan"];
+
+/// A value parser accepting exactly the words of a list.
+fn one_of(words: &'static [&'static str]) -> clap::builder::PossibleValuesParser {
+    clap::builder::PossibleValuesParser::new(words.iter().copied())
+}
 
 #[derive(Parser, Debug)]
 #[command(
@@ -53,7 +58,7 @@ pub enum ListSort {
 #[derive(Args, Debug, Default, Clone)]
 pub struct Queue {
     pub n: Option<i64>,
-    #[arg(long, value_parser = COMPLEXITIES)]
+    #[arg(long, value_parser = one_of(COMPLEXITIES))]
     pub complexity: Option<String>,
     #[arg(long)]
     pub key: Option<String>,
@@ -76,10 +81,10 @@ pub struct Queue {
     /// only what these roles take, comma-separated and ranked in the order given within a
     /// release: plan (new plans, investigations, decided questions), work (tickets), audit
     /// (plans whose tickets are all closed)
-    #[arg(long, value_parser = QUEUE_ROLES, value_delimiter = ',')]
+    #[arg(long, value_parser = one_of(QUEUE_ROLES), value_delimiter = ',')]
     pub role: Vec<String>,
     /// only this priority and anything more urgent
-    #[arg(long, value_parser = PRIORITIES)]
+    #[arg(long, value_parser = one_of(PRIORITIES))]
     pub priority: Option<String>,
     /// only the current release, the first not shipped; later releases and the backlog are left out
     #[arg(long)]
@@ -99,7 +104,7 @@ pub struct OwnerQueue {
     #[arg(long)]
     pub key: Option<String>,
     /// only this priority and anything more urgent
-    #[arg(long, value_parser = PRIORITIES)]
+    #[arg(long, value_parser = one_of(PRIORITIES))]
     pub priority: Option<String>,
 }
 
@@ -116,7 +121,7 @@ pub struct SearchArgs {
     pub words: Vec<String>,
     #[arg(long)]
     pub key: Option<String>,
-    #[arg(long, value_parser = STATES, default_value = "any")]
+    #[arg(long, value_parser = one_of(STATES), default_value = "any")]
     pub state: String,
     #[arg(short = 'n', default_value_t = 20)]
     pub n: i64,
@@ -181,7 +186,7 @@ pub enum Cmd {
     /// items nobody can move yet, by what they wait on
     #[command(alias = "blocked")]
     Waiting {
-        #[arg(long, value_parser = WAITS)]
+        #[arg(long, value_parser = one_of(WAITS))]
         on: Option<String>,
     },
     /// open decisions, by area
@@ -225,11 +230,11 @@ pub enum Cmd {
         /// FILE or - for stdin
         #[arg(long)]
         body: Option<String>,
-        #[arg(long, value_parser = TURNS)]
+        #[arg(long, value_parser = one_of(TURNS))]
         turn: Option<String>,
-        #[arg(long, value_parser = COMPLEXITIES)]
+        #[arg(long, value_parser = one_of(COMPLEXITIES))]
         complexity: Option<String>,
-        #[arg(long, value_parser = PRIORITIES)]
+        #[arg(long, value_parser = one_of(PRIORITIES))]
         priority: Option<String>,
         /// a label to give it, by name
         #[arg(long)]
@@ -283,7 +288,7 @@ pub enum Cmd {
         #[arg(long)]
         force: bool,
         /// the fleet runner whose job holds the claim
-        #[arg(long, value_parser = RUNNERS)]
+        #[arg(long, value_parser = one_of(RUNNERS))]
         runner: Option<String>,
         /// that job's name in its runner, recorded on the claim
         #[arg(long)]
@@ -295,7 +300,7 @@ pub enum Cmd {
         #[arg(long, value_name = "HOST")]
         on: Option<String>,
         /// the job's role, recorded on the claim
-        #[arg(long, value_parser = ROLES)]
+        #[arg(long, value_parser = one_of(ROLES))]
         role: Option<String>,
     },
     /// give a claim back
@@ -316,7 +321,7 @@ pub enum Cmd {
         #[arg(long)]
         model: Option<String>,
         /// how the attempt ended, recorded on its assignment
-        #[arg(long, value_parser = OUTCOMES, required = true)]
+        #[arg(long, value_parser = one_of(OUTCOMES), required = true)]
         outcome: Option<String>,
         #[arg(long)]
         force: bool,
@@ -391,7 +396,7 @@ pub enum Cmd {
         note: String,
         /// what the owner must do: hold a device or thing, have an account or store, act from their
         /// machine, or judge
-        #[arg(long, value_parser = NEEDS)]
+        #[arg(long, value_parser = one_of(NEEDS))]
         need: Option<String>,
         #[arg(long)]
         force: bool,
@@ -427,14 +432,14 @@ pub enum Cmd {
     /// set complexity
     Rate {
         id: String,
-        #[arg(value_parser = COMPLEXITIES)]
+        #[arg(value_parser = one_of(COMPLEXITIES))]
         level: String,
     },
     /// set how soon items are worked: critical, high, normal or low
     Priority {
         #[arg(required = true, value_name = "ID")]
         ids: Vec<String>,
-        #[arg(value_parser = PRIORITIES)]
+        #[arg(value_parser = one_of(PRIORITIES))]
         tier: String,
     },
     /// fields, an appended note, or the whole body
@@ -568,7 +573,7 @@ pub enum Cmd {
     Similar {
         id: String,
         n: Option<i64>,
-        #[arg(long, value_parser = STATES, default_value = "any")]
+        #[arg(long, value_parser = one_of(STATES), default_value = "any")]
         state: String,
     },
     /// everything linked to an item, both directions
@@ -576,7 +581,7 @@ pub enum Cmd {
     /// items citing a path
     Files {
         prefix: String,
-        #[arg(long, value_parser = STATES, default_value = "any")]
+        #[arg(long, value_parser = one_of(STATES), default_value = "any")]
         state: String,
     },
     /// integrity: conflicts, cycles, stale waits
@@ -698,14 +703,14 @@ pub enum Cmd {
         /// the machine to run it on; default: the one with the most free slots for the runner
         #[arg(long)]
         on: Option<String>,
-        #[arg(long, value_parser = crate::job::RUNNERS)]
+        #[arg(long, value_parser = one_of(crate::job::RUNNERS))]
         runner: Option<String>,
         #[arg(long)]
         model: Option<String>,
         #[arg(long)]
         effort: Option<String>,
         /// default: audit for a plan, plan for an investigation, build for the rest
-        #[arg(long, value_parser = JOB_ROLES)]
+        #[arg(long, value_parser = one_of(JOB_ROLES))]
         role: Option<String>,
         /// dispatch although another member of its group has a job running
         #[arg(long)]
@@ -911,13 +916,13 @@ pub enum JobCmd {
         /// the item the job works
         #[arg(long)]
         id: String,
-        #[arg(long, value_parser = crate::job::RUNNERS)]
+        #[arg(long, value_parser = one_of(crate::job::RUNNERS))]
         runner: String,
         #[arg(long)]
         model: String,
         #[arg(long)]
         effort: Option<String>,
-        #[arg(long, value_parser = JOB_ROLES, default_value = "build")]
+        #[arg(long, value_parser = one_of(JOB_ROLES), default_value = "build")]
         role: String,
         /// a repository the item changes, a path under this machine's root or @OWNER/NAME for
         /// another project's; several make a job directory holding a worktree of each; none takes
@@ -969,7 +974,7 @@ pub enum JobCmd {
     },
 }
 
-const GROUPS: [(&str, &[&str]); 3] = [
+const GROUPS: &[(&str, &[&str])] = &[
     (
         "Owner",
         &[
@@ -1041,7 +1046,7 @@ pub fn command() -> clap::Command {
     use std::fmt::Write;
     let cmd = Cli::command();
     let mut text = String::new();
-    for (heading, verbs) in GROUPS {
+    for (heading, verbs) in GROUPS.iter().copied() {
         let _ = writeln!(text, "{heading}:");
         for v in verbs {
             let about = cmd

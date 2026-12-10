@@ -98,8 +98,8 @@ pub async fn read(
         project: q.project,
         skills,
         owner: owner(&db).await?,
-        priorities: PRIORITIES.map(String::from).to_vec(),
-        levels: COMPLEXITIES.map(String::from).to_vec(),
+        priorities: PRIORITIES.iter().map(|p| (*p).to_string()).collect(),
+        levels: COMPLEXITIES.iter().map(|p| (*p).to_string()).collect(),
     }))
 }
 

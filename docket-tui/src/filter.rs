@@ -2,7 +2,7 @@
 //! the query parameters of the server's `/next` route.
 
 /// The fields a filter line names, in the order the query and the label list them.
-const FIELDS: [&str; 6] = ["release", "priority", "key", "complexity", "under", "area"];
+const FIELDS: &[&str] = &["release", "priority", "key", "complexity", "under", "area"];
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Filter {

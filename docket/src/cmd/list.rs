@@ -14,7 +14,7 @@ use crate::jsonout::Json;
 use crate::row::{fmt_row, item_json, rows_of};
 
 /// The words of open items in the order the work flows through them.
-pub const WORDS: [&str; 9] = [
+pub const WORDS: &[&str] = &[
     "ready",
     "in progress",
     "to land",
@@ -27,7 +27,7 @@ pub const WORDS: [&str; 9] = [
 ];
 
 /// The words a claim shows under, in the order `docket wip` groups them.
-pub const CLAIM_WORDS: [&str; 3] = ["in progress", "to land", "job failed"];
+pub const CLAIM_WORDS: &[&str] = &["in progress", "to land", "job failed"];
 
 /// The group plans are listed under, beside the words and not counted under them.
 pub const PLANS: &str = "plans";

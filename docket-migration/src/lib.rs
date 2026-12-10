@@ -44,7 +44,7 @@ use sea_orm::{
 use sea_orm_migration::{MigrationTrait, MigratorTrait};
 
 /// The identity columns, by table. Rows written with their own keys leave each to be moved past them.
-pub const IDENTITIES: [(&str, &str); 7] = [
+pub const IDENTITIES: &[(&str, &str)] = &[
     ("items", "rid"),
     ("events", "seq"),
     ("links", "id"),
@@ -121,7 +121,7 @@ pub async fn migrate(db: &DatabaseConnection) -> Result<Vec<String>, DbErr> {
 /// # Errors
 /// The database refuses.
 pub async fn reset_identities<C: ConnectionTrait>(c: &C) -> Result<(), DbErr> {
-    for (table, column) in IDENTITIES {
+    for (table, column) in IDENTITIES.iter().copied() {
         let made = c
             .query_one_raw(statement(
                 "SELECT to_regclass(?) IS NOT NULL",

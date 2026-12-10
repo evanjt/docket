@@ -296,7 +296,7 @@ pub fn log_line(event: &Value) -> String {
 }
 
 /// What `docket deps` prints, by tie, in its order.
-const TIES: [(&str, &str); 12] = [
+const TIES: &[(&str, &str)] = &[
     ("waits_on", "Waits on"),
     ("holds", "Holds"),
     ("group", "Group"),
@@ -337,7 +337,7 @@ pub fn deps(ctx: &mut Ctx, item: &str) -> Result<i32> {
         return Ok(0);
     }
     let mut any = false;
-    for (k, label) in TIES {
+    for (k, label) in TIES.iter().copied() {
         let rows = out[k].as_array().cloned().unwrap_or_default();
         if rows.is_empty() {
             continue;

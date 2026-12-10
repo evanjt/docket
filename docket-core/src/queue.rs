@@ -40,7 +40,7 @@ pub enum Role {
 }
 
 impl Role {
-    pub const NAMES: [&str; 3] = ["plan", "work", "audit"];
+    pub const NAMES: &[&str] = &["plan", "work", "audit"];
 
     #[must_use]
     pub fn parse(name: &str) -> Option<Self> {
@@ -218,7 +218,7 @@ pub fn next(items: &[Candidate], ties: &[Tie], filter: &Filter, limit: usize) ->
 
 /// The needs an ask can name, in the order the owner's queue groups them: a device or thing in
 /// hand, an account or store, an action from the owner's machine, a judgement.
-pub const NEEDS: [&str; 4] = ["hold", "access", "act", "judge"];
+pub const NEEDS: &[&str] = &["hold", "access", "act", "judge"];
 
 /// The open asks the owner's queue holds when the project sets no `owner_limit`.
 pub const OWNER_LIMIT: usize = 20;

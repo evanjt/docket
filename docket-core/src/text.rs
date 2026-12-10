@@ -7,7 +7,7 @@ use regex::Regex;
 
 use crate::item::Refused;
 
-pub const GATES: [&str; 3] = ["passed", "failed", "skipped"];
+pub const GATES: &[&str] = &["passed", "failed", "skipped"];
 
 static GATES_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^(passed|failed|skipped)\b").unwrap());

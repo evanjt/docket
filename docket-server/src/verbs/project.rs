@@ -159,7 +159,7 @@ pub async fn reindex(
 }
 
 /// The tables whose rows reach a project through a foreign key, which the rename cascades.
-const CASCADED: [&str; 8] = [
+const CASCADED: &[&str] = &[
     "items",
     "events",
     "leads",
@@ -171,7 +171,7 @@ const CASCADED: [&str; 8] = [
 ];
 
 /// The tables that carry a slug in a plain column, rewritten by hand.
-const PLAIN: [&str; 2] = ["pending_dump", "chores"];
+const PLAIN: &[&str] = &["pending_dump", "chores"];
 
 #[derive(FromQueryResult)]
 struct LabelRow {

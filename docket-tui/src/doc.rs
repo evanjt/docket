@@ -22,7 +22,7 @@ pub enum Route {
 }
 
 impl Route {
-    pub const ALL: [Route; 10] = [
+    pub const ALL: &[Route] = &[
         Route::Next,
         Route::Todo,
         Route::Questions,

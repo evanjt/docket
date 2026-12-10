@@ -44,7 +44,7 @@ const KEEP_SECS: u64 = 14 * 86_400;
 
 /// Commits in the batch's worktree run no hooks. A kept worktree has whatever hooks its gate
 /// installed, and a hook on every commit would run the gate once per build.
-const NO_HOOKS: [&str; 2] = ["-c", "core.hooksPath=/dev/null"];
+const NO_HOOKS: &[&str] = &["-c", "core.hooksPath=/dev/null"];
 
 /// What `docket land` was asked for.
 pub struct Ask<'a> {

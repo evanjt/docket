@@ -17,7 +17,7 @@ use crate::filter::Filter;
 pub type Result<T> = std::result::Result<T, String>;
 
 /// The event kinds that move an item, which the moves read.
-pub const MOVE_KINDS: [&str; 13] = [
+pub const MOVE_KINDS: &[&str] = &[
     "opened",
     "reopened",
     "closed",
@@ -160,7 +160,7 @@ impl Source for Http {
 
     fn recent(&self, slug: &str) -> Result<Vec<EventRow>> {
         self.0
-            .recent(slug, &MOVE_KINDS, RECENT)
+            .recent(slug, MOVE_KINDS, RECENT)
             .map_err(|e| e.to_string())
     }
 

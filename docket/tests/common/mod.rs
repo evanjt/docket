@@ -10,7 +10,7 @@ use docket_server::app;
 use docket_server::auth::Keys;
 
 /// What a surrounding job or shell sets and a client under test must not inherit.
-pub const JOB_ENVIRONMENT: [&str; 7] = [
+pub const JOB_ENVIRONMENT: &[&str] = &[
     "DOCKET_JOB",
     "DOCKET_PROJECT",
     "DOCKET_KEY",

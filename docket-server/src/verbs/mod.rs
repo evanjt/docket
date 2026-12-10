@@ -27,9 +27,9 @@ use docket_core::item::{Ctx, Item};
 use crate::auth::Caller;
 use crate::store::{ProjectRow, Tx};
 
-pub const TURNS: [&str; 2] = docket_core::assignment::TURNS;
-pub const RUNNERS: [&str; 3] = docket_core::assignment::CLAIM_RUNNERS;
-pub const ROLES: [&str; 5] = docket_core::assignment::ROLES;
+pub const TURNS: &[&str] = docket_core::assignment::TURNS;
+pub const RUNNERS: &[&str] = docket_core::assignment::CLAIM_RUNNERS;
+pub const ROLES: &[&str] = docket_core::assignment::ROLES;
 
 /// Why a verb did not apply, and the status that says so.
 #[derive(Debug)]

@@ -309,7 +309,7 @@ fn server_routes() -> Vec<String> {
 }
 
 /// Routes that are not the owner's to run from the screen, and why.
-const NOT_FOR_THE_SCREEN: [&str; 6] = [
+const NOT_FOR_THE_SCREEN: &[&str] = &[
     // an agent's job report, posted by `docket job`
     "job-report",
     // the steps of a landing, recorded by the lead and the claim's own session

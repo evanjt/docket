@@ -1,13 +1,13 @@
 //! The moves read from the event log and the durations a person reads.
 
 /// Every verb a move row names, in the order a row lists them: closes first.
-pub const VERBS: [&str; 12] = [
+pub const VERBS: &[&str] = &[
     "closed", "dropped", "opened", "reopened", "claimed", "decided", "parked", "replied",
     "released", "lost", "blocked", "resumed",
 ];
 
 /// Events that move an item without changing the open count, and the verb a row uses for each.
-const ACTIVITY: [(&str, &str); 8] = [
+const ACTIVITY: &[(&str, &str)] = &[
     ("claimed", "claimed"),
     ("released", "unclaimed"),
     ("claim_lost", "lost"),

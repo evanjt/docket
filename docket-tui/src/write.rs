@@ -42,13 +42,13 @@ pub struct Prompt {
     pub text: String,
 }
 
-const TIERS: [(char, &str); 4] = [
+const TIERS: &[(char, &str)] = &[
     ('c', "critical"),
     ('h', "high"),
     ('n', "normal"),
     ('l', "low"),
 ];
-const LEVELS: [(char, &str); 3] = [('h', "high"), ('m', "medium"), ('l', "low")];
+const LEVELS: &[(char, &str)] = &[('h', "high"), ('m', "medium"), ('l', "low")];
 
 /// A request body as JSON, for the source to post.
 fn body(req: &impl Serialize) -> Value {
@@ -60,8 +60,8 @@ impl Prompt {
     #[must_use]
     pub fn choices(&self) -> Option<&'static [(char, &'static str)]> {
         match self.ask {
-            Ask::Priority(_) => Some(&TIERS),
-            Ask::Rate(_) => Some(&LEVELS),
+            Ask::Priority(_) => Some(TIERS),
+            Ask::Rate(_) => Some(LEVELS),
             _ => None,
         }
     }

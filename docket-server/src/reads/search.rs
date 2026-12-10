@@ -20,7 +20,7 @@ use crate::reads::queue::under_cond;
 use crate::verbs::labels::{carried_cond, exactly};
 use docket_core::word::{PRIORITIES, kind_of_type};
 
-const STATES: [&str; 4] = ["open", "done", "dropped", "any"];
+const STATES: &[&str] = &["open", "done", "dropped", "any"];
 
 /// What narrows a full-text query besides the words.
 #[derive(Default)]
@@ -240,10 +240,10 @@ pub async fn search(
     State(db): State<DatabaseConnection>,
     Query(q): Query<SearchQuery>,
 ) -> Result<Json<Value>, Failure> {
-    crate::reads::public::one_of("state", q.state.as_deref(), &STATES)?;
+    crate::reads::public::one_of("state", q.state.as_deref(), STATES)?;
     let project = project_of(&db, &q.project).await?;
-    crate::reads::public::one_of("priority", q.priority.as_deref(), &PRIORITIES)?;
-    crate::reads::public::one_of("complexity", q.complexity.as_deref(), &COMPLEXITIES)?;
+    crate::reads::public::one_of("priority", q.priority.as_deref(), PRIORITIES)?;
+    crate::reads::public::one_of("complexity", q.complexity.as_deref(), COMPLEXITIES)?;
     let query = if q.raw {
         q.q.clone()
     } else {
@@ -322,7 +322,7 @@ pub async fn similar(
     Path(id): Path<String>,
     Query(q): Query<SimilarQuery>,
 ) -> Result<Json<Value>, Failure> {
-    crate::reads::public::one_of("state", q.state.as_deref(), &STATES)?;
+    crate::reads::public::one_of("state", q.state.as_deref(), STATES)?;
     let project = project_of(&db, &q.project).await?;
     let row = item_of(&db, &q.project, &id).await?;
     let narrow = Narrow {

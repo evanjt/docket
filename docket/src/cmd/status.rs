@@ -12,8 +12,8 @@ use crate::ctx::Ctx;
 use crate::fail::{Fail, Result};
 use crate::jsonout::{Json, cut, or_none};
 
-const FLOW: [&str; 4] = ["ready", "in progress", "to land", "done"];
-const ASIDE: [&str; 4] = ["job failed", "blocked", "waiting on owner", "parked"];
+const FLOW: &[&str] = &["ready", "in progress", "to land", "done"];
+const ASIDE: &[&str] = &["job failed", "blocked", "waiting on owner", "parked"];
 const WIDTH: usize = 160;
 /// Rows each block shows before it says how many more.
 const SHOWN: usize = 21;

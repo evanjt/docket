@@ -162,7 +162,7 @@ pub fn hits<'a>(terms: &'a [String], line: &str) -> Vec<&'a str> {
 }
 
 /// The assistant and agent tools whose names a published commit message does not carry.
-const TOOL_NAMES: [&str; 7] = [
+const TOOL_NAMES: &[&str] = &[
     "claude",
     "anthropic",
     "codex",

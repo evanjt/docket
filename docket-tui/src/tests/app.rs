@@ -6,7 +6,7 @@ use ratatui::style::Color;
 use super::*;
 use crate::tests_fixture::Fixture;
 
-const WIDTHS: [u16; 2] = [80, 160];
+const WIDTHS: &[u16] = &[80, 160];
 
 fn app() -> App<Fixture> {
     App::new(Fixture::default())
@@ -62,7 +62,7 @@ fn browse(app: &mut App<Fixture>, listing: Listing) {
 
 #[test]
 fn test_home_lists_every_project_with_its_owner_queue() {
-    for w in WIDTHS {
+    for &w in WIDTHS {
         let s = screen(&mut app(), w);
         assert!(s.contains("[home]"), "{s}");
         assert!(s.contains("o/p") && s.contains("o/q"), "{s}");
@@ -86,7 +86,7 @@ fn test_home_enter_opens_the_selected_project() {
 
 #[test]
 fn test_project_page_shows_claims_owner_items_and_due_audits_on_one_screen() {
-    for w in WIDTHS {
+    for &w in WIDTHS {
         let mut a = app();
         project(&mut a, "o/p");
         let s = tall(&mut a, w, 40);
@@ -167,7 +167,7 @@ fn test_project_page_puts_the_sidebar_beside_the_main_pane_when_wide() {
 
 #[test]
 fn test_project_page_shows_progress_next_plans_and_moves() {
-    for w in WIDTHS {
+    for &w in WIDTHS {
         let mut a = app();
         project(&mut a, "o/p");
         let s = tall(&mut a, w, 80);
@@ -209,7 +209,7 @@ fn test_plans_space_opens_a_row_s_children() {
 
 #[test]
 fn test_settings_list_every_fact_with_its_value_and_meaning() {
-    for w in WIDTHS {
+    for &w in WIDTHS {
         let mut a = app();
         project(&mut a, "o/p");
         press(&mut a, KeyCode::Char('S'));
@@ -237,7 +237,7 @@ fn test_settings_need_a_project() {
 
 #[test]
 fn test_help_explains_pages_words_and_keys() {
-    for w in WIDTHS {
+    for &w in WIDTHS {
         let mut a = app();
         press(&mut a, KeyCode::Char('?'));
         let s = tall(&mut a, w, 80);

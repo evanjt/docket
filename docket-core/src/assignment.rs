@@ -22,22 +22,22 @@ pub const SENDBACK_LIMIT: usize = 2;
 /// How many of the project's last ended attempts must all have failed for the queue to report a halt.
 pub const HALT_RUN: usize = 3;
 /// Who an assignment is given to: the agent or the owner.
-pub const ASSIGNEES: [&str; 2] = [AGENT, OWNER];
+pub const ASSIGNEES: &[&str] = &[AGENT, OWNER];
 /// Whose turn an item is on.
-pub const TURNS: [&str; 2] = ["agent", "user"];
+pub const TURNS: &[&str] = &["agent", "user"];
 /// The runners a claim may name: the agents a machine runs, and a job started elsewhere.
-pub const CLAIM_RUNNERS: [&str; 3] = ["codex", "claude", "remote"];
+pub const CLAIM_RUNNERS: &[&str] = &["codex", "claude", "remote"];
 /// The value of a resume's `ask` field when the owner was asked during the wait, which still stands.
 pub const KEPT: &str = "kept";
 /// The roles an attempt is made in.
-pub const ROLES: [&str; 5] = ["build", "rebase", "review", "plan", "audit"];
+pub const ROLES: &[&str] = &["build", "rebase", "review", "plan", "audit"];
 /// An `ended` attempt is a session that finished or paused without a build to land, such as a plan
 /// filed or a usage limit; it is not a failure.
-pub const OUTCOMES: [&str; 6] = ["landed", "conflict", "gate", "blocked", "failed", "ended"];
+pub const OUTCOMES: &[&str] = &["landed", "conflict", "gate", "blocked", "failed", "ended"];
 
 /// The actions of `land`: the steps of a landing a caller records on its items. `back` gives the claim
 /// back with the outcome gate; the others write an event that `land` folds into a stage.
-pub const LAND_ACTIONS: [&str; 5] = ["queue", "gating", "failed", "conflict", "back"];
+pub const LAND_ACTIONS: &[&str] = &["queue", "gating", "failed", "conflict", "back"];
 
 /// Where a finished build stands on its way to the work branch.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

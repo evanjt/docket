@@ -185,9 +185,9 @@ async fn open_item(
 ) -> Result<Opened, Failure> {
     let key = req.key.to_uppercase();
     let item_type = require_fileable(&key)?;
-    choice("turn", req.turn.as_deref(), &TURNS)?;
-    choice("complexity", req.complexity.as_deref(), &COMPLEXITIES)?;
-    choice("priority", req.priority.as_deref(), &PRIORITIES)?;
+    choice("turn", req.turn.as_deref(), TURNS)?;
+    choice("complexity", req.complexity.as_deref(), COMPLEXITIES)?;
+    choice("priority", req.priority.as_deref(), PRIORITIES)?;
     let turn = match req.turn {
         Some(t) => t,
         None => default_turn(item_type).to_string(),

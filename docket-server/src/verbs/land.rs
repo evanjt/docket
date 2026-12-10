@@ -33,7 +33,7 @@ pub async fn land(
     Extension(caller): Extension<Caller>,
     Json(req): Json<LandRequest>,
 ) -> Result<Json<MovedMany>, Failure> {
-    choice("action", Some(&req.action), &LAND_ACTIONS)?;
+    choice("action", Some(&req.action), LAND_ACTIONS)?;
     if req.ids.is_empty() {
         return Err(Failure::Refused(
             "a landing step names the items it records on".into(),

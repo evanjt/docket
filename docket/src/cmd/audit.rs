@@ -16,7 +16,7 @@ use crate::fail::{Fail, Result};
 use crate::jsonout::{Json, cut, or_none};
 use crate::local::{self, expand};
 
-const SECTIONS: [&str; 7] = [
+const SECTIONS: &[&str] = &[
     "ready",
     "under way",
     "checking",
@@ -27,7 +27,7 @@ const SECTIONS: [&str; 7] = [
 ];
 
 /// The words that are not open.
-const NOT_OPEN: [&str; 2] = ["done", "dropped"];
+const NOT_OPEN: &[&str] = &["done", "dropped"];
 
 /// The rows under each of the words, in the order the sections are printed.
 #[must_use]
@@ -614,7 +614,7 @@ impl Report<'_> {
 // ---- stale --------------------------------------------------------------------
 
 /// Build output and dependency trees, pruned by name.
-const BUILD_DIRS: [&str; 13] = [
+const BUILD_DIRS: &[&str] = &[
     ".git",
     "build",
     "dist",
@@ -630,7 +630,7 @@ const BUILD_DIRS: [&str; 13] = [
     ".jest-cache",
 ];
 /// Trees a citation may point into that no repository root holds: someone else's code.
-const VENDOR_DIRS: [&str; 3] = ["node_modules", "vendor", ".cargo"];
+const VENDOR_DIRS: &[&str] = &["node_modules", "vendor", ".cargo"];
 
 static CRATE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^[A-Za-z0-9_.-]+-\d+\.\d+\.\d+").unwrap());

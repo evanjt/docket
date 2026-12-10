@@ -606,3 +606,103 @@ fn test_fact_tables_are_slices() {
 fn choices(table: &'static [(&str, &[&str])]) -> usize {
     table.len()
 }
+
+/// Marker a fixed-size table carries on its line, with the reason the size is fixed.
+const FIXED_SIZE_MARKER: &str = "fixed-size:";
+
+/// Whether a source line declares a `const` or `static` list with its length written out.
+fn declares_counted_list(line: &str) -> bool {
+    if line.contains(FIXED_SIZE_MARKER) {
+        return false;
+    }
+    let mut rest = line.trim_start();
+    if let Some(after) = rest.strip_prefix("pub") {
+        rest = after.trim_start();
+        if rest.starts_with('(') {
+            rest = rest
+                .split_once(')')
+                .map_or("", |(_, tail)| tail)
+                .trim_start();
+        }
+    }
+    let Some(rest) = rest
+        .strip_prefix("const ")
+        .or_else(|| rest.strip_prefix("static "))
+    else {
+        return false;
+    };
+    let Some((_, ty)) = rest.split_once(':') else {
+        return false;
+    };
+    let Some(ty) = ty.trim_start().strip_prefix('[') else {
+        return false;
+    };
+    let mut depth = 1;
+    for c in ty.chars() {
+        match c {
+            '[' | '(' => depth += 1,
+            ']' | ')' => depth -= 1,
+            ';' if depth == 1 => return true,
+            _ => {}
+        }
+        if depth == 0 {
+            break;
+        }
+    }
+    false
+}
+
+fn rust_sources(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if path.is_dir() {
+            if !matches!(&*name, "target" | "node_modules" | ".git") {
+                rust_sources(&path, out);
+            }
+        } else if name.ends_with(".rs") {
+            out.push(path);
+        }
+    }
+}
+
+#[test]
+fn test_a_counted_list_is_found_and_a_slice_or_marked_table_is_not() {
+    assert!(declares_counted_list(r#"const X: [&str; 2] = ["a", "b"];"#));
+    assert!(declares_counted_list(
+        r"pub(crate) static Y: [(&str, u8); 3] = ["
+    ));
+    assert!(!declares_counted_list(r#"const X: &[&str] = &["a", "b"];"#));
+    assert!(!declares_counted_list(
+        "const K: [u8; 32] = [0; 32]; // fixed-size: a 256-bit key"
+    ));
+    assert!(!declares_counted_list("let x: [u8; 2] = [0; 2];"));
+}
+
+#[test]
+fn test_no_list_in_the_workspace_states_its_length() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    let mut files = Vec::new();
+    rust_sources(&root, &mut files);
+    let mut found = Vec::new();
+    for file in &files {
+        let Ok(text) = std::fs::read_to_string(file) else {
+            continue;
+        };
+        for (n, line) in text.lines().enumerate() {
+            if declares_counted_list(line) {
+                let shown = file.strip_prefix(&root).unwrap_or(file);
+                found.push(format!("{}:{}", shown.display(), n + 1));
+            }
+        }
+    }
+    assert!(
+        found.is_empty(),
+        "lists with a written length (make each a slice, or mark a fixed-size table with `{FIXED_SIZE_MARKER} why`):\n{}",
+        found.join("\n")
+    );
+}

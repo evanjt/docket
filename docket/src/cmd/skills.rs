@@ -11,7 +11,7 @@ use crate::fail::{Fail, Result};
 use crate::templates::{self, Action, Step};
 
 /// The two user-level skill directories, by tool.
-const TOOLS: [(&str, &str); 2] = [
+const TOOLS: &[(&str, &str)] = &[
     ("claude", "~/.claude/skills"),
     ("codex", "~/.agents/skills"),
 ];

@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-pub const PRIORITIES: [&str; 4] = ["critical", "high", "normal", "low"];
+pub const PRIORITIES: &[&str] = &["critical", "high", "normal", "low"];
 
 /// What an item is, fixed by docket. Each type names the key its new items are filed under.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -15,7 +15,7 @@ pub enum ItemType {
 }
 
 impl ItemType {
-    pub const ALL: [ItemType; 5] = [
+    pub const ALL: &[ItemType] = &[
         ItemType::Task,
         ItemType::Bug,
         ItemType::Question,
@@ -36,7 +36,7 @@ impl ItemType {
 
     #[must_use]
     pub fn parse(word: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|t| t.as_str() == word)
+        Self::ALL.iter().copied().find(|t| t.as_str() == word)
     }
 
     /// The key new items of the type are filed under.
@@ -65,7 +65,7 @@ impl ItemType {
     /// The type a key files under, none for a retired key.
     #[must_use]
     pub fn filed_under(key: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|t| t.key() == key)
+        Self::ALL.iter().copied().find(|t| t.key() == key)
     }
 
     /// The type an item gets that was filed under a key of a project's matrix: its own key's when the
@@ -281,7 +281,8 @@ pub fn status(item: &Standing<'_>) -> Word {
 #[must_use]
 pub fn priority(tags: &[String]) -> &'static str {
     PRIORITIES
-        .into_iter()
+        .iter()
+        .copied()
         .find(|p| tags.iter().any(|t| t == p))
         .unwrap_or("normal")
 }

@@ -57,8 +57,8 @@ pub async fn start(
     Extension(caller): Extension<Caller>,
     Json(req): Json<StartRequest>,
 ) -> Result<Json<Started>, Failure> {
-    choice("runner", req.runner.as_deref(), &RUNNERS)?;
-    choice("role", req.role.as_deref(), &ROLES)?;
+    choice("runner", req.runner.as_deref(), RUNNERS)?;
+    choice("role", req.role.as_deref(), ROLES)?;
     let mut call = Call::begin(&db, &caller, &req.common).await?;
     let r = call.item(&req.id).await?;
     if given(req.job.as_deref()).is_some() && given(req.runner.as_deref()).is_none() {
@@ -162,7 +162,7 @@ pub async fn release(
     Extension(caller): Extension<Caller>,
     Json(req): Json<ReleaseRequest>,
 ) -> Result<Json<Moved>, Failure> {
-    choice("outcome", req.outcome.as_deref(), &OUTCOMES)?;
+    choice("outcome", req.outcome.as_deref(), OUTCOMES)?;
     let mut call = Call::begin(&db, &caller, &req.common).await?;
     let r = call.item(&req.id).await?;
     rules::release(&r, &call.ctx)?;

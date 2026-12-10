@@ -5,7 +5,7 @@ use crate::page::HomeRow;
 use crate::style;
 
 /// The flow's words in the order the columns read.
-pub const WORDS: [&str; 6] = [
+pub const WORDS: &[&str] = &[
     "ready",
     "in progress",
     "to land",

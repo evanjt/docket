@@ -156,7 +156,7 @@ fn test_status_plan_reads_audit_due_when_its_last_member_closes() {
 
 #[test]
 fn test_each_type_files_under_its_key_and_a_retired_key_files_nothing() {
-    for t in ItemType::ALL {
+    for t in ItemType::ALL.iter().copied() {
         assert_eq!(ItemType::filed_under(t.key()), Some(t));
         assert_eq!(ItemType::parse(t.as_str()), Some(t));
     }

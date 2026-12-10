@@ -20,7 +20,7 @@ use crate::verbs::view::{item_view, item_views};
 use crate::verbs::{Call, Failure};
 use crate::verbs::{areas, labels};
 
-const EDITABLE: [&str; 7] = [
+const EDITABLE: &[&str] = &[
     "title",
     "complexity",
     "theme",

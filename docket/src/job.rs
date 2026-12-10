@@ -18,17 +18,17 @@ use serde_json::Value;
 use docket_core::fact::DEFAULT_MODEL;
 
 /// The runners a job can be started on.
-pub const RUNNERS: [&str; 2] = docket_core::machine::RUNNERS;
+pub const RUNNERS: &[&str] = docket_core::machine::RUNNERS;
 
 /// Each role's brief, with `{id}` and `{branch}` filled in when a job starts.
-pub const BRIEFS: [(&str, &str); 3] = [
+pub const BRIEFS: &[(&str, &str)] = &[
     ("build", include_str!("../../skills/job/build.md")),
     ("audit", include_str!("../../skills/job/audit.md")),
     ("plan", include_str!("../../skills/job/plan.md")),
 ];
 
 /// The verbs only the lead runs: a job asking for one is refused.
-pub const LEAD_VERBS: [&str; 8] = [
+pub const LEAD_VERBS: &[&str] = &[
     "start", "unclaim", "release", "close", "drop", "reopen", "land", "rebase",
 ];
 

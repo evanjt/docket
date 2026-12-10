@@ -6,7 +6,7 @@ use crate::item::{Ctx, Field, Item, Refused};
 use crate::stall::Wait;
 use crate::word::{ItemType, Kind, PRIORITIES};
 
-pub const COMPLEXITIES: [&str; 3] = ["high", "medium", "low"];
+pub const COMPLEXITIES: &[&str] = &["high", "medium", "low"];
 pub const DERIVED: &str = "Derived from ";
 
 fn chars(text: &str, n: usize) -> String {

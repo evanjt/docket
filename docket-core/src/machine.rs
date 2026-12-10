@@ -9,7 +9,7 @@ use crate::item::Refused;
 use crate::text::quoted;
 
 /// The agents a machine can run a job on.
-pub const RUNNERS: [&str; 2] = ["claude", "codex"];
+pub const RUNNERS: &[&str] = &["claude", "codex"];
 
 /// The most jobs one machine is set to run at once.
 pub const MAX_SLOTS: i64 = 64;

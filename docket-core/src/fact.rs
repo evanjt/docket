@@ -433,7 +433,7 @@ pub const COUNTS: &[&str] = &[
 pub const MODEL_KEYS: &[&str] = &["high", "medium", "low", "unrated", "audit", "plan", "lead"];
 
 /// The runners a job can run on.
-pub const RUNNERS: &[&str] = &crate::machine::RUNNERS;
+pub const RUNNERS: &[&str] = crate::machine::RUNNERS;
 
 /// What `docket skills KEY` also answers, worked out rather than set, for scripts.
 pub const COMPUTED: &[(&str, &str)] = &[

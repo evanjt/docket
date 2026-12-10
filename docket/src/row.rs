@@ -9,7 +9,7 @@ use docket_core::rows::Row;
 use crate::jsonout::{Json, cut, or_none};
 
 /// The stored columns in the order the database holds them, the order `--json` prints them in.
-pub const COLUMNS: [&str; 28] = [
+pub const COLUMNS: &[&str] = &[
     "project",
     "key",
     "num",
@@ -41,7 +41,7 @@ pub const COLUMNS: [&str; 28] = [
 ];
 
 /// What `--json` adds after the stored columns and any a query selected.
-pub const DERIVED: [&str; 6] = [
+pub const DERIVED: &[&str] = &[
     "group",
     "repo",
     "repos",

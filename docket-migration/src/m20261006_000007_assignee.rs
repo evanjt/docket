@@ -13,7 +13,11 @@ pub struct Migration;
 impl MigrationTrait for Migration {
     async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
         let c = manager.get_connection();
-        let list = ASSIGNEES.map(|a| format!("'{a}'")).join(", ");
+        let list = ASSIGNEES
+            .iter()
+            .map(|a| format!("'{a}'"))
+            .collect::<Vec<_>>()
+            .join(", ");
         let outside = c
             .query_one_raw(Statement::from_string(
                 manager.get_database_backend(),

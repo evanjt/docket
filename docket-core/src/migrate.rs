@@ -805,7 +805,7 @@ fn key_num(id: &str) -> (&str, u64) {
 
 /// The keys every project has: the types' own and the story, concept, idea and package keys the
 /// move already maps. Any other key is the project's.
-const FIXED_KEYS: [&str; 10] = ["T", "B", "Q", "R", "I", "A", "STY", "CON", "CID", "PK"];
+const FIXED_KEYS: &[&str] = &["T", "B", "Q", "R", "I", "A", "STY", "CON", "CID", "PK"];
 
 struct Project<'a> {
     rules: Rules,

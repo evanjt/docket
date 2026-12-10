@@ -1,5 +1,7 @@
 use docket_core::assignment::{Land, Stage};
 
+use docket_core::pace::epoch;
+
 use super::*;
 
 fn claim(id: &str, word: &str, land: Option<(Stage, &str, Option<&str>)>) -> Row {
@@ -123,6 +125,31 @@ fn test_a_build_sent_back_leaves_the_rest_of_its_failed_batch_to_requeue() {
     ];
     assert_eq!(rest_of_batch(&rows, "T1", "b1"), ["T2", "T5"]);
     assert_eq!(rest_of_batch(&rows, "T3", "b2"), Vec::<&str>::new());
+}
+
+#[test]
+fn test_a_failed_build_goes_back_only_past_the_grace_period_with_no_new_commit() {
+    let failed = |id, at| claim(id, "to land", Some((Stage::GateFailed, at, Some("b1"))));
+    let rows = [
+        failed("T1", "2026-01-01T00:00:00Z"),
+        failed("T2", "2026-01-01T00:20:00Z"),
+        failed("T3", "2026-01-01T00:00:00Z"),
+        claim(
+            "T4",
+            "to land",
+            Some((Stage::Queued, "2026-01-01T00:00:00Z", None)),
+        ),
+    ];
+    let now = epoch("2026-01-01T00:40:00Z").unwrap();
+    let before = epoch("2025-12-31T23:00:00Z");
+    let after = epoch("2026-01-01T00:30:00Z");
+    let committed = |b: &str| if b == "lead/t3" { after } else { before };
+    assert_eq!(expired(&rows, now, 30, |_| true, committed), ["T1"]);
+    assert_eq!(
+        expired(&rows, now, 30, |b| b != "lead/t1", committed),
+        Vec::<&str>::new()
+    );
+    assert_eq!(expired(&rows, now, 10, |_| true, committed), ["T1", "T2"]);
 }
 
 #[test]

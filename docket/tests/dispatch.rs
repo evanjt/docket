@@ -1519,9 +1519,10 @@ fn test_a_failed_batch_is_split_until_the_failing_build_goes_back_and_the_rest_l
     for id in ["T1", "T3", "T5"] {
         until(&w, id, "closed", |s| s["state"] == "done");
     }
-    until(&w, "T4", "sent back", |s| s["claim_branch"].is_null());
+    until(&w, "T4", "failed its gate", |s| stage(s) == "gate_failed");
     let t4 = w.show("T4");
     assert_eq!(t4["state"], "open");
+    assert_eq!(t4["claim_branch"], "hand/t4", "the claim stays: {t4}");
     let alpha = w.home("alpha").join("src/p");
     let subjects = sh(&alpha, "git log --format=%s main");
     assert!(!subjects.contains("Hand four"), "{subjects}");
@@ -1541,6 +1542,30 @@ fn test_a_failed_batch_is_split_until_the_failing_build_goes_back_and_the_rest_l
     );
     let events = text(&w.lead(&["log", "T4"]));
     assert!(events.contains("gating"), "{events}");
+}
+
+#[test]
+fn test_a_build_failing_the_gate_is_fixed_on_its_branch_and_queued_again_uncounted() {
+    let w = World::new();
+    hand_branch(&w, "T4", "hand/t4", "marker", "four");
+    set_fact(&w, "gate", "test ! -e marker");
+    let out = w.lead(&["land", "T4"]);
+    assert!(out.status.success(), "{}", text(&out));
+    until(&w, "T4", "failed its gate", |s| stage(s) == "gate_failed");
+    assert_eq!(w.show("T4")["claim_branch"], "hand/t4");
+
+    let alpha = w.home("alpha").join("src/p");
+    sh(
+        &alpha,
+        "git checkout -q hand/t4 && git rm -q marker \
+         && git -c user.name=o -c user.email=o@example.org commit -q -m 'Drop marker' \
+         && git checkout -q main",
+    );
+    let out = w.lead(&["land", "T4"]);
+    assert!(out.status.success(), "{}", text(&out));
+    until(&w, "T4", "closed", |s| s["state"] == "done");
+    let events = text(&w.lead(&["log", "T4"]));
+    assert!(!events.contains("released"), "{events}");
 }
 
 #[test]

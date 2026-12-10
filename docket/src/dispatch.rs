@@ -422,6 +422,15 @@ fn output(cmd: &mut Command, label: &str) -> Result<String, String> {
     ))
 }
 
+/// The identity of the commits docket makes for its own bookkeeping (snapshots, carried changes,
+/// replays), so they do not depend on the machine having a git identity configured.
+fn bookkeeping_identity(cmd: &mut Command) {
+    for role in ["AUTHOR", "COMMITTER"] {
+        cmd.env(format!("GIT_{role}_NAME"), "docket")
+            .env(format!("GIT_{role}_EMAIL"), "docket@localhost");
+    }
+}
+
 /// `git ARGS` in a repository, its ssh the one `docket` uses, never asking for a password.
 ///
 /// # Errors
@@ -429,6 +438,7 @@ fn output(cmd: &mut Command, label: &str) -> Result<String, String> {
 pub fn git(repo: &Path, args: &[&str]) -> Result<String, String> {
     let mut cmd = Command::new("git");
     cmd.arg("-C").arg(repo).args(args);
+    bookkeeping_identity(&mut cmd);
     if std::env::var_os("GIT_SSH_COMMAND").is_none() {
         cmd.env(
             "GIT_SSH_COMMAND",
@@ -699,6 +709,7 @@ fn apply(dir: &Path, index: Option<&Path>, to: &str, patch: &str) -> Result<(), 
 pub fn index_git(dir: &Path, index: Option<&Path>, args: &[&str]) -> Result<String, String> {
     let mut cmd = Command::new("git");
     cmd.arg("-C").arg(dir).args(args);
+    bookkeeping_identity(&mut cmd);
     if let Some(i) = index {
         cmd.env("GIT_INDEX_FILE", i);
     }

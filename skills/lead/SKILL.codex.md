@@ -195,8 +195,11 @@ batch, and `docket jobs --wait` returns when it exits.
   guard records with a write form, a generated file the gate did not
   regenerate), fix it on the job's branch and queue it again, carrying the
   build onto the head first with `docket rebase T14 --in ../fix-T14` when the
-  fix needs what landed since: a send-back costs
-  a whole new job for a one-line fix. The gate may commit over the batch, so a
+  fix needs what landed since, then `docket land T14`: a build the gate fails
+  stays claimed for `sendback_grace` minutes (30 by default) so the fix and the
+  requeue are not counted as a send-back, and a send-back costs a whole new job
+  for a one-line fix. With no new commit on its branch when the grace period
+  ends, the build goes back and counts toward `sendback_limit`. The gate may commit over the batch, so a
   generated file it regenerates lands with the batch and never fails it. Where the batch split finds a
   build's own behaviour failing, send that build back with the failing lines
   and dispatch it again at once; the rest of its batch is queued again by

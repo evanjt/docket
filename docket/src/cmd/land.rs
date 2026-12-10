@@ -79,6 +79,7 @@ pub fn land(ctx: &mut Ctx, ask: &Ask) -> Result<i32> {
         return canary_loop(ctx, &slug, &here, work);
     }
     gate_of(ctx, &slug)?;
+    sweep_expired(ctx, &slug, &here)?;
     let (queued, refused) = match (ask.back, ask.first) {
         (Some((id, why)), _) => {
             let queued = send_back(ctx, &slug, id, why)?;
@@ -756,6 +757,7 @@ fn lander(ctx: &mut Ctx, slug: &str, here: &Here, work: &str) -> Result<i32> {
             canary: canary.as_deref(),
             clean: job::Clean::of(&skills),
         };
+        sweep_expired(ctx, slug, here)?;
         let red = run.recheck_red(ctx)?;
         let here_ = |b: &str| has_branch(&here.repo, b);
         queue_finished(ctx, slug, here);
@@ -1302,12 +1304,12 @@ impl Run<'_> {
                     return Ok(true);
                 }
                 let why = format!(
-                    "the gate fails with this build carried onto {}:\n{log}",
-                    self.work
+                    "the gate fails with this build carried onto {}:\n{log}\nfix its branch and docket land {}, or docket land --back {}",
+                    self.work, rows[0].id, rows[0].id
                 );
-                self.step(ctx, &rows[0], "back", |r| r.reason = Some(why))?;
+                self.step(ctx, &rows[0], "failed", |r| r.log = Some(why))?;
                 unfirst(&self.here.dir, &rows[0].id);
-                eprintln!("{} fails the gate and goes back", rows[0].id);
+                eprintln!("{} fails the gate and stays claimed", rows[0].id);
                 break;
             }
             let rest = rows.split_off(rows.len() / 2);
@@ -1966,6 +1968,69 @@ pub fn stranded(rows: &[Row], lock_free: bool, here: impl Fn(&str) -> bool) -> V
         .filter(|r| r.claim_branch.as_deref().is_some_and(&here))
         .map(|r| r.id.as_str())
         .collect()
+}
+
+/// The builds whose failed gate run is past the grace period with nothing committed on their branch
+/// since: `now` and each stamp in epoch seconds, `grace` in minutes, `committed` the time of a
+/// branch's newest commit. A build whose branch has a newer commit is being fixed and is left.
+#[must_use]
+pub fn expired(
+    rows: &[Row],
+    now: i64,
+    grace: i64,
+    here: impl Fn(&str) -> bool,
+    committed: impl Fn(&str) -> Option<i64>,
+) -> Vec<&str> {
+    rows.iter()
+        .filter_map(|r| {
+            let land = r
+                .claim_land
+                .as_ref()
+                .filter(|l| l.stage == Stage::GateFailed)?;
+            let branch = r.claim_branch.as_deref().filter(|b| here(b))?;
+            let failed = docket_core::pace::epoch(&land.at)?;
+            let idle = committed(branch).is_none_or(|at| at <= failed);
+            (idle && now - failed >= grace * 60).then_some(r.id.as_str())
+        })
+        .collect()
+}
+
+/// Builds of this checkout whose grace period ended given back, each counted as a send-back; the
+/// ids sent back.
+fn sweep_expired(ctx: &mut Ctx, slug: &str, here: &Here) -> Result<Vec<String>> {
+    let grace = fact::sendback_grace(&ctx.api.facts(slug)?.skills);
+    let rows = rows_of(&ctx.read("/wip", &[])?);
+    let now = i64::try_from(job::now()).unwrap_or(i64::MAX);
+    let late: Vec<String> = expired(
+        &rows,
+        now,
+        grace,
+        |b| has_branch(&here.repo, b),
+        |b| {
+            git(&here.repo, &["log", "-1", "--format=%ct", b])
+                .ok()
+                .and_then(|t| t.trim().parse().ok())
+        },
+    )
+    .into_iter()
+    .map(str::to_string)
+    .collect();
+    let mut sent = Vec::new();
+    for id in late {
+        let why = format!("no commit on its branch within {grace} minutes of the failed gate");
+        let current = rows_of(&ctx.read("/wip", &[])?);
+        if current.iter().any(|r| {
+            r.id == id
+                && r.claim_land
+                    .as_ref()
+                    .is_some_and(|l| l.stage == Stage::GateFailed)
+        }) {
+            send_back(ctx, slug, &id, &why)?;
+            unfirst(&here.dir, &id);
+            sent.push(id);
+        }
+    }
+    Ok(sent)
 }
 
 /// Which of a batch's builds are still in the `gating` stage.

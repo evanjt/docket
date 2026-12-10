@@ -142,7 +142,7 @@ fn test_check_refuses_an_unknown_key_naming_every_fact() {
     );
     assert!(
         why.ends_with(
-            "stale_claim, lead_lapse, stall_after, dispatch_overlap, owner_limit, failure_limit, sendback_limit, prices, flow"
+            "stale_claim, lead_lapse, stall_after, dispatch_overlap, owner_limit, failure_limit, sendback_limit, sendback_grace, prices, flow"
         ),
         "{why}"
     );
@@ -549,6 +549,14 @@ fn test_land_batch_defaults_to_six_and_holds_a_count() {
     assert_eq!(land_batch(&skills(&[("land_batch", "2")])), 2);
     assert!(check("land_batch", "0").is_err());
     assert_eq!(check("land_batch", "3"), Ok(()));
+}
+
+#[test]
+fn test_sendback_grace_is_thirty_minutes_unless_set_to_a_count() {
+    assert_eq!(sendback_grace(&skills(&[])), 30);
+    assert_eq!(sendback_grace(&skills(&[("sendback_grace", "5")])), 5);
+    assert_eq!(sendback_grace(&skills(&[("sendback_grace", "0")])), 30);
+    assert!(check("sendback_grace", "soon").is_err());
 }
 
 #[test]

@@ -179,8 +179,11 @@ paths the batch changes, one per line; on exit 0 it fast-forwards the work branc
 sha of the commit that brought it in, and removes the branches and the worktree. A failed gate
 of more than one build splits the batch in two halves, each gated in turn on the work branch's head
 under a batch named from the one it came from (`land gating` events): a passing half lands, a
-failing half is split again, until one build fails alone, which is sent back as `land --back` does,
-with the gate's summary or the log's last lines on its item; the other builds land. A batch of one goes back at once. With
+failing half is split again, until one build fails alone, which stays claimed as failed, with the gate's summary
+or the log's last lines on its item, for `sendback_grace` minutes (30 by default); the other builds land.
+In that period a new commit on its branch and `docket land ID` queue it again with nothing counted;
+`docket land --back ID` gives it back at once, and past the period with no new commit it goes back and
+counts toward `sendback_limit`. A batch of one fails the same way. With
 `land_bisect` off, a failed gate keeps its builds out with the gate's summary or the log's last lines on each and the rest of
 the queue goes on. Before a failing batch is split or kept out, and before a lone failing build is sent back,
 the head is gated alone on the paths those builds change, its verdict kept per head and path set.

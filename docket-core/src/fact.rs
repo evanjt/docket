@@ -130,6 +130,10 @@ pub const FACTS: &[(&str, &str)] = &[
         "the builds of one item the gate sends back before it is assigned to the owner",
     ),
     (
+        "sendback_grace",
+        "minutes a build the gate failed stays claimed for the lead to fix its branch and docket land it again, uncounted, before it goes back and counts toward sendback_limit; docket land --back sends it back at once",
+    ),
+    (
         "prices",
         "money per million tokens by model, as \"model=input:output ...\", for the cost of an agent attempt",
     ),
@@ -194,6 +198,7 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     ("owner_limit", "20"),
     ("failure_limit", "2"),
     ("sendback_limit", "2"),
+    ("sendback_grace", "30"),
     ("land_batch", "6"),
     ("land_log_lines", "80"),
     ("land_bisect", "on"),
@@ -349,6 +354,15 @@ pub fn land_batch(skills: &BTreeMap<String, String>) -> usize {
         .unwrap_or(6)
 }
 
+/// The minutes a build the gate failed stays claimed before it goes back: the `sendback_grace` fact.
+#[must_use]
+pub fn sendback_grace(skills: &BTreeMap<String, String>) -> i64 {
+    effective(skills, "sendback_grace")
+        .and_then(|v| v.parse().ok())
+        .filter(|n| *n > 0)
+        .unwrap_or(30)
+}
+
 /// The log lines a failed build carries without a gate summary: the `land_log_lines` fact.
 #[must_use]
 pub fn land_log_lines(skills: &BTreeMap<String, String>) -> usize {
@@ -409,6 +423,7 @@ pub const COUNTS: &[&str] = &[
     "owner_limit",
     "failure_limit",
     "sendback_limit",
+    "sendback_grace",
     "land_batch",
     "land_log_lines",
     "job_clean_below",

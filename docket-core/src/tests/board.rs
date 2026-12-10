@@ -121,3 +121,15 @@ fn test_a_dropped_member_is_counted_apart_by_the_board_as_by_the_metrics() {
         crate::metrics::progress(&b.held_subjects(b.get("A1").unwrap()))
     );
 }
+
+#[test]
+fn test_a_plan_holds_what_the_ties_say_at_any_depth() {
+    let b = plan_with_grandchild("open");
+    let ties = b.ties.clone();
+    for i in &b.items {
+        let walked = crate::member::descendants(&ties, i.rid);
+        let held = b.holds(i);
+        assert!(held.is_empty() || held == walked, "{}", i.id);
+    }
+    assert_eq!(b.holds(b.get("A1").unwrap()).len(), 3);
+}

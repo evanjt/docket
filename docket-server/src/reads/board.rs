@@ -193,7 +193,8 @@ struct Hold {
     to_rid: i64,
 }
 
-/// The ids of the open items an item of a later release holds up.
+/// The ids of the open items an item of a later release holds up, worked out from the board and
+/// the open dependencies alone.
 ///
 /// # Errors
 /// The database cannot be read.
@@ -202,12 +203,73 @@ pub async fn held_later_ids<C: ConnectionTrait>(
     slug: &str,
     board: &Board,
 ) -> Result<HashSet<String>, Failure> {
-    Ok(stalls(db, slug, board)
-        .await?
+    let listed = crate::verbs::releases::listed(db, slug).await?;
+    if listed.open.is_empty() {
+        return Ok(HashSet::new());
+    }
+    let edges = open_edges(db, slug, board).await?;
+    let by_rid: HashMap<i64, &docket_core::rows::ItemRow> = board
+        .items
         .iter()
-        .filter(|p| p["kind"] == "held_later")
-        .filter_map(|p| p["id"].as_str().map(str::to_string))
+        .filter(|i| i.state == "open")
+        .map(|i| (i.rid, i))
+        .collect();
+    let rank = release_ranks(&listed, by_rid.iter().map(|(&rid, i)| (rid, i.release_id)));
+    Ok(docket_core::stall::held_later(&edges, &rank)
+        .into_iter()
+        .map(|(held, _)| by_rid[&held].id.clone())
         .collect())
+}
+
+/// Each open item's place in the open releases, the backlog last.
+fn release_ranks(
+    listed: &docket_core::release::Listed,
+    items: impl Iterator<Item = (i64, Option<i64>)>,
+) -> std::collections::BTreeMap<i64, usize> {
+    items
+        .map(|(rid, release_id)| {
+            let at = docket_core::queue::release_rank(&listed.open, listed.name(release_id));
+            (rid, at.unwrap_or(usize::MAX))
+        })
+        .collect()
+}
+
+/// What each open item holds on: its dependencies, and for a plan the open items under it at any
+/// depth, both between open items only.
+async fn open_edges<C: ConnectionTrait>(
+    db: &C,
+    slug: &str,
+    board: &Board,
+) -> Result<std::collections::BTreeMap<i64, Vec<i64>>, Failure> {
+    let open_rids: HashSet<i64> = board
+        .items
+        .iter()
+        .filter(|i| i.state == "open")
+        .map(|i| i.rid)
+        .collect();
+    let holds = Hold::find_by_statement(sql(
+        "SELECT d.rid, d.on_rid AS to_rid FROM dependencies d JOIN items i ON i.rid=d.rid \
+           WHERE i.project=? AND i.state='open' ORDER BY 1, 2",
+        vec![slug.into()],
+    ))
+    .all(db)
+    .await?;
+    let mut edges: std::collections::BTreeMap<i64, Vec<i64>> = std::collections::BTreeMap::new();
+    for h in holds {
+        if open_rids.contains(&h.rid) && open_rids.contains(&h.to_rid) {
+            edges.entry(h.rid).or_default().push(h.to_rid);
+        }
+    }
+    let plans: Vec<i64> = board
+        .items
+        .iter()
+        .filter(|i| i.state == "open" && kind_of_type(&i.item_type) == Kind::Audit)
+        .map(|i| i.rid)
+        .collect();
+    for (plan, member) in docket_core::stall::plan_edges(&board.ties, &plans, &open_rids) {
+        edges.entry(plan).or_default().push(member);
+    }
+    Ok(edges)
 }
 
 /// What stalls the queue for good: open items holding each other in a cycle, through an item's wait
@@ -225,28 +287,7 @@ async fn stalls<C: ConnectionTrait>(
     .await?;
     let by_rid: HashMap<i64, &crate::entities::item::Model> =
         open.iter().map(|r| (r.rid, r)).collect();
-    let holds = Hold::find_by_statement(sql(
-        "SELECT d.rid, d.on_rid AS to_rid FROM dependencies d JOIN items i ON i.rid=d.rid \
-           WHERE i.project=? AND i.state='open' ORDER BY 1, 2",
-        vec![slug.into()],
-    ))
-    .all(db)
-    .await?;
-    let mut edges: std::collections::BTreeMap<i64, Vec<i64>> = std::collections::BTreeMap::new();
-    for h in holds {
-        if by_rid.contains_key(&h.rid) && by_rid.contains_key(&h.to_rid) {
-            edges.entry(h.rid).or_default().push(h.to_rid);
-        }
-    }
-    let plans: Vec<i64> = open
-        .iter()
-        .filter(|r| kind_of_type(&r.item_type) == Kind::Audit)
-        .map(|r| r.rid)
-        .collect();
-    let open_rids: HashSet<i64> = by_rid.keys().copied().collect();
-    for (plan, member) in docket_core::stall::plan_edges(&board.ties, &plans, &open_rids) {
-        edges.entry(plan).or_default().push(member);
-    }
+    let edges = open_edges(db, slug, board).await?;
     let mut out: Vec<Value> = docket_core::stall::cycles(&edges)
         .into_iter()
         .map(|rid| problem("cycle", json!({ "id": by_rid[&rid].id })))
@@ -254,13 +295,7 @@ async fn stalls<C: ConnectionTrait>(
     let listed = crate::verbs::releases::listed(db, slug).await?;
     if !listed.open.is_empty() {
         let name = |rid: i64| listed.name(by_rid[&rid].release_id);
-        let rank = by_rid
-            .keys()
-            .map(|&rid| {
-                let at = docket_core::queue::release_rank(&listed.open, name(rid));
-                (rid, at.unwrap_or(usize::MAX))
-            })
-            .collect();
+        let rank = release_ranks(&listed, by_rid.iter().map(|(&rid, r)| (rid, r.release_id)));
         for (held, by) in docket_core::stall::held_later(&edges, &rank) {
             out.push(problem(
                 "held_later",

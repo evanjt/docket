@@ -38,7 +38,10 @@ impl Tie {
     }
 }
 
-fn children_of(ties: &[Tie]) -> HashMap<i64, Vec<i64>> {
+/// The parent edges of a project read once as a map from a plan to its children, so many walks down
+/// plans cost one pass over the ties and not one each.
+#[must_use]
+pub fn children_of(ties: &[Tie]) -> HashMap<i64, Vec<i64>> {
     let mut children: HashMap<i64, Vec<i64>> = HashMap::new();
     for t in ties.iter().filter(|t| t.is_parent()) {
         children.entry(t.to).or_default().push(t.rid);
@@ -46,7 +49,9 @@ fn children_of(ties: &[Tie]) -> HashMap<i64, Vec<i64>> {
     children
 }
 
-fn below(children: &HashMap<i64, Vec<i64>>, root: i64) -> HashSet<i64> {
+/// Every item under `root` in a map made by `children_of`, to any depth.
+#[must_use]
+pub fn below<S: BuildHasher>(children: &HashMap<i64, Vec<i64>, S>, root: i64) -> HashSet<i64> {
     let (mut seen, mut todo) = (HashSet::new(), vec![root]);
     while let Some(x) = todo.pop() {
         for &c in children.get(&x).into_iter().flatten() {

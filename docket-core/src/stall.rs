@@ -6,7 +6,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::hash::BuildHasher;
 
-use crate::member::{Tie, descendants};
+use crate::member::{Tie, below, children_of};
 use crate::queue::release_rank;
 
 /// Every item on a cycle of holds, a self-hold included. An item whose chain only runs into a cycle
@@ -208,8 +208,9 @@ pub fn plan_edges<S: BuildHasher>(
     open: &HashSet<i64, S>,
 ) -> Vec<(i64, i64)> {
     let mut out = Vec::new();
+    let children = children_of(ties);
     for &plan in plans {
-        let mut members: Vec<i64> = descendants(ties, plan)
+        let mut members: Vec<i64> = below(&children, plan)
             .into_iter()
             .filter(|m| open.contains(m))
             .collect();

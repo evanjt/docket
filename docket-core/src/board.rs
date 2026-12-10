@@ -3,7 +3,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use crate::member::{Edge, Tie, descendants};
+use crate::member::{Edge, Tie, below};
 use crate::metrics::{Progress, Subject, progress};
 use crate::rows::{ItemRow, ProjectRow};
 use crate::word::{JobEnd, Kind, Standing, kind_of_type};
@@ -153,7 +153,7 @@ impl Board {
     pub fn holds(&self, item: &ItemRow) -> HashSet<i64> {
         match self.kind(item) {
             Kind::Package => self.children(item.rid).iter().map(|c| c.rid).collect(),
-            Kind::Audit | Kind::Story => descendants(&self.ties, item.rid),
+            Kind::Audit | Kind::Story => below(&self.children, item.rid),
             _ => HashSet::new(),
         }
     }

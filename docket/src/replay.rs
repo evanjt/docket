@@ -151,6 +151,17 @@ pub fn holds_head(repo: &Path, branch: &str, head: &str) -> bool {
     git(repo, &["merge-base", &tip, head]).is_ok_and(|shared| !ancestor(repo, &shared, &base.sha))
 }
 
+/// Whether `branch` changes any file from its base: false for a build whose branch still stands on
+/// its base, which has nothing to land. A branch whose base cannot be read is taken to hold one.
+#[must_use]
+pub fn holds_change(repo: &Path, branch: &str, head: &str) -> bool {
+    let Ok(base) = base_of(repo, branch, head) else {
+        return true;
+    };
+    let tree = |rev: &str| git(repo, &["rev-parse", &format!("{rev}^{{tree}}")]).ok();
+    tip_of(repo, branch).map_or(true, |tip| tree(&tip) != tree(&base.sha))
+}
+
 /// A submodule commit the head pins once a build is carried onto it, made in or taken from the
 /// submodule's repository at `dir`, on no branch yet.
 #[derive(Debug, Clone)]

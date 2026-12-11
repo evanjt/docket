@@ -1974,6 +1974,9 @@ pub fn remove(dir: &Path, keep_branch: bool, clean: &Clean) -> Result<(), String
         ));
     }
     let meta: Option<Meta> = read(dir, "meta.json").and_then(|m| serde_json::from_str(&m).ok());
+    if let Some(m) = &meta {
+        drop_settled_ref(m);
+    }
     let parts = meta.map(|m| m.parts).unwrap_or_default();
     if !parts.is_empty() {
         remove_parts(&parts, (!keep_branch).then_some(r.branch.as_str()));
@@ -2010,6 +2013,22 @@ pub fn remove(dir: &Path, keep_branch: bool, clean: &Clean) -> Result<(), String
         }
     }
     fs::remove_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))
+}
+
+/// The branch the settle step kept a job's change on, deleted from the checkout of each of its
+/// repositories once the job is removed, which is after its change was committed or discarded.
+fn drop_settled_ref(meta: &Meta) {
+    let kept = crate::settle::kept_ref(&meta.id, &meta.name);
+    let trees: Vec<&str> = if meta.parts.is_empty() {
+        vec![meta.worktree.as_str()]
+    } else {
+        meta.parts.iter().map(|p| p.worktree.as_str()).collect()
+    };
+    for tree in trees {
+        if Path::new(tree).is_dir() {
+            let _ = git(Path::new(tree), &["branch", "-D", &kept]);
+        }
+    }
 }
 
 /// The last `n` lines of a job's event stream, then of its stderr when the stream is empty.

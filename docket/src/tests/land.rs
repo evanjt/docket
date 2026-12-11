@@ -1048,3 +1048,16 @@ fn test_only_a_build_in_the_conflict_stage_gets_a_conflict_line() {
         ["T4 conflicts in a.rs, b.rs: docket rebase T4"]
     );
 }
+
+#[test]
+fn test_a_build_branch_still_at_its_base_holds_no_change() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = repo_at(&tmp.path().join("orchard"));
+    commit_file(&repo, "apples.txt", "red\n", "Plant apples");
+    git_in(&repo, &["branch", "bare"]);
+    crate::replay::record(&repo, "bare", &git_in(&repo, &["rev-parse", "main"])).unwrap();
+    build_on(&repo, "plums.txt", "blue\n");
+
+    assert!(!crate::replay::holds_change(&repo, "bare", "main"));
+    assert!(crate::replay::holds_change(&repo, "build", "main"));
+}

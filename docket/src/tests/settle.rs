@@ -574,3 +574,27 @@ fn test_a_job_in_two_repositories_is_gated_once_on_both_heads() {
     let bases: Vec<&str> = parts.iter().map(|p| p.base.as_str()).collect();
     assert_eq!(bases, [head.as_str(), other.as_str()]);
 }
+
+fn settled_ref(dir: &Path) -> String {
+    let meta = job::meta(dir).unwrap();
+    super::kept_ref(&meta.id, &meta.name)
+}
+
+#[test]
+fn test_the_settled_change_stays_on_a_ref_until_the_job_is_removed() {
+    let m = Machine::new();
+    let dir = m.job(REPORT);
+    m.move_head("hive.txt", "pollen\n");
+    settle_with(&m, &dir, "true", "", REPORT).unwrap();
+
+    let kept = settled_ref(&dir);
+    assert!(kept.starts_with("kept/t9-"), "{kept}");
+    git_in(&m.checkout(), &["worktree", "list"]);
+    let files = git_in(&m.checkout(), &["ls-tree", "--name-only", &kept]);
+    assert!(files.contains("kite.txt"), "{files}");
+
+    job::remove(&dir, true, &Clean::default()).unwrap();
+
+    let left = git_in(&m.checkout(), &["branch", "--list", &kept]);
+    assert!(left.is_empty(), "{left}");
+}

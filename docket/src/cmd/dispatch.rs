@@ -887,8 +887,9 @@ fn commit_all<'a>(
         let found = look.change_hits(&c.change, message);
         if !found.is_empty() {
             return Err(Fail::refused(format!(
-                "{name}'s change in {} carries private names and is kept on {on}: {}",
+                "{name}'s change in {} carries private names and is kept on {on}, also as {} there: {}",
                 c.repo,
+                crate::settle::kept_ref(ran.id, name),
                 found.join("; ")
             )));
         }
@@ -1103,7 +1104,8 @@ fn take(
         let found = look.change_hits(&change, message);
         if !found.is_empty() {
             return Err(Fail::refused(format!(
-                "{name}'s change carries private names and is kept on {on}: {}",
+                "{name}'s change carries private names and is kept on {on}, also as {} there: {}",
+                crate::settle::kept_ref(ran.id, name),
                 found.join("; ")
             )));
         }

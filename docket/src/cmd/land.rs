@@ -410,6 +410,11 @@ fn queue_one(ctx: &mut Ctx, slug: &str, here: &Here, id: &str) -> Result<()> {
     }
     if let Ok(work) = work_branch(ctx, slug, here) {
         let head = format!("refs/heads/{work}");
+        if !replay::holds_change(&here.repo, &branch, &head) {
+            return Err(Fail::refused(format!(
+                "{id}'s branch {branch} holds no change from its base, so it is skipped and nothing is queued for it: a refused collect keeps the job's change on its kept/ branch"
+            )));
+        }
         if replay::holds_head(&here.repo, &branch, &head) {
             return Err(Fail::refused(format!(
                 "{id}'s branch {branch} holds commits of {work} after its base, which a landing never brings in: docket rebase {id} carries its change onto {work} as one commit, then docket land {id}"

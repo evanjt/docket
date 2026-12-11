@@ -44,6 +44,13 @@ pub fn head_ref(work: &str) -> String {
     format!("refs/docket/head/{work}")
 }
 
+/// The branch that holds a build's settled change from the moment it is snapshotted until its job
+/// is removed, so a collect that is refused leaves the change reachable from a ref.
+#[must_use]
+pub fn kept_ref(id: &str, job: &str) -> String {
+    format!("kept/{}-{job}-settled", id.to_lowercase())
+}
+
 /// What the settle step decided, which stands as the job's report.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Settled {
@@ -132,6 +139,7 @@ pub fn settle(dir: &Path, plan: &Plan) -> Result<Option<Settled>, String> {
             .collect()
     };
     let _marker = Marker::new(dir);
+    let kept = kept_ref(&meta.id, &meta.name);
     let mut s = Step {
         dir,
         plan,
@@ -143,6 +151,7 @@ pub fn settle(dir: &Path, plan: &Plan) -> Result<Option<Settled>, String> {
         resumes: 0,
         head_checked: None,
         runs: 0,
+        kept,
     };
     let decided = s.run()?;
     if let Some(d) = &decided {
@@ -235,6 +244,8 @@ struct Step<'a> {
     head_checked: Option<String>,
     /// Gate runs so far, which name their logs.
     runs: u32,
+    /// The branch each repository's snapshot of the change is kept on.
+    kept: String,
 }
 
 impl Step<'_> {
@@ -252,7 +263,11 @@ impl Step<'_> {
             let mut changed_any = false;
             for u in &self.units {
                 let snap = snapshot(&u.tree, &u.base, &u.apart)?;
-                changed_any |= tree_of(&u.tree, &snap)? != tree_of(&u.tree, &u.base)?;
+                let moved = tree_of(&u.tree, &snap)? != tree_of(&u.tree, &u.base)?;
+                if moved {
+                    git(&u.tree, &["branch", "-f", &self.kept, &snap])?;
+                }
+                changed_any |= moved;
                 snaps.push(snap);
             }
             if !changed_any {

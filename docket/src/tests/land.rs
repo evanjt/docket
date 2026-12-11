@@ -842,7 +842,10 @@ fn test_a_failing_canary_with_no_open_item_files_one_and_a_pass_drops_what_is_op
         canary_step(&none, Some(blocks(&["error: x"]))),
         CanaryStep::File(blocks(&["error: x"]))
     );
-    assert_eq!(canary_step(&none, None), CanaryStep::Nothing);
+    assert_eq!(canary_step(&none, None), CanaryStep::Pass);
+    let mut record = CanaryRecord::default();
+    assert!(record_pass(&mut record, "bbb").is_empty());
+    assert_eq!(record.passed.as_deref(), Some("bbb"));
     let open = CanaryRecord {
         passed: Some("aaa".into()),
         items: vec![open_item("B7", &["error: x"])],
@@ -891,6 +894,24 @@ fn test_the_failing_blocks_of_a_log_are_its_failure_lines_sorted_and_once_each()
         blocks(&["error[E1]: b", "test a ... FAILED"])
     );
     assert_eq!(failing_blocks("one\ntwo\n\n"), blocks(&["two"]));
+}
+
+#[test]
+fn test_a_failure_that_differs_only_in_the_summary_figures_files_nothing_more() {
+    let first = "test a ... FAILED\ntest result: FAILED. 35 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 11.75s\n";
+    let second = "test a ... FAILED\ntest result: FAILED. 36 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 9.68s\n";
+    assert_eq!(failing_blocks(first), failing_blocks(second));
+    let open = CanaryRecord {
+        passed: None,
+        items: vec![CanaryItem {
+            item: "B7".into(),
+            blocks: failing_blocks(first),
+        }],
+    };
+    assert_eq!(
+        canary_step(&open, Some(failing_blocks(second))),
+        CanaryStep::Nothing
+    );
 }
 
 #[test]

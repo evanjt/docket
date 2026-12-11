@@ -2168,7 +2168,7 @@ impl Run<'_> {
         match canary_step(&record, failure.map(failing_blocks)) {
             CanaryStep::Nothing => {}
             CanaryStep::Pass => {
-                for open in std::mem::take(&mut record.items) {
+                for open in record_pass(&mut record, head) {
                     let why = format!(
                         "the head {} of {} passes the canary",
                         short(head),
@@ -2176,7 +2176,6 @@ impl Run<'_> {
                     );
                     self.drop_open(ctx, &open.item, why);
                 }
-                record.passed = Some(head.to_string());
             }
             CanaryStep::File(blocks) => {
                 let item = self.file_canary(
@@ -2716,12 +2715,14 @@ fn save_canary(path: &Path, record: &CanaryRecord) {
 }
 
 /// The failing blocks of a canary's log: its lines that name an error or a failure, trimmed,
-/// sorted and once each; the last line when none does.
+/// sorted and once each, less the summary line whose counts and timings change every run; the
+/// last line when none does.
 #[must_use]
 pub fn failing_blocks(log: &str) -> Vec<String> {
     let mut blocks: Vec<String> = log
         .lines()
         .map(str::trim)
+        .filter(|l| !l.starts_with("test result:"))
         .filter(|l| {
             let lower = l.to_lowercase();
             lower.starts_with("error")
@@ -2750,11 +2751,17 @@ pub fn failing_blocks(log: &str) -> Vec<String> {
 #[must_use]
 pub fn canary_step(record: &CanaryRecord, failure: Option<Vec<String>>) -> CanaryStep {
     match failure {
-        None if record.items.is_empty() => CanaryStep::Nothing,
         None => CanaryStep::Pass,
         Some(blocks) if record.items.iter().any(|i| i.blocks == blocks) => CanaryStep::Nothing,
         Some(blocks) => CanaryStep::File(blocks),
     }
+}
+
+/// A passing verdict on `head` applied to the record: `head` becomes the last passing head, whether
+/// or not an item is open, and the open items are taken out and returned to be dropped.
+pub fn record_pass(record: &mut CanaryRecord, head: &str) -> Vec<CanaryItem> {
+    record.passed = Some(head.to_string());
+    std::mem::take(&mut record.items)
 }
 
 /// The ids of the items closed with the commits in `commits` (`%h %s` lines), from the ledger of

@@ -338,6 +338,26 @@ fn test_next_current_release_only_drops_later_releases() {
 }
 
 #[test]
+fn test_next_holds_to_the_current_release_unless_one_is_named() {
+    assert!(holds_to_current(false, None, None));
+    assert!(!holds_to_current(true, None, None));
+    assert!(!holds_to_current(false, Some("1.1"), None));
+    assert!(!holds_to_current(false, None, Some(7)));
+}
+
+#[test]
+fn test_a_project_with_no_release_open_reads_its_backlog_as_current() {
+    let items = vec![item(1, "B", Kind::Work), item(2, "B", Kind::Work)];
+    let f = Filter {
+        current_release_only: true,
+        ..Filter::default()
+    };
+    let mut got = ids(next(&items, &[], &f, 10));
+    got.sort_unstable();
+    assert_eq!(got, vec![1, 2]);
+}
+
+#[test]
 fn test_bare_next_leaves_out_a_plan_with_an_open_member() {
     let items = vec![
         item(1, "A", Kind::Audit),

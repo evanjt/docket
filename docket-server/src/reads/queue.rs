@@ -126,7 +126,7 @@ fn candidate<'a>(row: &'a Slim, board: &Board) -> Candidate<'a> {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 pub struct NextQuery {
     project: String,
     #[serde(default = "ten")]
@@ -146,8 +146,12 @@ pub struct NextQuery {
     under: Option<String>,
     role: Option<String>,
     priority: Option<String>,
+    /// Every release, not only the current one.
     #[serde(default)]
-    current_release: bool,
+    any_release: bool,
+    /// Accepted and ignored, so an older client still parses.
+    #[serde(default, rename = "current_release")]
+    _current_release: bool,
     /// Answer `{rows, halt, stalls}`: the rows with what `/next/halt` and `/next/stalls` give.
     #[serde(default)]
     full: bool,
@@ -208,11 +212,32 @@ pub async fn next(
     Query(q): Query<NextQuery>,
 ) -> Result<Json<Value>, Failure> {
     let board = board_of(&db, &boards, &q).await?;
-    let picked = picked(&db, &q, &board).await?;
-    let rows = shaped(&db, &q.project, &board, picked).await?;
+    let ranked = picked(&db, &q, &board).await?;
+    let rows = shaped(&db, &q.project, &board, ranked).await?;
     if q.full {
+        let later = if rows.is_empty() && !q.any_release {
+            let all = NextQuery {
+                any_release: true,
+                ..q.clone()
+            };
+            picked(&db, &all, &board).await?.len()
+        } else {
+            0
+        };
+        let current = if later > 0 {
+            crate::verbs::releases::listed(&db, &q.project)
+                .await
+                .map_err(|e| internal(&e))?
+                .open
+                .first()
+                .cloned()
+        } else {
+            None
+        };
         return Ok(Json(json!({
             "rows": rows,
+            "later": later,
+            "current": current,
             "halt": halt_of(&db, &q.project).await?,
             "stalls": stall_lines(&db, &boards, &q.project, Some(&board)).await?,
         })));
@@ -293,7 +318,11 @@ async fn picked(
         area: q.area.as_deref(),
         release: release.as_deref(),
         releases: &releases,
-        current_release_only: q.current_release,
+        current_release_only: docket_core::queue::holds_to_current(
+            q.any_release,
+            release.as_deref(),
+            rid,
+        ),
         dependencies: &dependencies,
     };
     let candidates: Vec<Candidate> = board.items.iter().map(|r| candidate(r, board)).collect();
@@ -608,7 +637,8 @@ async fn stall_lines(
             under: None,
             role: None,
             priority: None,
-            current_release: false,
+            any_release: false,
+            _current_release: false,
             full: false,
         };
         input.ready = match board {

@@ -9,6 +9,8 @@ Every tool call resends this whole conversation, so what you read and print is
 paid for again on every later step. Work one ticket at a time and keep output
 small.
 
+`next` gives the current release only; when it is empty, say so and stop. It reaches a later release only when the owner names one (`--release NAME` or `--any-release`). A release ships on the owner's word or its pushed tag (`docket releases ship NAME`, from an owner session), and its open items move to the next release. Never file a release gate: never file a release ticket, a release-candidate checklist or a runtime proof as something a release waits on. A runtime check an agent cannot run is an observation in the close note.
+
 ## Before anything
 
     docket skills

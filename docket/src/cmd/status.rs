@@ -58,6 +58,7 @@ pub struct Read {
 /// The project cannot be resolved, or the server refuses.
 pub fn status(ctx: &mut Ctx) -> Result<i32> {
     crate::cmd::published::settle_push(ctx);
+    crate::cmd::published::settle_tags(ctx);
     let status = ctx.read("/status", &[("full", Some("true".into()))])?;
     let total = counts(&status["by_word"]);
     let slug = ctx.project()?;

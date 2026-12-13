@@ -6,9 +6,10 @@ use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
-use docket_core::api::{AskRequest, CloseRequest, Opened};
+use docket_core::api::{AskRequest, CloseRequest, Opened, ReleasesDone, ReleasesRequest};
 use docket_core::cut::Group;
 use docket_core::fact::{Publish, publish};
+use docket_core::release::{Release, Row, ship_destination, tagged, unshipped};
 use docket_core::publication::{Publication, first_containing, push_title, squash_due};
 
 use crate::cmd::audit::shas;
@@ -218,4 +219,75 @@ pub fn settle_push(ctx: &mut Ctx) {
         ..Default::default()
     };
     let _: Result<Value> = ctx.api.post("close", &req);
+}
+
+/// Ships each release not shipped whose tag is in the checkout and on the publish remote (else
+/// `origin`), with the default destination. Does nothing in a job, which holds an agent key, and
+/// every failure is silent.
+pub fn settle_tags(ctx: &mut Ctx) {
+    if std::env::var_os("DOCKET_JOB").is_some() {
+        return;
+    }
+    let _ = ship_tagged(ctx);
+}
+
+fn ship_tagged(ctx: &mut Ctx) -> Result<()> {
+    let slug = ctx.project()?;
+    let found = ctx
+        .api
+        .get("/releases", &[("project", slug), ("all", "true".into())])?;
+    let rows: Vec<Row> = serde_json::from_value(found).unwrap_or_default();
+    let all: Vec<Release> = rows.into_iter().map(|r| r.release).collect();
+    if unshipped(&all).is_empty() {
+        return Ok(());
+    }
+    let Ok(cwd) = std::env::current_dir() else {
+        return Ok(());
+    };
+    let Ok(top) = git(&cwd, &["rev-parse", "--show-toplevel"]) else {
+        return Ok(());
+    };
+    let repo = PathBuf::from(top);
+    let listed = git(&repo, &["tag", "-l"]).unwrap_or_default();
+    let tags: Vec<String> = listed.lines().map(str::to_string).collect();
+    let matched = tagged(&all, &tags);
+    if matched.is_empty() {
+        return Ok(());
+    }
+    let skills = ctx.facts()?.skills;
+    let remote = publish(&skills)
+        .and_then(|p| p.remote.split_once('/').map(|(r, _)| r.to_string()))
+        .unwrap_or_else(|| "origin".to_string());
+    for name in matched {
+        let Some(tag) = tags
+            .iter()
+            .find(|t| **t == name || t.strip_prefix('v') == Some(name.as_str()))
+        else {
+            continue;
+        };
+        let spec = format!("refs/tags/{tag}");
+        match git(&repo, &["ls-remote", "--tags", &remote, &spec]) {
+            Ok(out) if !out.trim().is_empty() => {}
+            _ => continue,
+        }
+        let destination = ship_destination(&all, &name);
+        let req = ReleasesRequest {
+            common: ctx.common(false)?,
+            action: "ship".into(),
+            name: name.clone(),
+            ..Default::default()
+        };
+        let done: ReleasesDone = ctx.api.post("releases", &req)?;
+        let moved = if done.moved.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "; moved {} open to {}",
+                done.moved.len(),
+                destination.as_deref().unwrap_or("the backlog")
+            )
+        };
+        println!("Shipped {name}: its tag is on {remote}{moved}");
+    }
+    Ok(())
 }

@@ -58,6 +58,10 @@ pub const FACTS: &[(&str, &str)] = &[
         "the shell command docket land runs in a batch's worktree, whose exit 0 lets the batch land; unset, docket land refuses. It is the cheap blocking check that the landed tree builds and its generated files are current, the same command in a build's settle step and at landing; the whole suite and the slow guards go in canary, style checks in sweep. The worktree is kept between batches with its ignored files, so build caches stay warm; DOCKET_LAND_BASE names the head the batch was carried onto and DOCKET_LAND_PATHS the paths it changes, one per line, for a gate that scopes its lanes to them; a commit the gate makes lands with the batch. DOCKET_LAND_SUMMARY names a file the gate may write its failing blocks to; a failed build carries that file's first 300 lines, else the last land_log_lines lines of the log, and the whole log is kept under the run's directory. Before a failing build is sent back, the head is gated alone on its paths, and a head that fails is red. A build's settle step runs it in the job's worktree as well, with DOCKET_JOB_GATE=1, before the job's DONE stands",
     ),
     (
+        "deploy",
+        "the steps that put a plan's landed change into use on every machine, which each plan's last ticket carries out; unset, a plan ends without one",
+    ),
+    (
         "land_resolve",
         "a shell command docket land runs in the batch's worktree when a build's replay onto the head conflicts, with the cherry-pick in progress and DOCKET_LAND_ITEM, DOCKET_LAND_BRANCH, DOCKET_LAND_FILES and DOCKET_LAND_BASE set; exit 0 with nothing left unmerged keeps the build in the batch for the gate to judge; unset, a file whose every conflict hunk has an empty base and two sides that are each whole items (both appended at one point) is settled by keeping ours then theirs, and any other conflicting build is left out for the lead",
     ),

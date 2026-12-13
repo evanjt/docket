@@ -407,22 +407,14 @@ async fn test_edit_to_a_release_the_project_does_not_have_is_refused() {
 }
 
 #[tokio::test]
-async fn test_a_release_ships_only_once_its_open_items_are_closed_or_moved_on() {
+async fn test_a_ship_moves_what_is_open_to_the_next_release() {
     let s = two_releases().await;
     filed(&s, "T", "1.0.0").await;
     filed(&s, "T", "1.0.0").await;
     s.ok("close", json!({ "id": "T2", "resolution": "fixed" }))
         .await;
-    assert_eq!(
-        s.refused("releases", json!({ "action": "ship", "name": "1.0.0" }))
-            .await,
-        "1.0.0 still holds 1 open: T1. Close them, or pass --move-open-to a later release."
-    );
     let out = s
-        .ok(
-            "releases",
-            json!({ "action": "ship", "name": "1.0.0", "to": "1.1.0" }),
-        )
+        .ok("releases", json!({ "action": "ship", "name": "1.0.0" }))
         .await;
     assert_eq!(out["moved"], json!(["T1"]));
     assert_eq!(s.item("T1").await["release"], "1.1.0");

@@ -11,6 +11,8 @@ worktree, where a real number comes from, and what only the owner can do.
 `docket skills owner` prints one. This skill names the facts and carries none
 of them, so one copy serves every project.
 
+`next` gives the current release only; when it is empty, say so and stop. It reaches a later release only when the owner names one (`--release NAME` or `--any-release`). A release ships on the owner's word or its pushed tag (`docket releases ship NAME`, from an owner session), and its open items move to the next release. Never file a release gate: never file a release ticket, a release-candidate checklist or a runtime proof as something a release waits on. A runtime check an agent cannot run is an observation in the close note.
+
 Work the project's tickets one at a time, alongside other sessions taking from
 the same queue. The project's `AGENTS.md`, already loaded, carries its own
 rules.

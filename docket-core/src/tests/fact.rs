@@ -149,6 +149,11 @@ fn test_check_refuses_an_unknown_key_naming_every_fact() {
 }
 
 #[test]
+fn test_deploy_is_a_known_fact() {
+    assert_eq!(check("deploy", "make install"), Ok(()));
+}
+
+#[test]
 fn test_check_lets_an_empty_value_unset_any_fact() {
     for (key, _) in FACTS {
         assert_eq!(check(key, ""), Ok(()), "{key}");

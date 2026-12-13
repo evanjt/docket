@@ -238,16 +238,28 @@ pub fn resolve(all: &[Release], given: &str) -> Result<Option<String>, Refused> 
     }
 }
 
-/// Why a release cannot ship while `open` items remain in it and none are moved on.
+/// Where the open items of release `name` go when it ships: the release after it among those not
+/// shipped, or none (the backlog) when it is the last.
 #[must_use]
-pub fn ship_refusal(name: &str, open: &[String]) -> Option<String> {
-    (!open.is_empty()).then(|| {
-        format!(
-            "{name} still holds {} open: {}. Close them, or pass --move-open-to a later release.",
-            open.len(),
-            open.join(", ")
-        )
-    })
+pub fn ship_destination(all: &[Release], name: &str) -> Option<String> {
+    let position = all.iter().find(|r| r.name == name)?.position;
+    all.iter()
+        .filter(|r| r.shipped_at.is_none() && r.position > position)
+        .min_by_key(|r| r.position)
+        .map(|r| r.name.clone())
+}
+
+/// The releases not shipped that a tag names, in ship order: a tag is the release's name, or `v`
+/// and the name.
+#[must_use]
+pub fn tagged(all: &[Release], tags: &[String]) -> Vec<String> {
+    unshipped(all)
+        .into_iter()
+        .filter(|name| {
+            tags.iter()
+                .any(|t| t == name || t.strip_prefix('v') == Some(name.as_str()))
+        })
+        .collect()
 }
 
 #[cfg(test)]

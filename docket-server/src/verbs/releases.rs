@@ -120,14 +120,11 @@ pub async fn releases(
         }
         "ship" => {
             let from = existing(&listed, &name)?;
-            let moved = match req.to.as_deref() {
-                Some(to) => move_open(&mut call, from, &name, to, req.carry).await?,
-                None => Vec::new(),
+            let to = match req.to.as_deref() {
+                Some(to) => to.to_string(),
+                None => release::ship_destination(&listed.all(), &name).unwrap_or_default(),
             };
-            let open = open_in(&call, from).await?;
-            if let Some(why) = release::ship_refusal(&name, &open) {
-                return Err(Failure::Refused(why));
-            }
+            let moved = move_open(&mut call, from, &name, &to, req.carry).await?;
             call.tx
                 .execute(
                     "UPDATE releases SET shipped_at=? WHERE id=?",

@@ -9,6 +9,8 @@ Every tool call resends this whole conversation, so what you read and print is
 paid for again on every later step. Keep output small: `docket jobs` and the
 reports, not logs.
 
+`next` gives the current release only; when it is empty, say so and stop. It reaches a later release only when the owner names one (`--release NAME` or `--any-release`). A release ships on the owner's word or its pushed tag (`docket releases ship NAME`, from an owner session), and its open items move to the next release. Never file a release gate: never file a release ticket, a release-candidate checklist or a runtime proof as something a release waits on. A runtime check an agent cannot run is an observation in the close note.
+
 You lead one project: the only task you take is leading it. You claim no ticket
 to work yourself. You hand each one to a job, read the job's report, and merge
 and close what it built, until nothing is left that a job can do.
@@ -126,8 +128,7 @@ by hand. Dispatch it the moment the other change lands.
 Take the one list in the order `next` gives it: earliest release first, then
 most urgent, then audits, plans and investigations, then tickets, then the item
 that unblocks the most, then the oldest. A later
-release never goes ahead of a current-release ticket. To hold the fleet to the current release
-even when it has nothing ready, add `--current-release` to each `next`. To work one area whole, add `--area NAME` to each `next`. `dispatch` takes each item's role from its row
+release never goes ahead of a current-release ticket. To work one area whole, add `--area NAME` to each `next`. `dispatch` takes each item's role from its row
 in `next`, so name none:
 
     docket dispatch A3

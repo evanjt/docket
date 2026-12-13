@@ -10,6 +10,8 @@ belongs to: the owner, where a real number comes from, and what only the owner
 can do. This skill names the facts and carries none of them, so one copy
 serves every project.
 
+`next` gives the current release only; when it is empty, say so and stop. It reaches a later release only when the owner names one (`--release NAME` or `--any-release`). A release ships on the owner's word or its pushed tag (`docket releases ship NAME`, from an owner session), and its open items move to the next release. Never file a release gate: never file a release ticket, a release-candidate checklist or a runtime proof as something a release waits on. A runtime check an agent cannot run is an observation in the close note.
+
 A plan is the one grouping: an `A` item stating a goal, with every ticket that
 delivers it under it as its parent. When its last ticket closes, its audit
 falls due on its own, once. This skill writes plans and tickets; it
@@ -47,6 +49,8 @@ Before filing, `docket search` the goal's words: a plan or ticket that already
 covers part of it is linked, not written again.
 
 ## Its tickets
+
+When `docket skills` shows the `deploy` fact, the plan's last ticket is `Deploy: <the plan's goal>`, with the fact's steps as its Fix, filed last and waiting on every other ticket of the plan. A plan with nothing to deploy says so in its body, and files no deploy ticket. Without the fact, a plan ends without one.
 
 One ticket per change that lands on its own, each in the shape the work skill
 reads:

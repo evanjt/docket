@@ -185,7 +185,18 @@ async fn test_next_orders_by_priority_then_age_alone() {
 
 #[tokio::test]
 async fn test_next_orders_by_release_then_priority() {
-    assert_eq!(ids("/next?project=o/r").await, ["T3", "T2", "T1", "T4"]);
+    assert_eq!(
+        ids("/next?project=o/r&any_release=true").await,
+        ["T3", "T2", "T1", "T4"]
+    );
+}
+
+#[tokio::test]
+async fn test_next_holds_to_the_current_release_unless_any_is_asked() {
+    let current = ids("/next?project=o/r").await;
+    let all = ids("/next?project=o/r&any_release=true").await;
+    assert!(current.len() < all.len(), "{current:?} against {all:?}");
+    assert_eq!(all[..current.len()], current[..]);
 }
 
 #[tokio::test]

@@ -62,6 +62,8 @@ out and the one fact that would settle it. Then the ticket waits and you stop:
     docket new Q "the decision, in one line" --body -
     docket wait {id} --on Q<n>
 
+`next` gives the current release only; when it is empty, say so and stop. It reaches a later release only when the owner names one (`--release NAME` or `--any-release`). A release ships on the owner's word or its pushed tag (`docket releases ship NAME`, from an owner session), and its open items move to the next release. Never file a release gate: never file a release ticket, a release-candidate checklist or a runtime proof as something a release waits on. A runtime check an agent cannot run is an observation in the close note.
+
 Every item you file takes `--release` as the docket block says (`docket skills releases` lists them) and names its area with `--area NAME`, or files under its plan with `--parent PLAN`, which gives it the plan's area; `docket` refuses `new` and `add` here without the release and without one of the two. The body's last line says which and why: `**Release.** current: it loses the draft on resume.` A ticket filed under a plan takes the plan's release, or an earlier one when it is critical or high. Work that belongs later is linked related, not opened.
 
 Something found on the way that is not this ticket is filed only when it is critical or high, or the

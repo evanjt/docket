@@ -10,6 +10,8 @@ belongs to: the owner, where a real number comes from, and what only the owner
 can do. This skill names the facts and carries none of them, so one copy
 serves every project.
 
+`next` gives the current release only; when it is empty, say so and stop. It reaches a later release only when the owner names one (`--release NAME` or `--any-release`). A release ships on the owner's word or its pushed tag (`docket releases ship NAME`, from an owner session), and its open items move to the next release. Never file a release gate: never file a release ticket, a release-candidate checklist or a runtime proof as something a release waits on. A runtime check an agent cannot run is an observation in the close note.
+
 A plan's audit falls due on its own, once, when everything under it is closed.
 One round: what the audit finds missing becomes tickets the plan spawned, and
 the plan closes, so a closed plan never has open children. The tickets are worked like any other, and the plan

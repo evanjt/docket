@@ -9,6 +9,8 @@ Every tool call resends this whole conversation, so keep what you read and
 print small. Run `docket skills` first: it prints the project's facts. Read a
 long file by section (`rg -n '^#{1,3} ' FILE`, then `sed -n 'A,Bp' FILE`).
 
+`next` gives the current release only; when it is empty, say so and stop. It reaches a later release only when the owner names one (`--release NAME` or `--any-release`). A release ships on the owner's word or its pushed tag (`docket releases ship NAME`, from an owner session), and its open items move to the next release. Never file a release gate: never file a release ticket, a release-candidate checklist or a runtime proof as something a release waits on. A runtime check an agent cannot run is an observation in the close note.
+
 A plan is an `A` item stating a goal; every ticket that delivers it is under it
 as its parent. Its audit falls due on its own when its last ticket closes.
 This skill files plans and tickets and never builds them.
@@ -33,6 +35,8 @@ later. An item naming none takes its plan's repositories when it has a parent, e
 fact; an item filed with no parent names its own.
 
 ## Its tickets
+
+When `docket skills` shows the `deploy` fact, the plan's last ticket is `Deploy: <the plan's goal>`, with the fact's steps as its Fix, filed last and waiting on every other ticket of the plan. A plan with nothing to deploy says so in its body, and files no deploy ticket. Without the fact, a plan ends without one.
 
 `docket new T "the change" --body -` per change that lands on its own (`B` for
 a defect), the body holding **Evidence** (`file:line` from the working tree),

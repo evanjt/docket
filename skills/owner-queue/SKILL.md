@@ -11,6 +11,8 @@ commands, the worktree traps, where a real number comes from, and what only the
 owner can do. `docket skills owner` prints one. This skill names them and never
 carries them, so one copy serves every project.
 
+`next` gives the current release only; when it is empty, say so and stop. It reaches a later release only when the owner names one (`--release NAME` or `--any-release`). A release ships on the owner's word or its pushed tag (`docket releases ship NAME`, from an owner session), and its open items move to the next release. Never file a release gate: never file a release ticket, a release-candidate checklist or a runtime proof as something a release waits on. A runtime check an agent cannot run is an observation in the close note.
+
 The `yours` column on the `docket` screen is every open item on the owner's
 turn: the open questions, and the items an agent handed over with `docket ask`
 because they need the owner's hands, device, accounts or taste. What only the
@@ -42,7 +44,7 @@ the waiters). Then work in this order:
 2. **Inside a release, whatever unblocks the most.** An asked item holding six
    blocked bugs beats a question holding none. Count the waiters, and the
    waiters' waiters.
-3. **Ship blockers**, then keys in the project's order.
+3. Keys in the project's order.
 4. **The same setup together.** Every item needing one device in one sitting,
    every push from the owner's machine in one sitting. A group is taken whole
    once it is started, but it never pulls a later release's item ahead of a

@@ -41,6 +41,7 @@ fn opt_id(text: Option<&String>) -> Result<Option<String>> {
 /// # Errors
 /// The project cannot be resolved, or the server refuses.
 pub fn next(ctx: &mut Ctx, q: &Queue) -> Result<i32> {
+    crate::cmd::published::settle_tags(ctx);
     let answer = ctx.read(
         "/next",
         &[
@@ -55,10 +56,7 @@ pub fn next(ctx: &mut Ctx, q: &Queue) -> Result<i32> {
             ("under", opt_id(q.under.as_ref())?),
             ("role", (!q.role.is_empty()).then(|| q.role.join(","))),
             ("priority", q.priority.clone()),
-            (
-                "current_release",
-                q.current_release.then(|| "true".to_string()),
-            ),
+            ("any_release", q.any_release.then(|| "true".to_string())),
         ],
     )?;
     let rows = if ctx.json {
@@ -96,7 +94,17 @@ pub fn next(ctx: &mut Ctx, q: &Queue) -> Result<i32> {
     {
         println!("{line}\n");
     }
-    print_rows(ctx, &rows, "Nothing for an agent right now.");
+    let later = answer["later"].as_u64().unwrap_or(0);
+    let empty = match answer["current"].as_str() {
+        Some(release) if later > 0 && !ctx.json => format!(
+            "Nothing for an agent in {release}. Later releases hold {later} ready: docket next --any-release"
+        ),
+        _ if later > 0 && !ctx.json => format!(
+            "Nothing for an agent now. Later releases hold {later} ready: docket next --any-release"
+        ),
+        _ => "Nothing for an agent right now.".to_string(),
+    };
+    print_rows(ctx, &rows, &empty);
     Ok(0)
 }
 
@@ -104,6 +112,7 @@ pub fn next(ctx: &mut Ctx, q: &Queue) -> Result<i32> {
 /// As `next`.
 pub fn todo(ctx: &mut Ctx, q: &OwnerQueue) -> Result<i32> {
     crate::cmd::published::settle_push(ctx);
+    crate::cmd::published::settle_tags(ctx);
     let pairs = [
         ("n", q.n.map(|n| n.to_string())),
         ("key", q.key.clone()),

@@ -9,6 +9,8 @@ Every tool call resends this whole conversation, so keep what you read and
 print small. Run `docket skills` first: it prints the project's facts. Read a
 long file by section (`rg -n '^#{1,3} ' FILE`, then `sed -n 'A,Bp' FILE`).
 
+`next` gives the current release only; when it is empty, say so and stop. It reaches a later release only when the owner names one (`--release NAME` or `--any-release`). A release ships on the owner's word or its pushed tag (`docket releases ship NAME`, from an owner session), and its open items move to the next release. Never file a release gate: never file a release ticket, a release-candidate checklist or a runtime proof as something a release waits on. A runtime check an agent cannot run is an observation in the close note.
+
 A plan's audit falls due once, when everything under it is closed. One round:
 gaps become tickets the plan spawned and the plan closes. Never build or
 fix, not even a one-line gap.

@@ -86,8 +86,12 @@ pub struct Queue {
     /// only this priority and anything more urgent
     #[arg(long, value_parser = one_of(PRIORITIES))]
     pub priority: Option<String>,
-    /// only the current release, the first not shipped; later releases and the backlog are left out
+    /// offer later releases and the backlog too; by default only the current release is offered
+    /// unless --release or an item id is named
     #[arg(long)]
+    pub any_release: bool,
+    /// no effect: the queue holds to the current release by default
+    #[arg(long, hide = true)]
     pub current_release: bool,
 }
 
@@ -481,7 +485,7 @@ pub enum Cmd {
         /// move: where its open items go, current, a release, or "" for the backlog
         #[arg(long, value_name = "RELEASE")]
         to: Option<String>,
-        /// ship: move what is still open there first; without it ship refuses while any is open
+        /// ship: where what is still open goes; without it, the next release not shipped, or the backlog for the last
         #[arg(long = "move-open-to", value_name = "RELEASE")]
         move_open_to: Option<String>,
         /// move, ship and merge: move too what the move would leave out of order, dependants and plans later, dependencies and children earlier

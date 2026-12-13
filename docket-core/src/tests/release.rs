@@ -84,12 +84,15 @@ fn test_current_is_the_first_release_not_shipped_and_an_unknown_name_is_refused(
 }
 
 #[test]
-fn test_a_release_ships_only_when_nothing_in_it_is_open() {
-    assert_eq!(ship_refusal("1.0.0", &[]), None);
-    assert_eq!(
-        ship_refusal("1.0.0", &["T1".to_string()]).unwrap(),
-        "1.0.0 still holds 1 open: T1. Close them, or pass --move-open-to a later release."
-    );
+fn test_a_ship_moves_what_is_open_to_the_next_release_not_shipped_and_the_last_to_the_backlog() {
+    let all = [
+        release("1.0.0", 0, true),
+        release("1.1.0", 1, false),
+        release("1.2.0", 2, false),
+    ];
+    assert_eq!(ship_destination(&all, "1.1.0"), Some("1.2.0".to_string()));
+    assert_eq!(ship_destination(&all, "1.0.0"), Some("1.1.0".to_string()));
+    assert_eq!(ship_destination(&all, "1.2.0"), None);
 }
 
 #[test]
@@ -156,4 +159,25 @@ fn test_a_release_is_removed_only_when_nothing_is_in_it() {
                 .to_string()
         )
     );
+}
+
+#[test]
+fn test_a_tag_of_a_release_s_name_or_v_and_its_name_ships_it() {
+    let all = vec![release("0.2.2", 0, false), release("0.3.0", 1, false)];
+    assert_eq!(tagged(&all, &["0.2.2".to_string()]), vec!["0.2.2"]);
+    assert_eq!(tagged(&all, &["v0.2.2".to_string()]), vec!["0.2.2"]);
+    for other in ["0.2.2-rc1", "checkpoint-0.2.2", "0.3"] {
+        assert!(tagged(&all, &[other.to_string()]).is_empty(), "{other}");
+    }
+}
+
+#[test]
+fn test_two_tagged_releases_keep_ship_order_and_a_shipped_one_is_left() {
+    let all = vec![
+        release("0.1.0", 0, true),
+        release("0.2.2", 1, false),
+        release("0.3.0", 2, false),
+    ];
+    let tags: Vec<String> = ["v0.3.0", "0.1.0", "0.2.2"].map(String::from).to_vec();
+    assert_eq!(tagged(&all, &tags), vec!["0.2.2", "0.3.0"]);
 }

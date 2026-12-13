@@ -406,6 +406,8 @@ fn test_no_text_orders_the_queue_by_priority_alone() {
 const RELEASE_NOUN: &[&str] = &[
     "--release",
     "skills releases",
+    "releases ship",
+    "--any-release",
     "the releases",
     "releases fact",
     "releases in order",
@@ -607,4 +609,57 @@ fn test_work_plan_and_build_extend_the_covering_test_file_first() {
     let build = flat(crate::job::BRIEFS[0].1);
     assert!(build.contains("which test file it extended or added"));
     assert!(!build.contains("whole suite"));
+}
+
+fn every_text_with_the_job_briefs() -> Vec<(String, &'static str)> {
+    let mut all = texts();
+    for (name, text) in crate::job::BRIEFS {
+        all.push((format!("job/{name}.md"), text));
+    }
+    all
+}
+
+/// Scenario: a session reads `next` as the whole queue and files a release gate.
+/// Expected behaviour: every text naming `next` says it gives the current release only, none
+/// offers `--current-release`, every filing text says how a release ships and files no release
+/// gate, and the owner queue names no ship blockers.
+#[test]
+fn test_next_is_the_current_release_and_a_release_ships_on_the_owners_word_or_its_tag() {
+    for (name, text) in every_text_with_the_job_briefs() {
+        assert!(!text.contains("--current-release"), "{name}");
+        assert!(!text.contains("Ship blockers"), "{name}");
+        let names_next = text.contains("docket next 10")
+            || text.contains("docket next 40")
+            || text.contains("docket next --");
+        if names_next {
+            assert!(text.contains("`next` gives the current release only"), "{name}");
+        }
+        if names_next || text.contains("--release") {
+            assert!(
+                text.contains("A release ships on the owner's word or its pushed tag"),
+                "{name}"
+            );
+            assert!(text.contains("never file a release ticket"), "{name}");
+        }
+    }
+}
+
+/// Scenario: a plan lands and nothing puts its change into use.
+/// Expected behaviour: both plan variants and the plan brief make the deploy fact's steps the
+/// plan's last ticket, waiting on every other ticket, and say a plan with nothing to deploy states so.
+#[test]
+fn test_the_plan_texts_end_a_plan_with_the_deploy_fact_ticket() {
+    let plan = SKILLS.iter().find(|s| s.name == "plan").unwrap();
+    let brief = crate::job::BRIEFS.iter().find(|(n, _)| *n == "plan").unwrap().1;
+    for (name, text) in [
+        ("plan/SKILL.md", plan.claude),
+        ("plan/SKILL.codex.md", plan.codex),
+        ("job/plan.md", brief),
+    ] {
+        let text = flat(text);
+        assert!(text.contains("`Deploy: <the plan's goal>`"), "{name}");
+        assert!(text.contains("the `deploy` fact"), "{name}");
+        assert!(text.contains("waiting on every other ticket of the plan"), "{name}");
+        assert!(text.contains("nothing to deploy says so in its body"), "{name}");
+    }
 }

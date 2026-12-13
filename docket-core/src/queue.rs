@@ -109,10 +109,18 @@ pub fn release_rank(releases: &[String], release: Option<&str>) -> Option<usize>
     }
 }
 
-/// Whether an item is in the current release, the first not shipped.
+/// Whether an item is in the current release, the first not shipped. A project with no release
+/// open reads its backlog as current.
 #[must_use]
 pub fn in_current(releases: &[String], release: Option<&str>) -> bool {
-    release.is_some() && release_rank(releases, release) == Some(0)
+    release_rank(releases, release) == Some(0)
+}
+
+/// Whether a queue holds to the current release: it does unless every release is asked for, one is
+/// named, or one item is named by its id.
+#[must_use]
+pub fn holds_to_current(any_release: bool, release: Option<&str>, rid: Option<i64>) -> bool {
+    !any_release && release.is_none() && rid.is_none()
 }
 
 /// The role an open item is taken by: the one owner of the rule, which the job's role follows. A

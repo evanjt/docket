@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { editRequest, filled, moveRequest, releaseActions, releaseRequest, verbs } from './verbs';
+import { WORDING, editRequest, filled, lodgeRequest, moveRequest, releaseActions, releaseRequest, shelveRequest, verbs, wording } from './verbs';
 import type { Offers } from './types';
 
 const offers = (over: Partial<Offers>): Offers => ({
@@ -81,5 +81,39 @@ describe('releaseActions', () => {
     expect(releaseActions({ open: 0, closed: 0 })).toEqual({ rm: true, ship: true });
     expect(releaseActions({ open: 0, closed: 3 })).toEqual({ rm: false, ship: true });
     expect(releaseActions({ open: 2, closed: 3 })).toEqual({ rm: false, ship: false });
+  });
+});
+
+/** Every verb `docket-core/src/offers.rs` can offer. */
+const SERVER_OFFERS = [
+  'answer', 'reply', 'start', 'lodge', 'explore', 'unshelve', 'shelve', 'resume', 'close', 'release', 'ask', 'wait', 'drop', 'reopen',
+];
+
+describe('wording', () => {
+  it('labels every verb the server offers', () => {
+    for (const v of SERVER_OFFERS) expect(WORDING[v as keyof typeof WORDING]?.label, v).toBeTruthy();
+    expect(verbs(offers({ verbs: SERVER_OFFERS.map((verb) => ({ verb, needs: [] })) })).map((o) => o.verb)).toEqual(SERVER_OFFERS);
+  });
+
+  it('calls dropping a proposal declining it', () => {
+    expect(wording('drop', true).label).toBe('Decline');
+    expect(wording('drop', false).label).toBe('Drop');
+    expect(wording('lodge', true).label).toBe('Lodge');
+  });
+});
+
+describe('lodgeRequest', () => {
+  const common = { project: 'o/p', branch: null };
+  it('names the release, and none when the current one is wanted', () => {
+    expect(lodgeRequest('A1', '1.1.0', common)).toEqual({ ...common, id: 'A1', release: '1.1.0' });
+    expect(lodgeRequest('A1', '', common)).toEqual({ ...common, id: 'A1', release: null });
+  });
+});
+
+describe('shelveRequest', () => {
+  const common = { project: 'o/p', branch: null };
+  it('carries the date or condition and an optional note', () => {
+    expect(shelveRequest('A1', ' after the freeze ', ' ', common)).toEqual({ ...common, id: 'A1', until: 'after the freeze', note: null });
+    expect(shelveRequest('A1', '2027-02-01', 'later', common)).toEqual({ ...common, id: 'A1', until: '2027-02-01', note: 'later' });
   });
 });

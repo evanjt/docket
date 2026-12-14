@@ -20,7 +20,7 @@ const SIDE: usize = 44;
 const GAP: usize = 2;
 /// The flow counts the sidebar always shows; the rest only when something carries them.
 const FLOW: &[&str] = &["ready", "in progress", "to land"];
-const ASIDE: &[&str] = &["job failed", "blocked", "waiting on owner", "parked"];
+const ASIDE: &[&str] = &["job failed", "blocked", "waiting on owner"];
 /// Rows each sidebar block shows before it says how many more.
 const ROWS: usize = 5;
 /// Rows of NEXT, and of MOVES until `m` shows them all.
@@ -174,6 +174,19 @@ fn progress_section(d: &mut Doc, data: &ProjectData, width: usize) {
         ),
         Style::default(),
     );
+    let p = data.proposals;
+    if p.held > 0 {
+        d.plain(
+            cut(
+                &format!(
+                    " Proposals: {} held ({} shelved, {} drifted)",
+                    p.held, p.shelved, p.drifted
+                ),
+                width,
+            ),
+            Style::default(),
+        );
+    }
 }
 
 /// RELEASES: each release not shipped, its closed of all, a hot spot to the queue for that release.

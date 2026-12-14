@@ -5,7 +5,7 @@ use std::path::Path;
 
 use docket_core::dump::{
     DumpPage, MACHINES_FILE, commit_subject, events_path, files, merge_logs, messages,
-    project_path, renames,
+    project_path, renames, squash_map_path,
 };
 
 use crate::client::Source;
@@ -111,6 +111,7 @@ fn paths(repo: &Path, page: &DumpPage, gone: &[String]) -> Vec<String> {
     let of = |slug: &str| {
         [
             project_path(slug),
+            squash_map_path(slug),
             events_path(slug),
             format!("{slug}/items"),
         ]
@@ -122,8 +123,17 @@ fn paths(repo: &Path, page: &DumpPage, gone: &[String]) -> Vec<String> {
             .flat_map(of)
             .filter(|rel| repo.join(rel).exists()),
     );
-    out.extend(gone.iter().flat_map(|slug| of(slug)));
+    out.extend(
+        gone.iter()
+            .flat_map(|slug| of(slug))
+            .filter(|rel| is_tracked(repo, rel)),
+    );
     out
+}
+
+/// Whether git tracks the path or something under it: a file never written has nothing to stage.
+fn is_tracked(repo: &Path, rel: &str) -> bool {
+    git::git(repo, &["ls-files", "--", rel]).is_ok_and(|out| !out.trim().is_empty())
 }
 
 #[cfg(test)]

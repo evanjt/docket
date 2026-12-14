@@ -761,6 +761,29 @@ fn test_a_dispatch_to_a_machine_without_the_runner_is_refused_before_any_claim()
 }
 
 #[test]
+fn test_a_ticket_a_proposal_holds_is_refused_a_dispatch_before_any_push() {
+    let seed: &'static str = Box::leak(
+        format!(
+            "{SEED}INSERT INTO proposals (rid, proposed_at) VALUES (4, '2026-01-01T00:00:00Z');\n\
+             UPDATE items SET parent_rid = 4 WHERE rid = 5;\n"
+        )
+        .into_boxed_str(),
+    );
+    let w = World::build_over(false, seed);
+    let out = w.lead(&["dispatch", "T4", "--role", "build", "--on", "beta"]);
+    assert!(!out.status.success());
+    assert!(
+        text(&out)
+            .contains("T4 is held by proposal A1, which the owner has not lodged: docket lodge A1"),
+        "{}",
+        text(&out)
+    );
+    assert!(w.show("T4")["claim_branch"].is_null());
+    let beta = w.home("beta").join("src/p");
+    assert_eq!(sh(&beta, "git branch --list 'lead/*'"), "");
+}
+
+#[test]
 fn test_a_plan_with_nothing_under_it_is_dispatched_as_a_plan() {
     let w = World::new();
     let out = w.lead(&["dispatch", "A1", "--on", "beta"]);

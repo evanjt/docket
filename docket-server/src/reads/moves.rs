@@ -157,6 +157,9 @@ async fn named(
     rids.sort_unstable();
     rids.dedup();
     let holding = held(db, &rids).await.map_err(|e| internal(&e))?;
+    let holds = crate::store::holds(db, &rids)
+        .await
+        .map_err(|e| internal(&e))?;
     let waiting = waits_where(
         db,
         &format!("d.rid IN ({})", marks(rids.len())),
@@ -171,6 +174,7 @@ async fn named(
             let word = word_of(
                 &e.state,
                 holding.get(&e.rid),
+                holds.get(&e.rid).copied(),
                 waiting.contains_key(&e.rid),
                 kind_of_type(&e.item_type),
                 members.get(&e.rid).copied().unwrap_or_default(),

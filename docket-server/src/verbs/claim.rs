@@ -24,6 +24,7 @@ use crate::verbs::graph::{
     Order, hold_waiters, live_overlaps, open_under, refuse_reopen_cycle, refuse_successor,
     release_list, release_waiters, wait_of,
 };
+use crate::verbs::proposals;
 use crate::verbs::releases::{name_of, release_id};
 use crate::verbs::view::{brief, item_view};
 use crate::verbs::{Call, Committed, Failure, ROLES, RUNNERS, choice, given};
@@ -69,7 +70,8 @@ pub async fn start(
         )));
     }
     let wait = wait_of(&call.tx.conn, r.rid).await?;
-    rules::start(&r, &call.ctx, wait.as_ref())?;
+    let held_by = proposals::held_by(&call.tx.conn, &call.slug, r.rid).await?;
+    rules::start(&r, &call.ctx, wait.as_ref(), held_by.as_deref())?;
     let kind = r.item_type.kind();
     if kind == Kind::Audit && r.claim().is_none() {
         let open: Vec<String> = open_under(&call.tx.conn, &call.slug, r.rid)
@@ -378,7 +380,28 @@ pub async fn drop(
     if let Some(s) = &sup {
         refuse_successor(&call.tx, &call.project, &r, s, call.ctx.force).await?;
     }
+    let tree = proposals::tree_to_drop(&call.tx.conn, &call.slug, &r).await?;
+    let with = proposals::dropped_with(&r.id, why.as_deref().unwrap_or_default());
+    let mut released = Vec::new();
+    for i in &tree {
+        let cols = rules::drop(i, &call.ctx, Some(&with), None)?;
+        call.tx.update(i.rid, &cols).await?;
+        call.tx
+            .event(
+                &call.slug,
+                Some(i.rid),
+                "dropped",
+                Some(&with),
+                Some(call.branch()),
+                None,
+            )
+            .await?;
+        let row = call.tx.fresh(i.rid).await?;
+        released.extend(release_waiters(&mut call.tx, &call.project, i, &row, "dropped").await?);
+    }
     call.tx.update(r.rid, &cols).await?;
+    let data = (!tree.is_empty())
+        .then(|| json!({ "dropped": tree.iter().map(|i| i.id.as_str()).collect::<Vec<_>>() }));
     call.tx
         .event(
             &call.slug,
@@ -386,11 +409,11 @@ pub async fn drop(
             "dropped",
             why.as_deref(),
             Some(call.branch()),
-            None,
+            data.as_ref(),
         )
         .await?;
     let row = call.tx.fresh(r.rid).await?;
-    let released = release_waiters(&mut call.tx, &call.project, &r, &row, "dropped").await?;
+    released.extend(release_waiters(&mut call.tx, &call.project, &r, &row, "dropped").await?);
     let done = call.commit().await?;
     let out = Dropped {
         item: item_view(&done.db, &row).await?,
@@ -428,6 +451,30 @@ async fn reopen_release<C: ConnectionTrait>(
         )));
     }
     Ok(r.release_id)
+}
+
+/// The tree a proposal's drop took with it, reopened with the proposal; a plan that is no
+/// proposal reopens alone.
+async fn reopen_tree(call: &mut Call, r: &Item, why: &str) -> Result<(), Failure> {
+    let note = format!("{why} (reopened with {})", r.id);
+    for i in proposals::tree_to_reopen(&call.tx.conn, &call.slug, r).await? {
+        let cols = rules::reopen(&i, Some(&note))?;
+        call.tx.update(i.rid, &cols).await?;
+        let standing = refuse_reopen_cycle(&call.tx.conn, &call.project, &i).await?;
+        call.tx
+            .event(
+                &call.slug,
+                Some(i.rid),
+                "reopened",
+                Some(&note),
+                Some(call.branch()),
+                None,
+            )
+            .await?;
+        let back = call.tx.fresh(i.rid).await?;
+        hold_waiters(&mut call.tx, &call.project, &standing, &i, &back).await?;
+    }
+    Ok(())
 }
 
 /// A done or dropped item back to open, with a reason.
@@ -528,6 +575,7 @@ pub async fn reopen(
         .await?;
     let row = call.tx.fresh(r.rid).await?;
     hold_waiters(&mut call.tx, &call.project, &standing, &r, &row).await?;
+    reopen_tree(&mut call, &r, &req.why).await?;
     let done = call.commit().await?;
     let item = item_view(&done.db, &row).await?;
     Ok(Json(Moved { item }))

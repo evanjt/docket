@@ -23,7 +23,7 @@ pub fn doc(board: Option<&Board>, d: &Detail, width: usize, now: i64) -> Doc {
     let mut out = Doc::default();
     let r = &d.shown.row;
     head(&mut out, board, r, width);
-    facts(&mut out, board, r, now, width);
+    facts(&mut out, board, (r, d.shown.proposal.as_ref()), now, width);
     if let Some(g) = d.shown.progress.as_ref() {
         out.plain(
             format!(
@@ -75,7 +75,13 @@ fn head(out: &mut Doc, board: Option<&Board>, r: &Row, width: usize) {
 }
 
 /// Who holds it, what it waits on, what the owner was asked, its decision or resolution, its dates.
-fn facts(out: &mut Doc, board: Option<&Board>, r: &Row, now: i64, width: usize) {
+fn facts(
+    out: &mut Doc,
+    board: Option<&Board>,
+    (r, proposal): (&Row, Option<&serde_json::Value>),
+    now: i64,
+    width: usize,
+) {
     let ago =
         |at: &str| epoch(at).map_or_else(String::new, |t| format!(" ({} ago)", duration(now - t)));
     let mut lines = Vec::new();
@@ -86,6 +92,17 @@ fn facts(out: &mut Doc, board: Option<&Board>, r: &Row, now: i64, width: usize) 
             "held by {b} on {host} since {since}{}",
             ago(&since)
         ));
+    }
+    if let Some(hold) = board.and_then(|b| b.get(&r.id)).and_then(|i| i.held_by) {
+        let by = board.and_then(|b| b.by_rid(hold.proposal));
+        if let Some(p) = by.filter(|p| p.id != r.id) {
+            let shelved = if hold.shelved { " (shelved)" } else { "" };
+            lines.push(format!("held by {}, a proposal{shelved}", p.id));
+        }
+    }
+    if let Some(p) = proposal {
+        lines.push(format!("stage {}", p["stage"].as_str().unwrap_or("")));
+        lines.push(super::proposals::drift(&p["anchor"]));
     }
     match (r.wait_on.as_deref(), r.wait_ref.as_deref()) {
         (Some("condition"), Some(on)) => lines.push(format!("waits on {on}, a task for the owner")),

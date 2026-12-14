@@ -80,3 +80,9 @@ nothing settles goes to the owner as a question with every option, its
 ticket that turns on it gets `docket wait T14 --on Q<n>`.
 
 Say `stop` when done. No summary.
+
+## Held items
+
+An item under a proposal is held until the owner lodges it: never start it, dispatch it or file around it. `docket proposals` lists them.
+
+An explored investigation under a proposal files its tickets under the proposal, where they stay held, appends its measured result to the proposal's **Investigations** section, and closes as usual.

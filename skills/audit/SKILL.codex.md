@@ -46,3 +46,6 @@ machine: a comment states the rule itself, and tests use invented names.
 `docket private check --staged` finds what slipped in, and the hooks
 `docket private hook` installs run it on every commit and push.
 
+## Held items
+
+An item under a proposal is held until the owner lodges it: never start it, dispatch it or file around it. `docket proposals` lists them.

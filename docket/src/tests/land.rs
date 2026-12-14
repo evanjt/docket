@@ -844,7 +844,7 @@ fn test_a_failing_canary_with_no_open_item_files_one_and_a_pass_drops_what_is_op
     );
     assert_eq!(canary_step(&none, None), CanaryStep::Pass);
     let mut record = CanaryRecord::default();
-    assert!(record_pass(&mut record, "bbb").is_empty());
+    assert_eq!(record_pass(&mut record, "bbb"), Vec::new());
     assert_eq!(record.passed.as_deref(), Some("bbb"));
     let open = CanaryRecord {
         passed: Some("aaa".into()),

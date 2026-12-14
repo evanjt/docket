@@ -1,5 +1,6 @@
 //! `docket`: the work register's command line, a client of the docket server.
 
+mod anchors;
 mod args;
 mod cmd;
 mod ctx;

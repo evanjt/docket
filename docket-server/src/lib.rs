@@ -12,6 +12,7 @@ mod private;
 mod publications;
 pub mod reads;
 pub mod show;
+mod squashed;
 mod store;
 mod verbs;
 
@@ -158,6 +159,7 @@ fn routes(db: &DatabaseConnection, keys: Keys, stopping: watch::Receiver<bool>) 
         .merge(canary::router())
         .merge(private::router())
         .merge(publications::router())
+        .merge(squashed::router())
         .nest("/do", verbs::router())
         .with_state(db.clone())
         .merge(changes::router(db, stopping))

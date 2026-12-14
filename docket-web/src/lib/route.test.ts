@@ -18,6 +18,11 @@ describe('resolve', () => {
     expect(resolve('/ui/gizmo/plans', SLUGS)).toEqual({ page: 'project', slug: 'gizmo', tab: 'plans' });
   });
 
+  it('reads the proposals tab', () => {
+    expect(resolve('/ui/acme/widgets/proposals', SLUGS)).toEqual({ page: 'project', slug: 'acme/widgets', tab: 'proposals' });
+    expect(href('gizmo', 'proposals', { stage: 'drafted' })).toBe('/ui/gizmo/proposals?stage=drafted');
+  });
+
   it('falls back to a shorter slug when the rest is a tab', () => {
     expect(resolve('/ui/acme/yours', SLUGS)).toEqual({ page: 'project', slug: 'acme', tab: 'yours' });
   });

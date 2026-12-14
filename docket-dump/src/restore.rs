@@ -13,6 +13,7 @@ use serde_json::{Value as Json, json};
 use docket_core::area::Area;
 use docket_core::dump::{
     ItemDump, MACHINES_FILE, events_path, item_from, item_path, parse_item, project_path,
+    squash_map_path,
 };
 use docket_core::label::Label;
 use docket_core::machine::Machine;
@@ -146,7 +147,41 @@ async fn restore_project(
     }
     counts.items += parsed.len();
     counts.events += restore_events(tx, repo, slug).await?;
-    restore_publications(tx, slug, &doc).await
+    restore_publications(tx, slug, &doc).await?;
+    restore_squash_map(tx, repo, slug).await
+}
+
+/// A project's squash map, each row naming the publication whose commit it names, once the
+/// publications are in. A checkout without the file has no rows.
+async fn restore_squash_map(
+    tx: &DatabaseTransaction,
+    repo: &Path,
+    slug: &str,
+) -> Result<(), String> {
+    let path = squash_map_path(slug);
+    let Some(text) = tree::read(repo, &path) else {
+        return Ok(());
+    };
+    let rows = docket_core::squashed::parse_rows(&text).map_err(|e| format!("{path}: {e}"))?;
+    for r in rows {
+        exec(
+            tx,
+            "INSERT INTO squash_map (project, repo, old_sha, new_sha, publication_id, at, behind) \
+             VALUES (?, ?, ?, ?, (SELECT id FROM publications WHERE project=? AND published_sha=?), ?, ?)",
+            vec![
+                slug.into(),
+                r.repo.into(),
+                r.old.into(),
+                r.new.into(),
+                slug.into(),
+                r.published.into(),
+                r.at.into(),
+                r.behind.into(),
+            ],
+        )
+        .await?;
+    }
+    Ok(())
 }
 
 /// A project's publications, oldest first so the newest keeps the highest id, each covering the plans
@@ -360,7 +395,7 @@ async fn target(
 }
 
 /// The second pass: the dependencies, the replacement, the parent, the labels, the item links, the
-/// assignment rows and the search row.
+/// proposal, exploration and anchor rows, the assignment rows and the search row.
 async fn restore_refs(tx: &DatabaseTransaction, rid: i64, i: &ItemDump) -> Result<(), String> {
     let superseded = match i.superseded_by.as_deref() {
         Some(r) => Some(target(tx, i, r, "is superseded by").await?),
@@ -412,6 +447,7 @@ async fn restore_refs(tx: &DatabaseTransaction, rid: i64, i: &ItemDump) -> Resul
             .await?;
         }
     }
+    restore_held(tx, rid, i).await?;
     for a in i.assignments.iter().flatten() {
         docket_migration::assignments::insert(tx, rid, a)
             .await
@@ -420,8 +456,78 @@ async fn restore_refs(tx: &DatabaseTransaction, rid: i64, i: &ItemDump) -> Resul
     index(tx, rid, i).await
 }
 
+/// The proposal, exploration and anchor rows of an item.
+async fn restore_held(tx: &DatabaseTransaction, rid: i64, i: &ItemDump) -> Result<(), String> {
+    if let Some(p) = &i.proposal {
+        exec(
+            tx,
+            "INSERT INTO proposals (rid, proposed_at, source, shelved_until, shelved_note, lodged_at) \
+             VALUES (?, ?, ?, ?, ?, ?)",
+            vec![
+                rid.into(),
+                p.proposed_at.clone().into(),
+                p.source.clone().into(),
+                p.shelved_until.clone().into(),
+                p.shelved_note.clone().into(),
+                p.lodged_at.clone().into(),
+            ],
+        )
+        .await?;
+    }
+    if let Some(e) = &i.explored {
+        exec(
+            tx,
+            "INSERT INTO explorations (rid, at, host) VALUES (?, ?, ?)",
+            vec![rid.into(), e.at.clone().into(), e.host.clone().into()],
+        )
+        .await?;
+    }
+    for a in i.anchors.iter().flatten() {
+        let json = |v: serde_json::Value| sea_orm::Value::Json(Some(Box::new(v)));
+        let cites = serde_json::to_value(&a.cites).map_err(|e| e.to_string())?;
+        let drift = a
+            .drift
+            .as_ref()
+            .map(serde_json::to_value)
+            .transpose()
+            .map_err(|e| e.to_string())?;
+        exec(
+            tx,
+            "INSERT INTO anchors (rid, repo, sha, at, cites, checked_at, checked_head, drift) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            vec![
+                rid.into(),
+                a.repo.clone().into(),
+                a.sha.clone().into(),
+                a.at.clone().into(),
+                json(cites),
+                a.checked_at.clone().into(),
+                a.checked_head.clone().into(),
+                drift.map_or(sea_orm::Value::Json(None), json),
+            ],
+        )
+        .await?;
+    }
+    Ok(())
+}
+
 /// The citation links and the search row, as a write builds them.
 async fn index(tx: &DatabaseTransaction, rid: i64, i: &ItemDump) -> Result<(), String> {
+    for (id, n) in docket_core::text::principle_cites(&i.body) {
+        exec(
+            tx,
+            "INSERT INTO links (rid, kind, to_rid, to_line) \
+             SELECT ?, 'cites_principle', t.rid, ? FROM items t WHERE t.project=? AND t.id=? \
+             ON CONFLICT DO NOTHING",
+            vec![
+                rid.into(),
+                i64::try_from(n).unwrap_or(0).into(),
+                i.project.clone().into(),
+                id.into(),
+            ],
+        )
+        .await?;
+    }
     let cites = citations(&i.body);
     for c in &cites {
         exec(

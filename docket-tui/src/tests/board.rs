@@ -100,3 +100,12 @@ fn test_plan_rows_list_each_area_with_its_open_count_and_no_concepts() {
     assert!(rows.iter().all(|r| r.area.is_none() || r.heading.is_some()));
     assert!(!rows.iter().any(|r| r.id == "CON1"));
 }
+
+#[test]
+fn test_plan_rows_leave_out_held_plans() {
+    let fixture = Fixture::default();
+    fixture.hold("A2");
+    let rows = crate::load::plan_rows(&fixture.board_now(), &std::collections::BTreeSet::default());
+    assert!(rows.iter().any(|r| r.id == "A1"));
+    assert!(rows.iter().all(|r| r.id != "A2"), "a held plan is no row");
+}

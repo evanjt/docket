@@ -120,6 +120,25 @@ pub struct Recent {
 }
 
 #[derive(Args, Debug, Clone)]
+pub struct ProposalsArgs {
+    /// only proposals in this area
+    #[arg(long)]
+    pub area: Option<String>,
+    /// only proposals at this stage: sketch, drafted, exploring, explored or shelved
+    #[arg(long)]
+    pub stage: Option<String>,
+    /// only proposals whose anchor reported drift
+    #[arg(long)]
+    pub drifted: bool,
+    /// the dropped proposals with the reason
+    #[arg(long, conflicts_with = "lodged")]
+    pub declined: bool,
+    /// the lodged proposals with their release and date
+    #[arg(long)]
+    pub lodged: bool,
+}
+
+#[derive(Args, Debug, Clone)]
 pub struct SearchArgs {
     #[arg(required = true)]
     pub words: Vec<String>,
@@ -204,6 +223,8 @@ pub enum Cmd {
     Research,
     /// decisions agents derived, with their basis: the owner's digest
     Derived { n: Option<i64> },
+    /// proposals by area and stage: the owner's digest of ideas not yet lodged
+    Proposals(ProposalsArgs),
     /// recently done, newest first
     Done(Recent),
     /// recently dropped, newest first
@@ -263,6 +284,9 @@ pub enum Cmd {
         /// the item that named it, recorded as its origin when it is filed
         #[arg(long, value_name = "ID")]
         origin: Option<String>,
+        /// record the commit its citations are read at, as an item under a proposal always is
+        #[arg(long)]
+        anchor: bool,
     },
     /// file a side finding as a low-priority ticket
     Add {
@@ -446,6 +470,47 @@ pub enum Cmd {
         #[arg(value_parser = one_of(PRIORITIES))]
         tier: String,
     },
+    /// file an idea as a proposal, held from every agent until the owner lodges it, or turn an
+    /// open plan into one
+    Propose {
+        /// the goal, or the id of an open plan nothing under which is claimed or closed
+        goal: String,
+        /// the area it is filed in
+        #[arg(long, value_name = "AREA")]
+        area: Option<String>,
+        /// a repository it changes, a path under the project root or @OWNER/NAME; once for each
+        #[arg(long, value_name = "PATH")]
+        repo: Vec<String>,
+        /// where the idea came from
+        #[arg(long, value_name = "TEXT")]
+        source: Option<String>,
+        /// FILE or - for stdin
+        #[arg(long, value_name = "FILE|-")]
+        body: Option<String>,
+    },
+    /// release a proposal's whole tree into a release, the owner's
+    Lodge {
+        id: String,
+        /// current or a release not shipped; default current
+        #[arg(long, value_name = "RELEASE")]
+        release: Option<String>,
+        /// lodge even while a citation under it changed or is gone since it was anchored
+        #[arg(long)]
+        drifted_ok: bool,
+    },
+    /// let a held investigation, or every one under a proposal, into the plan role's queue, the owner's
+    Explore { id: String },
+    /// take a proposal out of the review until a date or a condition, the owner's
+    Shelve {
+        id: String,
+        /// a date, or a condition such as "after 1.2.0 ships"
+        #[arg(long, value_name = "WHEN")]
+        until: String,
+        #[arg(long, value_name = "TEXT")]
+        note: Option<String>,
+    },
+    /// bring a shelved proposal back into the review, the owner's
+    Unshelve { id: String },
     /// fields, an appended note, or the whole body
     Edit {
         id: String,
@@ -469,6 +534,9 @@ pub enum Cmd {
         append: Option<String>,
         #[arg(long, value_name = "FILE|-")]
         body: Option<String>,
+        /// record the commit its citations are read at, alone or with the edit
+        #[arg(long)]
+        anchor: bool,
     },
     /// a project's releases: list them, add one, move one's open items, ship, rename, merge or remove one
     Releases {
@@ -606,6 +674,10 @@ pub enum Cmd {
         /// merge adjacent proposed commits until at most this many remain
         #[arg(long, value_name = "N")]
         cap: Option<usize>,
+        /// record where each commit of every squash kept under refs/docket/squashed/ went, for
+        /// squashes the server holds no map of: prints what it recorded and what it could not place
+        #[arg(long, conflicts_with_all = ["messages", "cap"])]
+        index: bool,
         /// the pre-push hook's check: refuse a push of this local ref, the work branch, that adds
         /// a commit no squash wrote
         #[arg(long, value_name = "REF", requires = "range", hide = true)]
@@ -613,6 +685,11 @@ pub enum Cmd {
         /// the commits the push adds, as a git range
         #[arg(long, value_name = "RANGE", allow_hyphen_values = true, hide = true)]
         range: Option<String>,
+    },
+    /// the commit each item's citations were read at, and what became of each citation since
+    Anchors {
+        #[command(subcommand)]
+        what: AnchorsCmd,
     },
     /// citations that no longer resolve
     Citations {
@@ -815,6 +892,25 @@ pub enum Cmd {
     Unbind { path: Option<String> },
 }
 
+/// `docket anchors`: the anchors of items checked against the checkouts here.
+#[derive(Subcommand, Debug)]
+pub enum AnchorsCmd {
+    /// each citation unchanged, shifted, relocated, changed or gone since the item was anchored
+    Check {
+        /// the items to check
+        ids: Vec<String>,
+        /// every open item with an anchor
+        #[arg(long, conflicts_with = "ids")]
+        all: bool,
+        /// rewrite shifted lines in the body and anchor again an item whose citations only moved
+        #[arg(long)]
+        fix: bool,
+        /// post what was found, which status and proposals show
+        #[arg(long)]
+        record: bool,
+    },
+}
+
 /// `docket dep`: an item's dependencies, added or removed.
 #[derive(Subcommand, Debug)]
 pub enum DepCmd {
@@ -991,6 +1087,7 @@ const GROUPS: &[(&str, &[&str])] = &[
             "questions",
             "research",
             "derived",
+            "proposals",
             "answer",
             "reply",
             "projects",
@@ -1004,6 +1101,11 @@ const GROUPS: &[(&str, &[&str])] = &[
             "releases",
             "areas",
             "labels",
+            "propose",
+            "lodge",
+            "explore",
+            "shelve",
+            "unshelve",
             "admin",
         ],
     ),
@@ -1031,6 +1133,7 @@ const GROUPS: &[(&str, &[&str])] = &[
             "rate",
             "priority",
             "edit",
+            "anchors",
             "label",
             "link",
             "parent",

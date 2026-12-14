@@ -106,6 +106,11 @@ pub trait Source: Sync {
     /// # Errors
     /// As `projects`.
     fn problems(&self, slug: &str) -> Result<Vec<Value>>;
+    /// The proposals digest: one row each with its area, stage, counts and anchor.
+    ///
+    /// # Errors
+    /// As `projects`.
+    fn proposals(&self, slug: &str) -> Result<Vec<Value>>;
     /// The plan counts, plans under way, plans due for audit and problems of a project.
     ///
     /// # Errors
@@ -203,6 +208,10 @@ impl Source for Http {
 
     fn problems(&self, slug: &str) -> Result<Vec<Value>> {
         self.0.check(slug).map_err(|e| e.to_string())
+    }
+
+    fn proposals(&self, slug: &str) -> Result<Vec<Value>> {
+        self.0.proposals(slug).map_err(|e| e.to_string())
     }
 
     fn summary(&self, slug: &str) -> Result<Summary> {

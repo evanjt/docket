@@ -20,6 +20,7 @@ pub enum Page {
     Plans(Plans),
     Settings(Settings),
     Cadence(Cadence),
+    Proposals(Proposals),
     Help(Help),
 }
 
@@ -35,6 +36,7 @@ impl Page {
             Page::Plans(_) => "plans".into(),
             Page::Settings(_) => "settings".into(),
             Page::Cadence(_) => "cadence".into(),
+            Page::Proposals(_) => "proposals".into(),
             Page::Help(_) => "help".into(),
         }
     }
@@ -70,6 +72,7 @@ impl Page {
             Page::Plans(p) => Some(&p.slug),
             Page::Settings(s) => Some(&s.slug),
             Page::Cadence(c) => Some(&c.slug),
+            Page::Proposals(p) => Some(&p.slug),
         }
     }
 }
@@ -114,6 +117,8 @@ pub struct ProjectData {
     pub yours: Vec<Row>,
     /// The open questions nobody has decided.
     pub questions: usize,
+    /// The proposals held, shelved and drifted.
+    pub proposals: docket_core::board::ProposalCount,
 }
 
 #[derive(Clone)]
@@ -306,6 +311,25 @@ pub struct Settings {
     pub cursor: Cursor,
     /// The fact whose last value the server refused, and its words.
     pub refused: Option<(String, String)>,
+}
+
+/// One project's proposals as `/proposals` digests them.
+#[derive(Clone)]
+pub struct Proposals {
+    pub slug: String,
+    pub rows: Vec<serde_json::Value>,
+    pub cursor: Cursor,
+}
+
+impl Proposals {
+    #[must_use]
+    pub fn new(slug: String) -> Self {
+        Self {
+            slug,
+            rows: Vec::new(),
+            cursor: Cursor::default(),
+        }
+    }
 }
 
 /// The series a cadence page draws and when and how they were read.

@@ -26,6 +26,8 @@
   --w-done: #9aa2b1;
   --w-dropped: #b3b8c2;
   --w-parked: #6b7486;
+  --w-proposed: #0f8b8d;
+  --w-shelved: #8f6fa8;
 
   --font: 'Public Sans Variable', system-ui, sans-serif;
   --mono: ui-monospace, 'SF Mono', 'Cascadia Mono', 'JetBrains Mono', Menlo, Consolas, monospace;
@@ -60,6 +62,8 @@
     --w-done: #6b7489;
     --w-dropped: #555e70;
     --w-parked: #8c95a8;
+  --w-proposed: #3fb0b2;
+  --w-shelved: #b194c6;
     color-scheme: dark;
   }
 }
@@ -89,6 +93,8 @@
   --w-done: #6b7489;
   --w-dropped: #555e70;
   --w-parked: #8c95a8;
+  --w-proposed: #3fb0b2;
+  --w-shelved: #b194c6;
   color-scheme: dark;
 }
 

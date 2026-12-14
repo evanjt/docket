@@ -43,6 +43,8 @@ mod m20261210_045000_links_path_lower;
 mod m20261210_045005_item_bodies;
 mod m20261210_050000_related_both_ways;
 mod m20261210_211810_canary_runs;
+mod m20261214_030333_proposals;
+mod m20261214_030959_squash_map_behind;
 pub mod parents;
 #[cfg(any(test, feature = "scratch"))]
 pub mod scratch;
@@ -146,6 +148,8 @@ impl MigratorTrait for Migrator {
             Box::new(m20261210_045005_item_bodies::Migration),
             Box::new(m20261210_050000_related_both_ways::Migration),
             Box::new(m20261210_211810_canary_runs::Migration),
+            Box::new(m20261214_030333_proposals::Migration),
+            Box::new(m20261214_030959_squash_map_behind::Migration),
         ]
     }
 }

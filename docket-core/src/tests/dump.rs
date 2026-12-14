@@ -1,6 +1,7 @@
 use serde_json::json;
 
 use super::*;
+use crate::api::Anchor;
 use crate::assignment::{Kind, Outcome};
 
 const ITEM_FULL: &str = include_str!("fixtures/dump/item_full.md");
@@ -84,6 +85,26 @@ fn full_item() -> ItemDump {
             },
         ]),
         labels: Some(strings(&["single", "group:g\u{fc}rtel"])),
+        proposal: Some(ProposalDump {
+            proposed_at: "2026-01-01T00:00:00Z".into(),
+            source: Some("notes".into()),
+            shelved_until: Some("2026-03-01".into()),
+            shelved_note: Some("after the thaw".into()),
+            lodged_at: None,
+        }),
+        explored: Some(ExploredDump {
+            at: "2026-01-02T00:00:00Z".into(),
+            host: "devbox".into(),
+        }),
+        anchors: Some(vec![Anchor {
+            repo: ".".into(),
+            sha: "a".repeat(40),
+            at: "2026-01-02T00:00:00Z".into(),
+            cites: vec![],
+            checked_at: Some("2026-01-03T00:00:00Z".into()),
+            checked_head: Some("b".repeat(40)),
+            drift: Some(vec![]),
+        }]),
         assignments: Some(vec![landed, asked]),
         opened_at: "2026-01-01T00:00:00Z".into(),
         updated_at: "2026-01-03T00:00:00Z".into(),

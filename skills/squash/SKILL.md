@@ -17,7 +17,11 @@ moves each done item's close sha onto its group's commit, and never pushes. It
 may run whatever is claimed or queued: it waits for a gate batch in progress to
 end, queued builds wait for it, and a build dispatched before it lands on the
 squashed head as one commit. Each submodule the project names is squashed the
-same way on its own branch, and the parent's commits pin the new ones.
+same way on its own branch, and the parent's commits pin the new ones. Every
+commit it replaced, the submodules' too, is recorded on the server with the
+commit that replaced it, so `docket show` and `docket audit` follow an old sha
+on any machine. A squash run before that map existed is recorded with
+`docket squash --index`, run in the checkout that kept its old tip.
 
 ## 1. See the groups
 

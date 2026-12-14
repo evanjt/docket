@@ -9,7 +9,7 @@ use docket_core::rows::Row;
 use docket_core::touch::declared_files;
 
 use crate::cmd::lists::{print_decided_like, question_keys};
-use crate::cmd::published;
+use crate::cmd::{anchors, published};
 use crate::ctx::{Ctx, id};
 use crate::fail::Result;
 use crate::jsonout::{Json, cut, dumps_line, float_repr, or_none};
@@ -77,8 +77,13 @@ pub fn show(ctx: &mut Ctx, item: &str) -> Result<i32> {
     }
     let about = v["context"].clone();
     let r = row_of(&v);
+    let resolution = r.resolution.as_deref().unwrap_or_default();
+    let mut texts = published::annotate_squashed(ctx, &[resolution, &r.body]).into_iter();
+    let mut shown = r.clone();
+    shown.resolution = r.resolution.as_ref().and(texts.next());
+    let body = texts.last().unwrap_or_default();
     println!("### {}. {}\n", r.id, r.title);
-    println!("{}", fmt_row(&r, None));
+    println!("{}", fmt_row(&shown, None));
     println!("       {}", facts(&r, &about).join("  "));
     for line in ties(&r, &v, &about) {
         println!("       {line}");
@@ -89,20 +94,45 @@ pub fn show(ctx: &mut Ctx, item: &str) -> Result<i32> {
     if let Some(line) = published::show_line(ctx, r.resolution.as_deref().unwrap_or_default()) {
         println!("       {line}");
     }
+    for line in anchors::show_lines(ctx, &about) {
+        println!("       {line}");
+    }
+    for line in proposal_lines(&about["proposal"]) {
+        println!("       {line}");
+    }
     println!();
-    println!(
-        "{}",
-        if r.body.is_empty() {
-            "(no body)"
-        } else {
-            &r.body
-        }
-    );
+    println!("{}", if body.is_empty() { "(no body)" } else { &body });
     print_cites(&v);
     if r.state == "open" {
         print_decided_like(ctx, &r, &question_keys())?;
     }
     Ok(0)
+}
+
+/// A proposal's stage and its held tree, each item's id, type, title and state indented by depth.
+fn proposal_lines(p: &Value) -> Vec<String> {
+    let Some(stage) = p["stage"].as_str() else {
+        return Vec::new();
+    };
+    let mut out = vec![format!("stage: {stage}")];
+    for i in p["tree"].as_array().into_iter().flatten() {
+        let depth = usize::try_from(i["depth"].as_u64().unwrap_or(0)).unwrap_or(0);
+        let waits = strs(&i["waits_on"]);
+        let mut line = format!(
+            "{}{} {} {}  ({}",
+            "  ".repeat(depth + 1),
+            i["id"].as_str().unwrap_or_default(),
+            i["key"].as_str().unwrap_or_default(),
+            cut(i["title"].as_str().unwrap_or_default(), 60),
+            i["word"].as_str().unwrap_or_default()
+        );
+        if !waits.is_empty() {
+            let _ = write!(line, ", waits on {}", waits.join(", "));
+        }
+        line.push(')');
+        out.push(line);
+    }
+    out
 }
 
 /// `placed in NAME (derived)`: the newest placement an agent recorded with `decide --area`.

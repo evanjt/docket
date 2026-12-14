@@ -77,12 +77,35 @@ once as wanted:
 | `/work` | the next ticket: a worktree off the branch the session started from, the failing test first, merged back and closed |
 | `/audit` | a plan whose tickets are all closed, checked once against what it asked; gaps filed as tickets |
 | `/lead` | the project's one lead: every ticket, plan and due audit dispatched as a job on a machine with a free slot, on the model its complexity gives, then merged and closed |
+| `/ideate` | a scan of the project for ideas, each checked against the docket and filed as a held proposal with its tree; reviewed with the owner one at a time |
 
 The templates are in `skills/` and the client carries them. A skill names no project: each reads
 the project's facts with `docket skills`. `docket skills install` writes them to `~/.claude/skills`
 and `~/.agents/skills` and removes the skills they replace, after listing each change and asking
 (`--yes` with no terminal; `docket skills diff` only lists). `docket instructions install` puts the
 short docket block, `skills/docket-block.md`, into the AGENTS.md at the project's root the same way.
+
+## Proposals
+
+A proposal holds an idea from every agent until the owner lodges it. It is a plan item with a tree of
+tickets and investigations under it, all held: `docket next`, `start` and the lead's queue skip them.
+`docket proposals` lists them by area and stage (sketch, drafted, exploring, explored, shelved), the
+owner's digest; `--drifted` keeps those whose anchor reported drift, `--dropped` shows the dropped
+ones with the reason and `--lodged` the lodged ones with release and date. Every item under a proposal
+is anchored to the commit and cited text it was written against.
+
+```bash
+docket propose "Cache the overview" --area server --body plan.md   # file an idea, or turn an open plan into one: docket propose A12
+docket explore A31         # let a held investigation, or every one under the proposal, into the plan role's queue
+docket lodge A31 --release current   # release the whole tree into a release; --drifted-ok lodges past changed citations
+docket shelve A31 --until "after 1.2.0 ships" --note "waits on the move"   # out of the review; unshelve brings it back
+docket drop A31 "not wanted"   # takes the tree with it; reopen A31 "reason" brings it back
+docket anchors check --all # each citation unchanged, shifted, relocated, changed or gone; --fix rewrites shifted lines, --record posts what was found
+```
+
+`explore`, `lodge`, `shelve` and `unshelve` are the owner's: `docket` refuses them on an agent's key.
+The `/ideate` skill scans the project for ideas, checks each against the docket, files the ones that
+hold as proposals in full with their trees, and reviews them with the owner one at a time.
 
 ## Jobs
 
@@ -277,6 +300,8 @@ it over. A take, a takeover and a give each write a `lead` event on the project;
 | Route | What |
 |---|---|
 | `GET /next`, `/todo`, `/questions`, `/research`, `/waiting`, `/derived`, `/wip`, `/groups`, `/done`, `/dropped` | the lists, with `project=SLUG` |
+| `GET /proposals` | the proposals by area and stage, with `area`, `stage`, `drifted`, `dropped` and `lodged` filters |
+| `GET /anchors` | the anchors of the items asked for, by `ids` or `under` a proposal |
 | `GET /status` | the flow counts and the summary |
 | `GET /show/{id}`, `/search`, `/similar/{id}` | one item, full-text search over Postgres `tsvector` |
 | `GET /context/{id}`, `/log/{id}`, `/deps/{id}` | what `show` prints beside an item, its events, its ties |
@@ -288,15 +313,18 @@ it over. A take, a takeover and a give each write a `lead` event on the project;
 | `GET /machines`, `POST /do/machine` | every machine; one set or removed (`remove: true`), on the owner's key |
 | `GET /lead`, `POST /do/lead` | a project's lead claim; `act` take, renew or give, with the holder's `session` |
 | `GET /publications`, `POST /do/publication` | a project's publications newest first; one recorded with its `published` and `work` shas and the `plans` it covers |
+| `GET /squashed`, `POST /do/squashed` | where each `sha` (one or several, comma-separated, seven digits or more) a squash replaced went in `repo` (`.` for the work branch), followed through every later squash, `exact` or `behind` commits inside its group; a backfill's pairs recorded where the map holds none |
 | `GET /ui/` | the web client when `DOCKET_WEB` is set, with `/` sent to it; neither asks for a key |
-| `POST /do/{verb}` | `new`, `add`, `start`, `close`, `release`, `drop`, `reopen`, `wait`, `resume`, `ask`, `reply`, `answer`, `decide`, `priority`, `rate`, `edit`, `link`, `parent`, `key`, `project`, `reindex` |
+| `POST /do/{verb}` | `new`, `add`, `start`, `close`, `release`, `drop`, `reopen`, `propose`, `lodge`, `explore`, `shelve`, `unshelve`, `anchor`, `anchor-check`, `wait`, `resume`, `ask`, `reply`, `answer`, `decide`, `priority`, `rate`, `edit`, `link`, `parent`, `key`, `project`, `reindex` |
 
 A refused write answers `409` with the reason, and nothing is written.
 
 ## Dump
 
-`docket-dump` writes the database into a git checkout, one way: a file per item, and an event log
-and a project file per project. An item's file carries its release, area, type, priority, labels,
+`docket squash` records the map of each commit it replaced on the server (`/squashed`), so a sha a squash removed is traced to where it went.
+
+`docket-dump` writes the database into a git checkout, one way: a file per item, and an event log,
+a project file and, once a squash has run, a squash map file (`squash_map.jsonl`) per project. An item's file carries its release, area, type, priority, labels,
 parent, origins, dependencies and every assignment row beside its title, state and body, so a
 restore rebuilds each of them from the file. It reads the server and key from `DOCKET_SERVER` and `DOCKET_KEY`,
 or `~/.config/docket/client`.

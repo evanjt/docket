@@ -1,6 +1,6 @@
 import { aborted, current } from './reads';
 import type {
-  Offers,
+  Offers, Context, ProposalRow,
   Area, Count, Deps, Derived, EventRow, Move, MoveRow, Facts, Graph, LeadState, Machine, Problem, ProjectRow, ReleaseCounts, ReleaseRowOut, Row, Shown, Status, Summary, Whole, Whoami,
 } from './types';
 
@@ -217,6 +217,9 @@ export const api = {
   derived: (p: string, n?: number, filter: Params = {}) => read<Derived[]>('/derived', { project: p, n, ...filter }),
   search: (p: string, q: string, n = 200, filter: Params = {}) => read<Row[]>('/search', { project: p, q, n, state: 'any', ...filter }),
   show: (p: string, id: string) => read<Shown>(`/show/${encodeURIComponent(id)}`, of(p)),
+  proposals: (p: string, view: 'open' | 'declined' | 'lodged', filter: Params = {}) =>
+    read<ProposalRow[]>('/proposals', { project: p, declined: view === 'declined' ? 'true' : undefined, lodged: view === 'lodged' ? 'true' : undefined, ...filter }),
+  context: (p: string, id: string) => read<Context>(`/context/${encodeURIComponent(id)}`, of(p)),
   offers: (p: string, id: string) => read<Offers>(`/offers/${encodeURIComponent(id)}`, of(p)),
   log: (p: string, id: string) => read<EventRow[]>(`/log/${encodeURIComponent(id)}`, of(p)),
   deps: (p: string, id: string) => read<Deps>(`/deps/${encodeURIComponent(id)}`, of(p)),

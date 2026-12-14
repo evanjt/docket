@@ -113,7 +113,7 @@ fn test_breakdown_lines_for_a_package() {
 #[test]
 fn test_sections_are_found_by_word_and_open_counts_the_flow_words() {
     let rows: Vec<Value> = [
-        "ready", "blocked", "blocked", "parked", "ready", "done", "dropped",
+        "ready", "blocked", "blocked", "proposed", "ready", "done", "dropped",
     ]
     .iter()
     .enumerate()

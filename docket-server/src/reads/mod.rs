@@ -8,6 +8,7 @@ pub mod dump;
 pub mod lists;
 pub mod metrics;
 pub mod moves;
+pub mod proposals;
 pub(crate) mod public;
 pub mod queue;
 pub(crate) mod rows;
@@ -71,6 +72,7 @@ fn narrow() -> Router<DatabaseConnection> {
         .route("/questions", get(lists::questions))
         .route("/research", get(lists::research))
         .route("/derived", get(lists::derived))
+        .route("/proposals", get(proposals::proposals))
         .route("/done", get(lists::done))
         .route("/dropped", get(lists::dropped))
         .route("/groups", get(lists::groups))
@@ -88,6 +90,7 @@ fn narrow() -> Router<DatabaseConnection> {
         .route("/context/{id}", get(detail::context))
         .route("/files", get(detail::files))
         .route("/citations", get(detail::citations))
+        .route("/anchors", get(crate::verbs::anchors::list))
         .route("/open_bodies", get(detail::open_bodies))
         .route("/audit", get(audit::audit))
 }

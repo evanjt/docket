@@ -206,6 +206,110 @@ pub async fn held_in<C: ConnectionTrait>(c: &C, slug: &str) -> Result<HashMap<i6
     .await
 }
 
+#[derive(FromQueryResult)]
+struct ProposalRow {
+    rid: i64,
+    shelved_until: Option<String>,
+    lodged_at: Option<String>,
+}
+
+#[derive(FromQueryResult)]
+struct Placed {
+    rid: i64,
+    parent_rid: Option<i64>,
+    open: bool,
+}
+
+/// The proposal that holds each open item of a project, as `docket_core::proposal::holds` reads
+/// it: the one place the server reads the proposals, the explored investigations and the parent
+/// edges the rule needs. Nothing past the proposals is read while none is unlodged.
+///
+/// # Errors
+/// The database.
+pub async fn holds_in<C: ConnectionTrait>(
+    c: &C,
+    slug: &str,
+) -> Result<HashMap<i64, docket_core::proposal::Hold>, DbErr> {
+    use docket_core::proposal::{Proposal, holds, holds_any};
+    let proposals: HashMap<i64, Proposal> = ProposalRow::find_by_statement(sql(
+        "SELECT p.rid, p.shelved_until, p.lodged_at FROM proposals p JOIN items i ON i.rid=p.rid \
+         WHERE i.project=?",
+        vec![slug.into()],
+    ))
+    .all(c)
+    .await?
+    .into_iter()
+    .map(|p| {
+        (
+            p.rid,
+            Proposal {
+                rid: p.rid,
+                shelved_until: p.shelved_until,
+                lodged_at: p.lodged_at,
+            },
+        )
+    })
+    .collect();
+    if !holds_any(&proposals) {
+        return Ok(HashMap::new());
+    }
+    let explored: std::collections::HashSet<i64> = column::<_, i64>(
+        c,
+        "SELECT e.rid FROM explorations e JOIN items i ON i.rid=e.rid WHERE i.project=?",
+        vec![slug.into()],
+    )
+    .await?
+    .into_iter()
+    .collect();
+    let placed = Placed::find_by_statement(sql(
+        "SELECT rid, parent_rid, state='open' AS open FROM items WHERE project=?",
+        vec![slug.into()],
+    ))
+    .all(c)
+    .await?;
+    let ties: Vec<docket_core::member::Tie> = placed
+        .iter()
+        .filter_map(|p| {
+            Some(docket_core::member::Tie {
+                rid: p.rid,
+                edge: docket_core::member::Edge::Parent,
+                to: p.parent_rid?,
+            })
+        })
+        .collect();
+    let open = placed.iter().filter(|p| p.open).map(|p| p.rid);
+    Ok(holds(open, &ties, &proposals, &explored))
+}
+
+/// The proposal that holds each of `rids` that one holds, by [`holds_in`] over their projects.
+///
+/// # Errors
+/// The database.
+pub async fn holds<C: ConnectionTrait>(
+    c: &C,
+    rids: &[i64],
+) -> Result<HashMap<i64, docket_core::proposal::Hold>, DbErr> {
+    if rids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let projects: Vec<String> = column(
+        c,
+        "SELECT DISTINCT project FROM items WHERE rid = ANY(?)",
+        vec![rids.to_vec().into()],
+    )
+    .await?;
+    let mut out = HashMap::new();
+    for slug in projects {
+        out.extend(
+            holds_in(c, &slug)
+                .await?
+                .into_iter()
+                .filter(|(rid, _)| rids.contains(rid)),
+        );
+    }
+    Ok(out)
+}
+
 /// An item row as read: its body is the row's `body` column when the query selected one, as a read
 /// from `ITEMS_WITH_BODY` does, and empty otherwise. Every raw read of an item row goes through it.
 ///

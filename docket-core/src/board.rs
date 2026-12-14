@@ -5,6 +5,7 @@ use std::collections::{HashMap, HashSet};
 
 use crate::member::{Edge, Tie, below};
 use crate::metrics::{Progress, Subject, progress};
+use crate::proposal::audit_due;
 use crate::rows::{ItemRow, ProjectRow};
 use crate::word::{JobEnd, Kind, Standing, kind_of_type};
 
@@ -13,6 +14,17 @@ use crate::word::{JobEnd, Kind, Standing, kind_of_type};
 pub struct PlanCount {
     pub open: u64,
     pub audit_due: u64,
+}
+
+/// The proposals the owner has not lodged, as `docket status` prints them: how many, how many of
+/// those are shelved, how many hold an item whose citations drifted at their last check, and the
+/// open items they hold, themselves included.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ProposalCount {
+    pub held: u64,
+    pub shelved: u64,
+    pub drifted: u64,
+    pub items: u64,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -130,6 +142,7 @@ impl Board {
             item.turn.as_deref(),
         )
         .holding(kind, open, closed)
+        .held_by(item.held_by)
         .word()
         .to_string()
     }
@@ -227,17 +240,22 @@ impl Board {
         out
     }
 
-    /// Whether an open plan is due for its audit: it has children, everything under it, at any depth,
-    /// is closed, and nobody holds it yet.
+    /// Whether an open plan is due for its audit as `proposal::audit_due` says, and nobody holds it
+    /// yet.
     #[must_use]
     pub fn due(&self, item: &ItemRow) -> bool {
         if item.state != "open" || self.kind(item) != Kind::Audit {
             return false;
         }
+        let g = self.held_progress(item);
         item.wait_on.is_none()
             && item.claim_branch.is_none()
             && item.turn.as_deref() == Some("agent")
-            && self.held_progress(item).settled()
+            && audit_due(
+                g.total - g.done - g.dropped,
+                g.done + g.dropped,
+                item.held_by.is_some(),
+            )
     }
 
     /// Plans due for their audit, by key and number.
@@ -261,22 +279,56 @@ impl Board {
         out
     }
 
-    /// Items on the owner's turn, as `/todo` counts them.
+    /// Items on the owner's turn, as `/todo` counts them: none a proposal holds.
     #[must_use]
     pub fn on_owner(&self) -> usize {
         self.items
             .iter()
-            .filter(|i| i.state == "open" && i.turn.as_deref() == Some("user"))
+            .filter(|i| {
+                i.state == "open" && i.held_by.is_none() && i.turn.as_deref() == Some("user")
+            })
             .count()
     }
 
-    /// Questions still undecided, as `/questions` counts them.
+    /// Questions still undecided, as `/questions` counts them: none a proposal holds.
     #[must_use]
     pub fn undecided(&self) -> usize {
         self.items
             .iter()
-            .filter(|i| i.state == "open" && i.decision.is_none() && self.kind(i) == Kind::Decision)
+            .filter(|i| {
+                i.state == "open"
+                    && i.held_by.is_none()
+                    && i.decision.is_none()
+                    && self.kind(i) == Kind::Decision
+            })
             .count()
+    }
+
+    /// The proposals that hold their trees, with `drifted` the items whose anchors reported drift at
+    /// their last check.
+    #[must_use]
+    pub fn proposal_count<S: std::hash::BuildHasher>(
+        &self,
+        drifted: &HashSet<i64, S>,
+    ) -> ProposalCount {
+        let open = || {
+            self.items
+                .iter()
+                .filter(|i| i.state == "open")
+                .filter_map(|i| Some((i, i.held_by?)))
+        };
+        let proposals: Vec<_> = open().filter(|(i, h)| h.proposal == i.rid).collect();
+        let mut drifting: HashSet<i64> = open()
+            .filter(|(i, _)| drifted.contains(&i.rid))
+            .map(|(_, h)| h.proposal)
+            .collect();
+        drifting.retain(|p| proposals.iter().any(|(i, _)| i.rid == *p));
+        ProposalCount {
+            held: proposals.len() as u64,
+            shelved: proposals.iter().filter(|(_, h)| h.shelved).count() as u64,
+            drifted: drifting.len() as u64,
+            items: open().count() as u64,
+        }
     }
 }
 

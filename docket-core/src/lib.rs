@@ -1,5 +1,6 @@
 //! The rules of a docket, free of any database or transport.
 
+pub mod anchor;
 pub mod api;
 pub mod area;
 pub mod assignment;
@@ -25,6 +26,7 @@ pub mod offers;
 pub mod pace;
 pub mod private;
 pub mod project;
+pub mod proposal;
 pub mod publication;
 pub mod queue;
 pub mod release;
@@ -32,6 +34,7 @@ pub mod remap;
 pub mod rows;
 pub mod rules;
 pub mod search;
+pub mod squashed;
 pub mod stall;
 pub mod sweep;
 pub mod text;

@@ -501,3 +501,56 @@ fn test_cadence_needs_a_project() {
     press(&mut a, KeyCode::Char('p'));
     assert_eq!(a.page.title(), "home");
 }
+
+#[test]
+fn test_a_held_plan_is_on_the_proposals_page_and_nowhere_in_plans() {
+    let mut a = app();
+    a.source.hold("A2");
+    project(&mut a, "o/p");
+    press(&mut a, KeyCode::Char('t'));
+    let s = screen(&mut a, 160);
+    assert!(s.contains("A1") && !s.contains("A2"), "{s}");
+    press(&mut a, KeyCode::Esc);
+    press(&mut a, KeyCode::Char('P'));
+    assert_eq!(a.page.title(), "proposals");
+    let s = screen(&mut a, 160);
+    assert!(s.contains("PROPOSALS  1"), "{s}");
+    assert!(s.contains("lanterns"), "{s}");
+    assert!(
+        s.contains("A2") && s.contains("Orders print at the till"),
+        "{s}"
+    );
+    assert!(s.contains("ready") && s.contains("1 T"), "{s}");
+    assert!(s.contains("2 changed"), "{s}");
+}
+
+#[test]
+fn test_a_held_ticket_reads_which_proposal_holds_it() {
+    let mut a = app();
+    a.source.hold("A2");
+    browse(&mut a, Listing::Ties("T4".into()));
+    let s = screen(&mut a, 160);
+    assert!(s.contains("held by A2"), "{s}");
+}
+
+#[test]
+fn test_a_proposal_reads_its_stage_and_anchor_in_the_item_view() {
+    let mut a = app();
+    a.source.hold("A2");
+    browse(&mut a, Listing::Ties("A2".into()));
+    let s = screen(&mut a, 160);
+    assert!(s.contains("stage ready"), "{s}");
+    assert!(s.contains("anchored") && s.contains("2 changed"), "{s}");
+}
+
+#[test]
+fn test_the_project_page_counts_proposals() {
+    let mut a = app();
+    a.source.hold("A2");
+    project(&mut a, "o/p");
+    let s = screen(&mut a, 160);
+    assert!(
+        s.contains("Proposals: 1 held (0 shelved, 1 drifted)"),
+        "{s}"
+    );
+}

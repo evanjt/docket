@@ -113,7 +113,7 @@ INSERT INTO items (rid, project, key, num, title, state, body, type, opened_at, 
   (1, 'acme/kiln', 'A', 1, 'Fire the first bowls', 'done', '', 'plan', 'o', 'u', 'fired', NULL, 1),
   (2, 'acme/kiln', 'A', 2, 'Glaze the platters', 'done', '', 'plan', 'o', 'u', 'glazed', NULL, 1),
   (3, 'acme/kiln', 'T', 1, 'Stack the firewood', 'done', '', 'task', 'o', 'u', '{} stacked', 1, 1),
-  (4, 'acme/kiln', 'T', 2, 'Mix the slip', 'done', '', 'task', 'o', 'u', '{} mixed', 2, 1),
+  (4, 'acme/kiln', 'T', 2, 'Mix the slip', 'done', '', 'task', 'o', 'u', 'mixed at {}', 2, 1),
   (5, 'acme/kiln', 'T', 3, 'Light the burner', 'done', '', 'task', 'o', 'u', '{} lit', 1, 1),
   (6, 'acme/kiln', 'T', 4, 'Dip the platters', 'done', '', 'task', 'o', 'u', '{} dipped', 2, 1),
   (7, 'acme/kiln', 'T', 5, 'Sweep the floor', 'open', '', 'task', 'o', 'u', NULL, NULL, 1);
@@ -974,5 +974,147 @@ fn test_each_read_command_makes_one_request_for_its_answer() {
             .collect();
         assert_eq!(own.len(), 1, "{args:?}: {seen:?}");
         assert_eq!(own[0].split('?').next().unwrap(), route, "{args:?}");
+    }
+}
+
+/// Every commit the four landings brought in, each with the group commit it went into and how
+/// many commits before its group's end it sat, oldest first.
+fn old_commits(r: &Repo, chain: &[String]) -> Vec<(String, String, usize)> {
+    let mut out = Vec::new();
+    for (n, merge) in r.merges.iter().enumerate() {
+        let (group, end) = if n <= 2 {
+            (&chain[0], 2)
+        } else {
+            (&chain[1], 3)
+        };
+        out.push((merge.clone(), group.clone(), end - n));
+        let job = sh(&r.dir, &format!("git rev-parse {merge}^2"));
+        out.push((job, group.clone(), end - n + 1));
+    }
+    out
+}
+
+/// The body line naming each old commit by its first twelve digits, and what `show` should print
+/// for each.
+fn named(old: &[(String, String, usize)]) -> (String, Vec<String>) {
+    let line = old
+        .iter()
+        .map(|(sha, _, _)| sha[..12].to_string())
+        .collect::<Vec<_>>()
+        .join(" ");
+    let want = old
+        .iter()
+        .map(|(sha, into, behind)| match behind {
+            0 => format!("{} (squashed into {})", &sha[..12], &into[..10]),
+            1 => format!(
+                "{} (squashed into {}, 1 commit later)",
+                &sha[..12],
+                &into[..10]
+            ),
+            n => format!(
+                "{} (squashed into {}, {n} commits later)",
+                &sha[..12],
+                &into[..10]
+            ),
+        })
+        .collect();
+    (line, want)
+}
+
+#[test]
+fn test_a_fresh_clone_of_the_squashed_branch_resolves_every_replaced_commit_through_the_map() {
+    let r = Repo::new();
+    let file = r.messages("Fire the first bowls\nGlaze the platters\n");
+    assert!(r.squash(&["--messages", &file]).status.success());
+    let chain = r.chain();
+    let old = old_commits(&r, &chain);
+    let clone = r.dir.parent().unwrap().join("fresh");
+    sh(
+        r.dir.parent().unwrap(),
+        &format!(
+            "git clone -q --single-branch --branch main file://{} fresh",
+            r.dir.display()
+        ),
+    );
+    for (sha, _, _) in &old {
+        let held = Command::new("git")
+            .args(["cat-file", "-e", &format!("{sha}^{{commit}}")])
+            .current_dir(&clone)
+            .output()
+            .unwrap();
+        assert!(
+            !held.status.success(),
+            "the clone holds no old commit: {sha}"
+        );
+    }
+    let (line, want) = named(&old);
+    docket(&r, &["edit", "T5", "--append", &line]);
+    let shown = docket_in(&clone, &r.config, &r.server, &["show", "T5"]);
+    for w in &want {
+        assert!(shown.contains(w), "{w}: {shown}");
+    }
+    let shown = docket_in(&clone, &r.config, &r.server, &["show", "T2"]);
+    assert!(
+        shown.contains(&format!("published: {}", chain[0])),
+        "a close sha the squash did not move is found through the map: {shown}"
+    );
+    assert!(
+        shown.contains(&format!(
+            "mixed at {} (squashed into {}",
+            &old[3].0[..10],
+            &chain[0][..10]
+        )),
+        "{shown}"
+    );
+}
+
+#[test]
+fn test_the_index_places_every_commit_of_a_kept_squash_once_and_records_it_once() {
+    let r = Repo::new();
+    let tree = |c: &str| sh(&r.dir, &format!("git rev-parse {c}^{{tree}}"));
+    let first = sh(
+        &r.dir,
+        &format!(
+            "git commit-tree {} -p {} -m 'Fire the first bowls'",
+            tree(&r.merges[2]),
+            r.base
+        ),
+    );
+    let second = sh(
+        &r.dir,
+        &format!(
+            "git commit-tree {} -p {first} -m 'Glaze the platters'",
+            tree(&r.merges[3])
+        ),
+    );
+    sh(
+        &r.dir,
+        &format!("git update-ref refs/docket/squashed/kept {}", r.tip),
+    );
+    sh(&r.dir, &format!("git reset -q --hard {second}"));
+    let chain = r.chain();
+    assert_eq!(chain, [first, second]);
+
+    let out = r.squash(&["--index"]);
+    assert!(out.status.success(), "{}", text(&out));
+    let said = text(&out);
+    assert!(
+        said.contains(
+            "refs/docket/squashed/kept: placed 8 of 8 commits, recorded 8 the map lacked"
+        ),
+        "{said}"
+    );
+    assert!(!said.contains("could not be placed"), "{said}");
+    let again = text(&r.squash(&["--index"]));
+    assert!(
+        again.contains("placed 8 of 8 commits, recorded 0"),
+        "{again}"
+    );
+
+    let (line, want) = named(&old_commits(&r, &chain));
+    docket(&r, &["edit", "T5", "--append", &line]);
+    let shown = docket(&r, &["show", "T5"]);
+    for w in &want {
+        assert!(shown.contains(w), "{w}: {shown}");
     }
 }

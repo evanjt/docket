@@ -597,7 +597,7 @@ pub fn release_rows<S: std::hash::BuildHasher>(
                 to_land: words(&["to land"]),
                 job_failed: words(&["job failed"]),
                 under_way: words(&["under way"]),
-                waiting_owner: words(&["parked", "waiting on owner"]),
+                waiting_owner: words(&["waiting on owner"]),
                 blocked: words(&["blocked"]),
                 closed: mine.iter().filter(|i| i.done()).count() as u64,
                 held_later: mine

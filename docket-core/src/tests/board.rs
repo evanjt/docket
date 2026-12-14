@@ -67,6 +67,19 @@ fn test_a_plan_is_due_once_everything_under_it_is_closed() {
 }
 
 #[test]
+fn test_a_held_plan_whose_tree_has_closed_is_not_due() {
+    let mut b = plan_with_grandchild("done");
+    b.items[0].held_by = Some(crate::proposal::Hold {
+        proposal: 1,
+        shelved: false,
+    });
+    let a1 = b.get("A1").unwrap();
+    assert!(!b.due(a1));
+    assert_eq!(b.word(a1), "proposed");
+    assert_eq!(b.due_audits().len(), 0);
+}
+
+#[test]
 fn test_a_claimed_plan_is_not_due() {
     let mut b = plan_with_grandchild("done");
     b.items[0].claim_branch = Some("audit/a1".into());
@@ -166,4 +179,39 @@ fn test_a_parent_tie_already_given_is_not_added_again() {
     let ties = vec![parent(1, 2), parent(1, 2)];
     let board = Board::new(project(), vec![a, b], ties);
     assert_eq!(board.ties, vec![parent(1, 2), parent(1, 2), parent(3, 1)]);
+}
+
+#[test]
+fn test_the_proposal_count_reads_held_shelved_and_drifted_proposals_and_their_open_items() {
+    use crate::proposal::Hold;
+    let hold = |proposal, shelved| Some(Hold { proposal, shelved });
+    let mut items = vec![
+        item(1, "A1", "open"),
+        item(2, "T1", "open"),
+        item(3, "Q1", "open"),
+        item(4, "A2", "open"),
+        item(5, "T2", "open"),
+    ];
+    items[2].turn = Some("user".into());
+    for (i, h) in [
+        (0, hold(1, false)),
+        (1, hold(1, false)),
+        (2, hold(1, false)),
+    ] {
+        items[i].held_by = h;
+    }
+    items[3].held_by = hold(4, true);
+    let b = Board::new(project(), items, vec![parent(2, 1), parent(3, 1)]);
+    let c = b.proposal_count(&std::collections::HashSet::from([2, 5]));
+    assert_eq!(
+        c,
+        super::ProposalCount {
+            held: 2,
+            shelved: 1,
+            drifted: 1,
+            items: 4
+        }
+    );
+    assert_eq!(b.on_owner(), 0);
+    assert_eq!(b.undecided(), 0);
 }

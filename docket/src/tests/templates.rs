@@ -53,7 +53,8 @@ fn test_each_skill_names_itself_and_its_role() {
             "lead",
             "ask-questions",
             "owner-queue",
-            "squash"
+            "squash",
+            "ideate"
         ]
     );
     for s in SKILLS {
@@ -65,12 +66,50 @@ fn test_each_skill_names_itself_and_its_role() {
             );
             let role = match s.name {
                 "lead" => "docket lead take".to_string(),
-                "ask-questions" | "owner-queue" | "squash" => "docket skills".to_string(),
+                "ask-questions" | "owner-queue" | "squash" | "ideate" => {
+                    "docket skills".to_string()
+                }
                 _ => format!("--role {}", s.name),
             };
             assert!(text.contains(&role), "{}", s.name);
         }
     }
+}
+
+#[test]
+fn test_every_role_skill_and_job_brief_says_what_a_proposal_holds() {
+    for s in SKILLS
+        .iter()
+        .filter(|s| s.name != "squash" && s.name != "ideate")
+    {
+        for (file, text) in [("SKILL.md", s.claude), ("SKILL.codex.md", s.codex)] {
+            assert!(
+                text.contains("proposal"),
+                "{}/{file} never mentions a proposal",
+                s.name
+            );
+        }
+    }
+    for (name, text) in crate::job::BRIEFS {
+        assert!(
+            text.contains("proposal"),
+            "the {name} brief never mentions a proposal"
+        );
+    }
+    assert!(BLOCK.contains("/ideate"));
+    for s in SKILLS.iter().filter(|s| s.name == "plan") {
+        for text in [s.claude, s.codex] {
+            assert!(
+                text.contains("Investigations"),
+                "plan skill omits the proposal's Investigations section"
+            );
+        }
+    }
+    assert!(
+        crate::job::BRIEFS
+            .iter()
+            .any(|(n, t)| *n == "plan" && t.contains("Investigations"))
+    );
 }
 
 #[test]
@@ -154,6 +193,8 @@ fn test_install_on_a_scratch_home_lists_and_writes_exactly_the_skills() {
             "new .agents/skills/owner-queue/SKILL.md",
             "new .claude/skills/squash/SKILL.md",
             "new .agents/skills/squash/SKILL.md",
+            "new .claude/skills/ideate/SKILL.md",
+            "new .agents/skills/ideate/SKILL.md",
         ]
     );
     apply(&steps).unwrap();
@@ -182,7 +223,7 @@ fn test_install_for_one_tool_leaves_the_other_alone() {
     write(&h.join(".agents/skills/start-queue/SKILL.md"), "old loop");
     let steps = skill_steps(h, &["claude"]);
     assert!(steps.iter().all(|s| s.path.starts_with(h.join(".claude"))));
-    assert_eq!(steps.len(), 7);
+    assert_eq!(steps.len(), 8);
 }
 
 #[test]
@@ -632,7 +673,10 @@ fn test_next_is_the_current_release_and_a_release_ships_on_the_owners_word_or_it
             || text.contains("docket next 40")
             || text.contains("docket next --");
         if names_next {
-            assert!(text.contains("`next` gives the current release only"), "{name}");
+            assert!(
+                text.contains("`next` gives the current release only"),
+                "{name}"
+            );
         }
         if names_next || text.contains("--release") {
             assert!(
@@ -650,7 +694,11 @@ fn test_next_is_the_current_release_and_a_release_ships_on_the_owners_word_or_it
 #[test]
 fn test_the_plan_texts_end_a_plan_with_the_deploy_fact_ticket() {
     let plan = SKILLS.iter().find(|s| s.name == "plan").unwrap();
-    let brief = crate::job::BRIEFS.iter().find(|(n, _)| *n == "plan").unwrap().1;
+    let brief = crate::job::BRIEFS
+        .iter()
+        .find(|(n, _)| *n == "plan")
+        .unwrap()
+        .1;
     for (name, text) in [
         ("plan/SKILL.md", plan.claude),
         ("plan/SKILL.codex.md", plan.codex),
@@ -659,7 +707,13 @@ fn test_the_plan_texts_end_a_plan_with_the_deploy_fact_ticket() {
         let text = flat(text);
         assert!(text.contains("`Deploy: <the plan's goal>`"), "{name}");
         assert!(text.contains("the `deploy` fact"), "{name}");
-        assert!(text.contains("waiting on every other ticket of the plan"), "{name}");
-        assert!(text.contains("nothing to deploy says so in its body"), "{name}");
+        assert!(
+            text.contains("waiting on every other ticket of the plan"),
+            "{name}"
+        );
+        assert!(
+            text.contains("nothing to deploy says so in its body"),
+            "{name}"
+        );
     }
 }

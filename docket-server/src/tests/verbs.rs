@@ -4077,3 +4077,469 @@ async fn test_check_reports_a_related_link_held_one_way() {
         "{found}"
     );
 }
+
+// ---- proposals ----
+
+/// A proposal A1 holding a plan A2 with a ticket T1, an investigation I1 and a question Q1, filed
+/// with two releases open.
+async fn proposed_tree() -> Scratch {
+    let s = two_releases().await;
+    let out = s
+        .ok(
+            "propose",
+            json!({ "title": "A lantern festival", "area": "general", "body": "Paper and light.\n" }),
+        )
+        .await;
+    assert_eq!(out["item"]["id"], "A1");
+    s.ok(
+        "new",
+        json!({ "key": "A", "title": "Paper shades", "parent": "A1" }),
+    )
+    .await;
+    s.ok(
+        "new",
+        json!({ "key": "T", "title": "Fold the shades", "parent": "A2" }),
+    )
+    .await;
+    s.ok(
+        "new",
+        json!({ "key": "I", "title": "How much paper a shade takes", "parent": "A1" }),
+    )
+    .await;
+    s.ok(
+        "new",
+        json!({ "key": "Q", "title": "Which colour the shades are", "parent": "A1" }),
+    )
+    .await;
+    s
+}
+
+#[tokio::test]
+async fn test_a_lodge_puts_a_proposals_whole_tree_into_a_release_and_the_queue_offers_it() {
+    let s = proposed_tree().await;
+    for id in ["A1", "A2", "T1", "I1"] {
+        assert_eq!(s.item(id).await["release"], Value::Null, "{id}");
+    }
+    assert!(!next(&s, "work").await.contains(&"T1".to_string()));
+    let out = s.ok("lodge", json!({ "id": "A1" })).await;
+    assert_eq!(out["item"]["id"], "A1");
+    assert_eq!(out["item"]["release"], "1.0.0");
+    for id in ["A2", "T1", "I1", "Q1"] {
+        assert_eq!(s.item(id).await["release"], "1.0.0", "{id}");
+    }
+    assert_eq!(next(&s, "work").await, vec!["T1"]);
+    let lodged = s.events("A1").await;
+    let lodged = lodged.iter().find(|e| e["kind"] == "lodged").unwrap();
+    assert_eq!(lodged["data"]["release"], "1.0.0");
+    assert_eq!(lodged["data"]["moved"], json!(["A2", "I1", "Q1", "T1"]));
+    assert_eq!(
+        s.refused("lodge", json!({ "id": "A1" })).await,
+        "A1 is no proposal waiting to be lodged: it was lodged already."
+    );
+}
+
+#[tokio::test]
+async fn test_a_lodge_into_a_shipped_release_or_on_an_agents_key_is_refused() {
+    let s = proposed_tree().await;
+    s.ok("releases", json!({ "action": "ship", "name": "1.0.0" }))
+        .await;
+    assert_eq!(
+        s.refused("lodge", json!({ "id": "A1", "release": "1.0.0" }))
+            .await,
+        "1.0.0 has shipped: give current or one of 1.1.0"
+    );
+    let (status, _) = s.post_as("agentkey", "lodge", json!({ "id": "A1" })).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(s.item("T1").await["release"], Value::Null);
+    s.ok("lodge", json!({ "id": "A1", "release": "1.1.0" }))
+        .await;
+    assert_eq!(s.item("T1").await["release"], "1.1.0");
+    assert_eq!(
+        s.refused("lodge", json!({ "id": "T1" })).await,
+        "T1 is no proposal waiting to be lodged: it is not a proposal."
+    );
+}
+
+async fn offered(s: &Scratch, key: &str, id: &str) -> Vec<String> {
+    let (status, out) = s
+        .send(
+            Method::GET,
+            &format!("/offers/{id}?project={SLUG}"),
+            key,
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "offers {id}: {out}");
+    out["verbs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v["verb"].as_str().unwrap().to_string())
+        .collect()
+}
+
+#[tokio::test]
+async fn test_offers_give_the_owner_the_proposal_verbs_and_an_agent_none() {
+    let s = proposed_tree().await;
+    let owner = offered(&s, "ownerkey", "A1").await;
+    for verb in ["lodge", "explore", "shelve", "drop"] {
+        assert!(owner.contains(&verb.to_string()), "{owner:?}");
+    }
+    assert!(!owner.contains(&"start".to_string()), "{owner:?}");
+    let agent = offered(&s, "agentkey", "A1").await;
+    for verb in ["lodge", "explore", "shelve", "unshelve"] {
+        assert!(!agent.contains(&verb.to_string()), "{agent:?}");
+    }
+    assert!(offered(&s, "ownerkey", "T1").await.iter().all(|v| v != "start"));
+    assert!(offered(&s, "ownerkey", "I1").await.contains(&"explore".to_string()));
+    assert!(!offered(&s, "agentkey", "I1").await.contains(&"explore".to_string()));
+    let (_, about) = s
+        .send(
+            Method::GET,
+            &format!("/context/T1?project={SLUG}"),
+            "ownerkey",
+            None,
+        )
+        .await;
+    assert_eq!(about["held_by"], "A1");
+    s.ok("shelve", json!({ "id": "A1", "until": "a condition" }))
+        .await;
+    assert!(offered(&s, "ownerkey", "A1").await.contains(&"unshelve".to_string()));
+}
+
+#[tokio::test]
+async fn test_explore_lets_an_investigation_into_the_plan_role_and_refuses_a_ticket() {
+    let s = proposed_tree().await;
+    assert!(!next(&s, "plan").await.contains(&"I1".to_string()));
+    assert_eq!(
+        s.refused("explore", json!({ "id": "T1" })).await,
+        "T1 is a ticket: tickets wait for the lodge; a question is asked in the review."
+    );
+    assert_eq!(
+        s.refused("explore", json!({ "id": "Q1" })).await,
+        "Q1 is a question: tickets wait for the lodge; a question is asked in the review."
+    );
+    let (status, _) = s
+        .post_as("agentkey", "explore", json!({ "id": "I1" }))
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let out = s.ok("explore", json!({ "id": "I1" })).await;
+    assert_eq!(out["item"]["release"], "1.0.0");
+    assert_eq!(next(&s, "plan").await, vec!["I1"]);
+    assert!(s.events("I1").await.iter().any(|e| e["kind"] == "explored"));
+    assert_eq!(s.item("T1").await["release"], Value::Null);
+    assert_eq!(
+        s.refused("explore", json!({ "id": "A1" })).await,
+        "A1 has no open investigation left to explore."
+    );
+    s.ok("start", json!({ "id": "I1" })).await;
+}
+
+#[tokio::test]
+async fn test_explore_on_a_proposal_explores_every_open_investigation_under_it() {
+    let s = proposed_tree().await;
+    s.ok(
+        "new",
+        json!({ "key": "I", "title": "Where the festival is held", "parent": "A2" }),
+    )
+    .await;
+    s.ok("explore", json!({ "id": "A1" })).await;
+    for id in ["I1", "I2"] {
+        assert_eq!(s.item(id).await["release"], "1.0.0", "{id}");
+    }
+    assert_eq!(s.item("A1").await["release"], Value::Null);
+}
+
+#[tokio::test]
+async fn test_a_held_item_is_refused_a_claim_naming_its_proposal_on_either_key() {
+    let s = proposed_tree().await;
+    let held = "T1 is held by proposal A1, which the owner has not lodged: docket lodge A1, or \
+                docket explore for one of its investigations.";
+    assert_eq!(s.refused("start", json!({ "id": "T1" })).await, held);
+    assert_eq!(
+        s.refused("start", json!({ "id": "T1", "force": true }))
+            .await,
+        held
+    );
+    let (status, out) = s.post_as("agentkey", "start", json!({ "id": "T1" })).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(out["refused"], held);
+    assert!(
+        s.refused("start", json!({ "id": "A1" }))
+            .await
+            .starts_with("A1 is held by proposal A1")
+    );
+    s.ok("lodge", json!({ "id": "A1" })).await;
+    s.ok("start", json!({ "id": "T1" })).await;
+}
+
+#[tokio::test]
+async fn test_an_item_filed_under_a_proposal_takes_no_release() {
+    let s = proposed_tree().await;
+    assert_eq!(
+        s.refused(
+            "new",
+            json!({ "key": "T", "title": "Glue the frames", "parent": "A2", "release": "current" })
+        )
+        .await,
+        "items under a proposal take their release when it is lodged: leave out --release"
+    );
+    assert_eq!(
+        s.refused(
+            "add",
+            json!({ "title": "Glue runs", "parent": "A1", "release": "1.0.0" })
+        )
+        .await,
+        "items under a proposal take their release when it is lodged: leave out --release"
+    );
+}
+
+#[tokio::test]
+async fn test_a_shelf_is_the_owners_and_an_unshelve_needs_one() {
+    let s = proposed_tree().await;
+    let (status, _) = s
+        .post_as(
+            "agentkey",
+            "shelve",
+            json!({ "id": "A1", "until": "2027-03-01" }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(
+        s.refused("unshelve", json!({ "id": "A1" })).await,
+        "A1 is not shelved."
+    );
+    assert_eq!(
+        s.refused("shelve", json!({ "id": "T1", "until": "2027-03-01" }))
+            .await,
+        "T1 is no proposal waiting to be lodged: it is not a proposal."
+    );
+    s.ok(
+        "shelve",
+        json!({ "id": "A1", "until": "after 1.0.0 ships", "note": "the paper is not chosen" }),
+    )
+    .await;
+    let shelved = s.events("A1").await;
+    let shelved = shelved.iter().find(|e| e["kind"] == "shelved").unwrap();
+    assert_eq!(
+        shelved["note"],
+        "until after 1.0.0 ships: the paper is not chosen"
+    );
+    s.ok("unshelve", json!({ "id": "A1" })).await;
+    assert!(
+        s.events("A1")
+            .await
+            .iter()
+            .any(|e| e["kind"] == "unshelved")
+    );
+    s.ok("shelve", json!({ "id": "A1", "until": "2027-03-01" }))
+        .await;
+    s.ok("lodge", json!({ "id": "A1" })).await;
+    assert_eq!(
+        s.refused("unshelve", json!({ "id": "A1" })).await,
+        "A1 is no proposal waiting to be lodged: it was lodged already."
+    );
+}
+
+#[tokio::test]
+async fn test_a_dropped_proposal_reopens_exactly_the_tree_it_dropped() {
+    let s = proposed_tree().await;
+    s.ok(
+        "new",
+        json!({ "key": "T", "title": "Cut the frames", "parent": "A2" }),
+    )
+    .await;
+    s.ok("close", json!({ "id": "T2", "resolution": "abc1234" }))
+        .await;
+    s.ok("drop", json!({ "id": "Q1", "why": "the colour is set" }))
+        .await;
+    let out = s
+        .ok("drop", json!({ "id": "A1", "why": "not this year" }))
+        .await;
+    assert_eq!(out["item"]["state"], "dropped");
+    for id in ["A2", "T1", "I1"] {
+        let item = s.item(id).await;
+        assert_eq!(item["state"], "dropped", "{id}");
+        assert_eq!(item["resolution"], "dropped with A1: not this year", "{id}");
+    }
+    let dropped = s.events("A1").await;
+    let dropped = dropped.iter().find(|e| e["kind"] == "dropped").unwrap();
+    assert_eq!(dropped["data"]["dropped"], json!(["A2", "I1", "T1"]));
+    s.ok(
+        "reopen",
+        json!({ "id": "A1", "why": "next year after all" }),
+    )
+    .await;
+    for id in ["A1", "A2", "T1", "I1"] {
+        assert_eq!(s.item(id).await["state"], "open", "{id}");
+    }
+    assert_eq!(s.item("T2").await["state"], "done");
+    assert_eq!(s.item("Q1").await["state"], "dropped");
+    assert_eq!(s.item("Q1").await["resolution"], "the colour is set");
+}
+
+#[tokio::test]
+async fn test_an_open_plan_becomes_a_proposal_only_while_none_of_its_tree_is_claimed_or_closed() {
+    let s = two_releases().await;
+    s.ok(
+        "new",
+        json!({ "key": "A", "title": "Kite day", "release": "1.0.0" }),
+    )
+    .await;
+    for title in ["Cut the sails", "Tie the tails"] {
+        s.ok("new", json!({ "key": "T", "title": title, "parent": "A1" }))
+            .await;
+    }
+    s.ok("start", json!({ "id": "T1" })).await;
+    assert_eq!(
+        s.refused("propose", json!({ "id": "A1" })).await,
+        "A1 cannot become a proposal: T1 is claimed."
+    );
+    s.ok("close", json!({ "id": "T1", "resolution": "abc1234" }))
+        .await;
+    assert_eq!(
+        s.refused("propose", json!({ "id": "A1" })).await,
+        "A1 cannot become a proposal: T1 is done."
+    );
+    s.ok(
+        "new",
+        json!({ "key": "A", "title": "Kite night", "release": "1.0.0" }),
+    )
+    .await;
+    s.ok(
+        "new",
+        json!({ "key": "T", "title": "Light the kites", "parent": "A2" }),
+    )
+    .await;
+    let out = s.ok("propose", json!({ "id": "A2" })).await;
+    assert_eq!(out["item"]["id"], "A2");
+    s.ok(
+        "new",
+        json!({ "key": "T", "title": "Count the kites", "parent": "A2" }),
+    )
+    .await;
+    for id in ["A2", "T3", "T4"] {
+        assert_eq!(s.item(id).await["release"], Value::Null, "{id}");
+    }
+    assert!(s.events("A2").await.iter().any(|e| e["kind"] == "proposed"));
+    assert!(
+        s.refused("start", json!({ "id": "T3" }))
+            .await
+            .starts_with("T3 is held by proposal A2")
+    );
+    assert_eq!(
+        s.refused("propose", json!({ "id": "A2" })).await,
+        "A2 is a proposal already."
+    );
+    assert_eq!(
+        s.refused("propose", json!({ "id": "T3" })).await,
+        "T3 is not a plan, and only a plan is proposed."
+    );
+}
+
+// ---- anchors ----
+
+const LANTERN_SHA: &str = "0123456789abcdef0123456789abcdef01234567";
+const LANTERN_HEAD: &str = "89abcdef0123456789abcdef0123456789abcdef";
+
+async fn anchors(s: &Scratch, query: &str) -> Value {
+    let (status, out) = s
+        .send(
+            Method::GET,
+            &format!("/anchors?project={SLUG}&{query}"),
+            "agentkey",
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "anchors {query}: {out}");
+    out
+}
+
+#[tokio::test]
+async fn test_an_anchor_replaces_the_last_and_a_recorded_check_keeps_only_drift() {
+    let s = proposed_tree().await;
+    let cite = json!({ "path": "src/shade.rs", "line": 4, "blob": "b1", "lines": ["fold();"] });
+    let anchor = |sha: &str| json!({ "id": "T1", "anchors": [{ "repo": ".", "sha": sha, "cites": [cite] }] });
+    assert!(
+        s.refused("anchor", anchor("abc123"))
+            .await
+            .starts_with("the anchored commit is a full sha")
+    );
+    s.ok("anchor", anchor(LANTERN_SHA)).await;
+    s.ok("anchor", anchor(LANTERN_SHA)).await;
+    let got = anchors(&s, "under=A1").await;
+    let by: Vec<(&str, usize)> = got
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|a| {
+            (
+                a["id"].as_str().unwrap(),
+                a["anchors"].as_array().unwrap().len(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        by,
+        vec![("A1", 0), ("A2", 0), ("I1", 0), ("Q1", 0), ("T1", 1)]
+    );
+    let t1 = &got[4]["anchors"][0];
+    assert_eq!(t1["sha"], LANTERN_SHA);
+    assert_eq!(t1["cites"][0]["lines"], json!(["fold();"]));
+    assert_eq!(t1.get("drift"), None);
+    let anchored = s.events("T1").await;
+    assert_eq!(
+        anchored.iter().filter(|e| e["kind"] == "anchored").count(),
+        2
+    );
+    s.ok(
+        "anchor-check",
+        json!({ "id": "T1", "repo": ".", "sha": LANTERN_SHA, "head": LANTERN_HEAD, "drift": [
+            { "cite": "src/shade.rs:4", "drift": "shifted", "to": 6 },
+            { "cite": "src/shade.rs:9", "drift": "unchanged" },
+        ] }),
+    )
+    .await;
+    let every = anchors(&s, "").await;
+    assert_eq!(every.as_array().unwrap().len(), 1);
+    let a = &every[0]["anchors"][0];
+    assert_eq!(a["checked_head"], LANTERN_HEAD);
+    assert_eq!(
+        a["drift"],
+        json!([{ "cite": "src/shade.rs:4", "drift": "shifted", "to": 6 }])
+    );
+    let last = s.events("T1").await.pop().unwrap();
+    assert_eq!(last["note"], "checked .: 1 shifted");
+    let (_, about) = s
+        .send(
+            Method::GET,
+            &format!("/context/T1?project={SLUG}"),
+            "agentkey",
+            None,
+        )
+        .await;
+    assert_eq!(about["anchors"][0]["sha"], LANTERN_SHA);
+    assert_eq!(about["anchors"][0].get("cites"), Some(&json!([])));
+    assert_eq!(about["anchors"][0]["drift"][0]["drift"], "shifted");
+    assert_eq!(
+        s.refused(
+            "anchor-check",
+            json!({ "id": "T1", "repo": ".", "sha": LANTERN_HEAD, "head": LANTERN_HEAD, "drift": [] }),
+        )
+        .await,
+        format!("T1 has no anchor in . at {LANTERN_HEAD}: it was anchored again since, so check it again")
+    );
+    assert_eq!(anchors(&s, "ids=Q1").await[0]["anchors"], json!([]));
+}
+
+#[tokio::test]
+async fn test_an_edit_logs_the_note_it_gives_for_its_body() {
+    let s = proposed_tree().await;
+    s.ok(
+        "edit",
+        json!({ "id": "T1", "body": "Moved to `src/shade.rs:6`.", "note": "anchors: 1 lines moved" }),
+    )
+    .await;
+    let last = s.events("T1").await.pop().unwrap();
+    assert_eq!(last["note"], "anchors: 1 lines moved");
+}

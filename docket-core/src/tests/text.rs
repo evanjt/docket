@@ -148,3 +148,21 @@ fn test_principle_cites_name_every_plan_a_body_cites() {
         ]
     );
 }
+
+#[test]
+fn test_a_cited_range_keeps_its_last_line() {
+    let body = "Reads `src/kiln.rs:12-30` and `src/kiln.rs:12`, then `src/vat.rs`.";
+    let got: Vec<(String, Option<i64>, Option<i64>)> = cited_ranges(body)
+        .into_iter()
+        .map(|(c, end)| (c.path, c.line, end))
+        .collect();
+    assert_eq!(
+        got,
+        vec![
+            ("src/kiln.rs".into(), Some(12), Some(30)),
+            ("src/kiln.rs".into(), Some(12), None),
+            ("src/vat.rs".into(), None, None),
+        ]
+    );
+    assert_eq!(citations(body).len(), 2);
+}

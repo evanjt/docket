@@ -61,7 +61,7 @@ async fn seeded() -> (Router, Scratch) {
         ),
         (
             "new",
-            json!({"key": "B", "title": "Crust \u{e9}", "release": "1.1.0", "body": "- **Evidence.** `src/crust.ts:3` and `tests/crust_test.rs`.\n"}),
+            json!({"key": "B", "title": "Crust \u{e9}", "release": "1.1.0", "body": "- **Evidence.** `src/crust.ts:3` and `tests/crust_test.rs`.\n- **Principles.** Serves A1#1.\n"}),
         ),
         ("new", json!({"key": "B", "title": "Old pace"})),
         (
@@ -94,6 +94,24 @@ async fn seeded() -> (Router, Scratch) {
         (
             "close",
             json!({"id": "Q1", "resolution": "opened B1", "gates": "passed: all"}),
+        ),
+        ("propose", json!({"id": "A2"})),
+        (
+            "new",
+            json!({"key": "I", "title": "How deep the pantry goes", "parent": "A2"}),
+        ),
+        ("explore", json!({"id": "I1"})),
+        (
+            "shelve",
+            json!({"id": "A2", "until": "2099-01-01", "note": "after the thaw"}),
+        ),
+        (
+            "anchor",
+            json!({"id": "I1", "anchors": [
+                {"repo": ".", "sha": "0123456789abcdef0123456789abcdef01234567",
+                 "cites": [{"path": "src/crust.ts", "line": 3, "lines": ["let crust = 1;"]}]},
+                {"repo": "docs", "sha": "89abcdef0123456789abcdef0123456789abcdef", "cites": []},
+            ]}),
         ),
     ];
     for (verb, mut body) in steps {
@@ -149,6 +167,23 @@ async fn dependencies(db: &Scratch) -> Vec<serde_json::Value> {
         .collect()
 }
 
+/// Each row of a table keyed by item, as JSON with its item id and no rid.
+async fn rows_of(db: &Scratch, table: &str) -> Vec<serde_json::Value> {
+    db.db
+        .query_all_raw(docket_migration::statement(
+            &format!(
+                "SELECT to_jsonb(t) - 'rid' || jsonb_build_object('item', i.id) \
+                 FROM {table} t JOIN items i USING (rid) ORDER BY i.id, 1"
+            ),
+            vec![],
+        ))
+        .await
+        .unwrap()
+        .iter()
+        .map(|r| r.try_get_by_index::<serde_json::Value>(0).unwrap())
+        .collect()
+}
+
 #[tokio::test]
 async fn test_restore_round_trips_a_full_dump() {
     let (live, seeded_db) = seeded().await;
@@ -161,7 +196,7 @@ async fn test_restore_round_trips_a_full_dump() {
         counts,
         Restored {
             projects: 1,
-            items: 6,
+            items: 7,
             events: before.events.len()
         }
     );
@@ -183,7 +218,16 @@ async fn test_restore_round_trips_a_full_dump() {
     )
     .await
     .unwrap();
-    assert_eq!(cites, 3);
+    assert_eq!(cites, 4);
+    let principle: i64 = scalar(
+        &db.db,
+        "SELECT COUNT(*) FROM links l JOIN items s ON s.rid=l.rid JOIN items t ON t.rid=l.to_rid \
+         WHERE l.kind='cites_principle' AND s.id='B1' AND t.id='A1' AND l.to_line=1",
+        vec![],
+    )
+    .await
+    .unwrap();
+    assert_eq!(principle, 1);
     let restored = attempts(&db).await;
     assert!(restored.iter().any(|a| a["actor"] == "owner"));
     assert_eq!(attempts(&seeded_db).await, restored);
@@ -201,6 +245,11 @@ async fn test_restore_round_trips_a_full_dump() {
     }
     assert!(as_map(&after)["o/p/items/Q1.md"].contains("\nassignments: [{"));
     assert!(!as_map(&after)["o/p/project.json"].contains("\"keys\""));
+    for (table, n) in [("proposals", 1), ("explorations", 1), ("anchors", 2)] {
+        let restored = rows_of(&db, table).await;
+        assert_eq!(restored.len(), n, "{table}");
+        assert_eq!(rows_of(&seeded_db, table).await, restored, "{table}");
+    }
     let restored = dependencies(&db).await;
     assert_eq!(restored.len(), 3);
     assert_eq!(dependencies(&seeded_db).await, restored);
@@ -235,7 +284,7 @@ async fn test_restore_refuses_a_database_that_holds_items() {
     let db = Scratch::bare(2).await;
     restore(dir.path(), &db.url()).await.unwrap();
     let refused = restore(dir.path(), &db.url()).await.unwrap_err();
-    assert!(refused.contains("already holds 6 items"), "{refused}");
+    assert!(refused.contains("already holds 7 items"), "{refused}");
 }
 
 #[tokio::test]
@@ -297,6 +346,38 @@ async fn test_restore_brings_back_publications_newest_first_with_their_plans() {
     let restored = call(&after, Method::GET, "/publications?project=o/p", None).await;
     assert_eq!(restored, before);
     assert_eq!(restored["publications"][0]["plans"], json!(["A1"]));
+}
+
+#[tokio::test]
+async fn test_restore_brings_back_the_squash_map_with_its_publication() {
+    let (live, _db) = seeded().await;
+    let published = "a".repeat(40);
+    let body = json!({
+        "project": "o/p",
+        "published": published,
+        "work": published,
+        "moved": [{"old": "1".repeat(40), "new": published, "behind": 1}],
+        "inner": [{"path": "glaze", "replaces": [{"old": "2".repeat(40), "new": "b".repeat(40)}]}],
+    });
+    call(&live, Method::POST, "/do/publication", Some(body)).await;
+    let page = full_page(&live).await;
+    let files = as_map(&page);
+    let map = &files["o/p/squash_map.jsonl"];
+    assert_eq!(map.lines().count(), 2, "{map}");
+    assert!(!files["o/p/project.json"].contains("squash_map"));
+    let dir = tempfile::tempdir().unwrap();
+    write_all(dir.path(), &page);
+    let db = Scratch::bare(2).await;
+    restore(dir.path(), &db.url()).await.unwrap();
+    let after = app(&db.db, Keys::parse("box owner k").unwrap());
+    let uri = format!("/squashed?project=o/p&sha={}", "1".repeat(10));
+    let found = call(&after, Method::GET, &uri, None).await;
+    assert_eq!(found["found"][0]["into"], published);
+    assert_eq!(found["found"][0]["behind"], 1);
+    assert_eq!(
+        as_map(&full_page(&after).await)["o/p/squash_map.jsonl"],
+        *map
+    );
 }
 
 #[tokio::test]

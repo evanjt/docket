@@ -14,7 +14,7 @@ use crate::fail::{Fail, Result};
 use crate::jsonout::{Json, cut, or_none};
 
 const FLOW: &[&str] = &["ready", "in progress", "to land", "done"];
-const ASIDE: &[&str] = &["job failed", "blocked", "waiting on owner", "parked"];
+const ASIDE: &[&str] = &["job failed", "blocked", "waiting on owner"];
 const WIDTH: usize = 160;
 /// Rows each block shows before it says how many more.
 const SHOWN: usize = 21;
@@ -107,6 +107,7 @@ pub fn json_status(r: &Read) -> Value {
         "due": s["due"],
         "plans": s["plans"],
         "plan_count": s["plan_count"],
+        "proposals": s["proposals"],
         "problems": Value::Object(
             check::counts(&s["problems"]).into_iter().map(|(k, n)| (k, n.into())).collect()
         ),
@@ -159,6 +160,7 @@ pub fn render(slug: &str, r: &Read) -> Vec<String> {
     out.extend(titled_lines("AUDITS DUE", "", "no plan is due", &s["due"]));
     out.extend(r.squash.iter().cloned());
     out.push(plans_line(&s["plan_count"]));
+    out.extend(proposals_line(&s["proposals"]));
     out.extend(plan_lines(&s["plans"]));
     let problems = problem_summary(&s["problems"]);
     if !problems.is_empty() {
@@ -174,7 +176,7 @@ pub fn render(slug: &str, r: &Read) -> Vec<String> {
     out
 }
 
-/// `ready 212 > in progress 17 > to land 2 > done 141    job failed 1  blocked 3  parked 9`.
+/// `ready 212 > in progress 17 > to land 2 > done 141    job failed 1  blocked 3`.
 #[must_use]
 pub fn flow_line(total: &[(String, u64)]) -> String {
     let head: Vec<String> = FLOW
@@ -267,6 +269,19 @@ fn titled_lines(name: &str, hint: &str, none: &str, list: &Value) -> Vec<String>
 fn plans_line(c: &Value) -> String {
     let n = |k: &str| c[k].as_u64().unwrap_or(0);
     format!("Plans: {} open, {} audit due", n("open"), n("audit_due"))
+}
+
+/// `Proposals: 14 held (2 shelved, 3 drifted): docket proposals`, none while no proposal is held.
+fn proposals_line(c: &Value) -> Option<String> {
+    let n = |k: &str| c[k].as_u64().unwrap_or(0);
+    (n("held") > 0).then(|| {
+        format!(
+            "Proposals: {} held ({} shelved, {} drifted): docket proposals",
+            n("held"),
+            n("shelved"),
+            n("drifted")
+        )
+    })
 }
 
 /// PLANS: those with tickets being worked first, then the nearest done.

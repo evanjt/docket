@@ -1,8 +1,8 @@
 ## The docket
 
-Work is tracked in docket, one role a session: `/plan` turns a goal into
-tickets, `/work` takes the next ticket, `/audit` checks a plan whose tickets
-are all closed, `/lead` dispatches them as jobs. `docket skills` prints the
+Work is tracked in docket, one role a session: `/plan` makes tickets, `/work` takes
+the next, `/audit` checks a finished plan, `/lead` dispatches jobs, `/ideate`
+reviews held proposals. `docket skills` prints the
 project's facts.
 
 - Claim: `docket --branch BRANCH start ID`. Work in a worktree off your

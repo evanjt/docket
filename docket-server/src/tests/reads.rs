@@ -1490,3 +1490,190 @@ async fn test_files_prefix_escapes_wildcards_and_ignores_case() {
         assert_eq!(got, want, "prefix {prefix}");
     }
 }
+
+const HELD: &str = r#"
+INSERT INTO projects (slug, skills, created_at, updated_at) VALUES ('o/h', '{}', 'c', 'u');
+INSERT INTO releases (id, project, name, position) VALUES (90, 'o/h', '1.0', 0);
+INSERT INTO items (rid, project, key, num, title, state, body, opened_at, updated_at) VALUES
+  (910, 'o/h', 'A', 1, 'Glaze the kiln shelves', 'open', '', 'o10', 'u10'),
+  (911, 'o/h', 'T', 1, 'Mix the glaze', 'open', '', 'o11', 'u11'),
+  (912, 'o/h', 'I', 1, 'Which clay body', 'open', '', 'o12', 'u12'),
+  (913, 'o/h', 'Q', 1, 'Matte or gloss', 'open', '', 'o13', 'u13'),
+  (915, 'o/h', 'T', 2, 'Sweep the studio', 'open', '', 'o15', 'u15'),
+  (916, 'o/h', 'A', 2, 'Build a second wheel', 'open', '', 'o16', 'u16'),
+  (917, 'o/h', 'I', 2, 'How hot the kiln runs', 'open', '', 'o17', 'u17');
+INSERT INTO items (rid, project, key, num, title, state, decision, decided_at, body, opened_at, updated_at) VALUES
+  (914, 'o/h', 'Q', 2, 'Cone six or ten', 'open', 'Derived from the clay: cone six', 'd14', '', 'o14', 'u14');
+UPDATE items SET parent_rid=910 WHERE rid IN (911, 912, 913, 914, 917);
+UPDATE items SET release_id=90 WHERE project='o/h';
+INSERT INTO dependencies (rid, on_rid, created_at) VALUES (911, 915, 'w11');
+INSERT INTO assignments (rid, assignee, kind, started_at, branch, host) VALUES
+  (913, 'owner', 'ask', 'o13', NULL, '');
+INSERT INTO events (uid, project, rid, at, host, kind, note, data) VALUES
+  ('h1', 'o/h', 911, 'e11', 'devbox', 'decided', 'chose ash', '{"derived": "the clay"}');
+INSERT INTO proposals (rid, proposed_at, shelved_until, lodged_at) VALUES
+  (910, 'p10', NULL, NULL), (916, 'p16', 'spring', NULL);
+INSERT INTO explorations (rid, at, host) VALUES (917, 'x17', 'devbox');
+INSERT INTO anchors (rid, repo, sha, at, drift) VALUES
+  (911, '.', '0123456789abcdef0123456789abcdef01234567', 'a11', '[{"cite": "src/kiln.rs:3", "drift": "changed"}]');
+"#;
+
+/// A router over the held project, with the proposal lodged when `lodged`.
+async fn held_app(lodged: bool) -> (Router, Scratch) {
+    let s = Scratch::new(2).await;
+    s.seed(HELD).await;
+    s.seed(crate::tests::TYPES_BY_KEY).await;
+    if lodged {
+        s.seed("UPDATE proposals SET lodged_at='l10' WHERE rid=910;")
+            .await;
+    }
+    (app(&s.db, Keys::parse("devbox agent secret").unwrap()), s)
+}
+
+async fn held_read(app: &Router, path: &str) -> Value {
+    let sep = if path.contains('?') { '&' } else { '?' };
+    let req = Request::builder()
+        .uri(format!("{path}{sep}project=o/h"))
+        .header(AUTHORIZATION, "Bearer secret")
+        .body(Body::empty())
+        .unwrap();
+    let resp = app.clone().oneshot(req).await.unwrap();
+    let status = resp.status();
+    let body: Value =
+        serde_json::from_slice(&to_bytes(resp.into_body(), usize::MAX).await.unwrap()).unwrap();
+    assert_eq!(status, StatusCode::OK, "{path}: {body}");
+    body
+}
+
+async fn held_ids(app: &Router, path: &str) -> Vec<String> {
+    let body = held_read(app, path).await;
+    body.as_array()
+        .unwrap_or_else(|| panic!("{path} gave {body}"))
+        .iter()
+        .map(|r| r["id"].as_str().unwrap().to_string())
+        .collect()
+}
+
+/// Scenario: a proposal the owner has not lodged holds a ticket waiting on an ordinary one, an
+/// investigation, an asked question and a derived one; a second proposal is shelved, and one
+/// investigation under the first was explored.
+/// Expected behaviour: no queue, owner list or count reaches a held item, the summary counts the
+/// proposals, and lodging the first brings each held item back.
+#[tokio::test]
+async fn test_held_items_stay_out_of_every_list_and_count_until_lodged() {
+    let (app, _s) = held_app(false).await;
+    let mut next = held_ids(&app, "/next?any_release=true").await;
+    next.sort();
+    assert_eq!(next, ["I2", "T2"]);
+    assert_eq!(held_ids(&app, "/next?id=T1").await, Vec::<String>::new());
+    assert_eq!(held_ids(&app, "/todo").await, Vec::<String>::new());
+    assert_eq!(held_ids(&app, "/questions").await, Vec::<String>::new());
+    assert_eq!(held_ids(&app, "/questions?proposal=A1").await, ["Q1"]);
+    assert_eq!(held_ids(&app, "/research").await, Vec::<String>::new());
+    assert_eq!(held_ids(&app, "/waiting").await, Vec::<String>::new());
+    assert_eq!(held_ids(&app, "/derived").await, Vec::<String>::new());
+    let shown = held_read(&app, "/show/T1").await;
+    assert_eq!(shown["word"], "proposed", "{shown}");
+    let list = held_read(&app, "/open").await;
+    let word = |id: &str| {
+        list.as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["id"] == id)
+            .map(|r| r["word"].clone())
+    };
+    assert_eq!(word("A1"), Some(json!("proposed")));
+    assert_eq!(word("Q1"), Some(json!("proposed")));
+    assert_eq!(word("A2"), Some(json!("shelved")));
+    assert_eq!(word("I2"), Some(json!("ready")));
+    let status = held_read(&app, "/status?full=true").await;
+    assert_eq!(status["total"], 2, "{status}");
+    assert_eq!(status["by_word"], json!({"ready": 2}));
+    assert_eq!(
+        status["summary"]["proposals"],
+        json!({"held": 2, "shelved": 1, "drifted": 1, "items": 6})
+    );
+    assert_eq!(status["whole"]["progress"]["total"], 2);
+    assert_eq!(status["metrics"]["forecast"]["open"], 2);
+    let releases = held_read(&app, "/metrics?scope=releases").await;
+    assert_eq!(releases["releases"][0]["open"], 2, "{releases}");
+
+    let (app, _s) = held_app(true).await;
+    let mut next = held_ids(&app, "/next?any_release=true").await;
+    next.sort();
+    assert_eq!(next, ["I1", "I2", "Q2", "T2"]);
+    assert_eq!(held_ids(&app, "/todo").await, ["Q2", "Q1"]);
+    assert_eq!(held_ids(&app, "/questions").await, ["Q1"]);
+    assert_eq!(
+        held_ids(&app, "/questions?proposal=A1").await,
+        Vec::<String>::new()
+    );
+    assert_eq!(held_ids(&app, "/research").await, ["Q2"]);
+    assert_eq!(held_ids(&app, "/waiting").await, ["T1"]);
+    assert_eq!(held_ids(&app, "/derived").await, ["T1", "Q2"]);
+    let status = held_read(&app, "/status?full=true").await;
+    assert_eq!(
+        status["summary"]["proposals"],
+        json!({"held": 1, "shelved": 1, "drifted": 0, "items": 1})
+    );
+}
+
+/// Scenario: one proposal holds a ticket, two investigations (one explored and open) and two
+/// questions; a second is shelved; a third was dropped with a reason and a fourth was lodged.
+/// Expected behaviour: `/proposals` lists the two live ones with their stage and counts, the
+/// filters narrow them, `declined` returns the dropped one with its reason and no live one, and
+/// `lodged` the lodged one with its release.
+#[tokio::test]
+async fn test_proposals_digest_reads_stage_counts_declined_and_lodged() {
+    let s = Scratch::new(2).await;
+    s.seed(HELD).await;
+    s.seed(crate::tests::TYPES_BY_KEY).await;
+    s.seed(
+        "INSERT INTO items (rid, project, key, num, title, state, resolution, body, opened_at, updated_at) VALUES
+           (920, 'o/h', 'A', 3, 'Retire the old kiln', 'dropped', 'the owner declined it', '', 'o20', 'u20'),
+           (921, 'o/h', 'A', 4, 'Stock the glaze shelf', 'open', NULL, '**Value.** Glazes stay findable. Second line.', 'o21', 'u21');
+         UPDATE items SET release_id=90 WHERE rid=921;
+         INSERT INTO proposals (rid, proposed_at, shelved_until, lodged_at) VALUES
+           (920, 'p20', NULL, NULL), (921, 'p21', NULL, 'l21');",
+    )
+    .await;
+    let app = app(&s.db, Keys::parse("devbox agent secret").unwrap());
+    let rows = held_read(&app, "/proposals").await;
+    let rows = rows.as_array().unwrap();
+    let ids: Vec<&str> = rows.iter().map(|r| r["id"].as_str().unwrap()).collect();
+    assert_eq!(ids, ["A1", "A2"]);
+    assert_eq!(rows[0]["stage"], "exploring", "{rows:?}");
+    assert_eq!(rows[1]["stage"], "shelved");
+    assert_eq!(
+        rows[0]["counts"],
+        json!([{"key": "T", "n": 1}, {"key": "I", "n": 2}, {"key": "Q", "n": 2}])
+    );
+    assert_eq!(rows[0]["explored"], json!({"open": 1, "closed": 0}));
+    assert_eq!(held_ids(&app, "/proposals?stage=shelved").await, ["A2"]);
+    assert_eq!(
+        held_ids(&app, "/proposals?drifted=true").await,
+        Vec::<String>::new()
+    );
+    let declined = held_read(&app, "/proposals?declined=true").await;
+    assert_eq!(declined.as_array().unwrap().len(), 1, "{declined}");
+    assert_eq!(declined[0]["id"], "A3");
+    assert_eq!(declined[0]["reason"], "the owner declined it");
+    let lodged = held_read(&app, "/proposals?lodged=true").await;
+    assert_eq!(lodged[0]["id"], "A4");
+    assert_eq!(lodged[0]["release"], "1.0");
+    assert_eq!(lodged[0]["value"], "Glazes stay findable.");
+    let ctx = held_read(&app, "/context/A1").await;
+    assert_eq!(ctx["proposal"]["stage"], "exploring");
+    assert_eq!(ctx["proposal"]["tree"].as_array().unwrap().len(), 5);
+    let first = &ctx["proposal"]["tree"][0];
+    assert_eq!(
+        (
+            first["id"].as_str(),
+            first["depth"].as_u64(),
+            first["word"].as_str()
+        ),
+        (Some("T1"), Some(0), Some("waiting"))
+    );
+    assert_eq!(first["waits_on"], json!(["T2"]));
+    assert!(held_read(&app, "/context/T2").await["proposal"].is_null());
+}

@@ -155,3 +155,18 @@ describe('knownId', () => {
     expect(knownId('T9', undefined, [])).toBe(false);
   });
 });
+
+describe('plans held by a proposal', () => {
+  it('leaves out a plan the owner has not lodged or has shelved', () => {
+    const held: Graph = {
+      project: 'o/p',
+      nodes: [
+        { ...node('A1', 'audit', 'under way', 1), progress: served(0, 1, 0) },
+        { ...node('A2', 'audit', 'proposed', 2), progress: served(0, 1, 0) },
+        { ...node('A3', 'audit', 'shelved', 3), progress: served(0, 1, 0) },
+      ],
+      edges: [],
+    };
+    expect(plans(board(held), 'audit').map((r) => r.node.id)).toEqual(['A1']);
+  });
+});

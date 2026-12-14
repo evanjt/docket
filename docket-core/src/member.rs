@@ -72,11 +72,22 @@ pub fn descendants(ties: &[Tie], rid: i64) -> HashSet<i64> {
 /// The plans above `rid`, its parent first, up to the top or the first one seen twice.
 #[must_use]
 pub fn ancestors(ties: &[Tie], rid: i64) -> Vec<i64> {
-    let up: HashMap<i64, i64> = ties
-        .iter()
+    climb(&parents(ties), rid)
+}
+
+/// Each item's parent along the parent edges, for walking up many items at once.
+#[must_use]
+pub fn parents(ties: &[Tie]) -> HashMap<i64, i64> {
+    ties.iter()
         .filter(|t| t.is_parent())
         .map(|t| (t.rid, t.to))
-        .collect();
+        .collect()
+}
+
+/// The plans above `rid` by its parents' map, its parent first, up to the top or the first one seen
+/// twice.
+#[must_use]
+pub fn climb<S: BuildHasher>(up: &HashMap<i64, i64, S>, rid: i64) -> Vec<i64> {
     let (mut out, mut seen, mut at) = (Vec::new(), HashSet::from([rid]), rid);
     while let Some(&p) = up.get(&at) {
         if !seen.insert(p) {

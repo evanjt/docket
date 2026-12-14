@@ -106,6 +106,54 @@ export interface Whole {
   areas: AreaProgress[];
 }
 
+/** What the last drift check of a proposal's anchor found, by kind of drift. */
+export interface AnchorBrief {
+  repo: string;
+  sha: string;
+  at: string;
+  drift: Record<string, number>;
+}
+
+/** One item under a proposal, with its depth below it. */
+export interface HeldItem {
+  id: string;
+  key: string;
+  title: string;
+  state: string;
+  word: string;
+  waits_on: string[];
+  depth: number;
+}
+
+/** One proposal as `/proposals` reads it. */
+export interface ProposalRow {
+  id: string;
+  title: string;
+  state: string;
+  stage: string;
+  shelved_until: string | null;
+  lodged_at: string | null;
+  counts: { key: string; n: number }[];
+  explored: { open: number; closed: number };
+  anchor: AnchorBrief | null;
+  value: string | null;
+  /** Why a declined proposal was dropped. */
+  reason: string | null;
+  opened_at: string;
+  tree: HeldItem[];
+  area: string | null;
+  release: string | null;
+}
+
+/** What `/context` says of an item beyond its row. */
+export interface Context {
+  /** The proposal that holds the item, when one does. */
+  held_by?: string | null;
+  /** A proposal's stage and held tree. */
+  proposal?: { stage: string; tree: HeldItem[] } | null;
+  anchors?: { repo: string; sha: string; at: string; checked_at?: string | null; drift?: { path?: string; drift?: string }[] | null }[];
+}
+
 export interface Shown extends Row {
   related: string[];
   origin: string[];

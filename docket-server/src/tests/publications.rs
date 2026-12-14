@@ -221,3 +221,129 @@ async fn test_uncovered_lists_closed_plans_no_publication_covers_with_their_reso
     .await;
     assert!(plain.get("uncovered").is_none());
 }
+
+/// The one text column of each row a query returns.
+async fn texts(db: &Scratch, text: &str) -> Vec<String> {
+    use sea_orm::ConnectionTrait;
+    db.db
+        .query_all_raw(crate::store::sql(text, vec![]))
+        .await
+        .unwrap()
+        .iter()
+        .map(|r| r.try_get_by_index::<String>(0).unwrap())
+        .collect()
+}
+
+async fn resolved(app: &Router, repo: &str, shas: &[&str]) -> Value {
+    let uri = format!(
+        "/squashed?project={SLUG}&repo={repo}&sha={}",
+        shas.join(",")
+    );
+    let (status, out) = send(app, Method::GET, &uri, None).await;
+    assert_eq!(status, StatusCode::OK, "{out}");
+    out["found"].clone()
+}
+
+#[tokio::test]
+async fn test_a_publication_stores_each_commit_it_replaced_and_each_submodule_pair() {
+    let (db, app) = scratch().await;
+    let published = "f".repeat(40);
+    let body = json!({
+        "project": SLUG,
+        "published": published,
+        "work": published,
+        "replaces": ["1".repeat(40), "2".repeat(40), "3".repeat(40)],
+        "moved": [
+            {"old": "1".repeat(40), "new": published, "behind": 2},
+            {"old": "3".repeat(40), "new": published, "behind": 0},
+        ],
+        "inner": [{"path": "glaze", "replaces": [
+            {"old": "4".repeat(40), "new": "e".repeat(40), "behind": 0},
+        ]}],
+    });
+    let (status, out) = send(&app, Method::POST, "/do/publication", Some(body)).await;
+    assert_eq!(status, StatusCode::OK, "{out}");
+    let rows = texts(
+        &db,
+        "SELECT repo || ' ' || left(old_sha, 1) || ' ' || left(new_sha, 1) || ' ' \
+             || COALESCE(behind::text, '-') || ' ' || (publication_id IS NOT NULL)::text \
+             FROM squash_map ORDER BY repo, old_sha",
+    )
+    .await;
+    assert_eq!(
+        rows,
+        [
+            ". 1 f 2 true",
+            ". 2 f - true",
+            ". 3 f 0 true",
+            "glaze 4 e 0 true",
+        ]
+    );
+    let found = resolved(&app, ".", &[&"1".repeat(10), &"3".repeat(40)]).await;
+    assert_eq!(found[0]["into"], published);
+    assert_eq!(found[0]["exact"], false);
+    assert_eq!(found[0]["behind"], 2);
+    assert_eq!(found[1]["exact"], true);
+    let found = resolved(&app, "glaze", &[&"4".repeat(7)]).await;
+    assert_eq!(found[0]["into"], "e".repeat(40));
+}
+
+#[tokio::test]
+async fn test_a_sha_squashed_twice_resolves_to_the_newest_and_an_unknown_one_to_none() {
+    let (_db, app) = scratch().await;
+    for (old, new, behind) in [('1', 'a', 1), ('a', 'b', 0)] {
+        let published = new.to_string().repeat(40);
+        let body = json!({
+            "project": SLUG,
+            "published": published,
+            "work": published,
+            "replaces": [old.to_string().repeat(40)],
+            "moved": [{"old": old.to_string().repeat(40), "new": published, "behind": behind}],
+        });
+        let (status, out) = send(&app, Method::POST, "/do/publication", Some(body)).await;
+        assert_eq!(status, StatusCode::OK, "{out}");
+    }
+    let found = resolved(&app, ".", &[&"1".repeat(12), &"9".repeat(12)]).await;
+    let found = found.as_array().unwrap();
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found[0]["sha"], "1".repeat(12));
+    assert_eq!(found[0]["old"], "1".repeat(40));
+    assert_eq!(found[0]["into"], "b".repeat(40));
+    assert_eq!(found[0]["squashes"], 2);
+    assert_eq!(found[0]["behind"], 1);
+    assert_eq!(found[0]["exact"], false);
+    let uri = format!("/squashed?project={SLUG}&sha=xyz");
+    let (status, _) = send(&app, Method::GET, &uri, None).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+}
+
+#[tokio::test]
+async fn test_a_backfill_records_only_the_commits_the_map_lacks_and_names_their_publication() {
+    let (db, app) = scratch().await;
+    let published = "a".repeat(40);
+    let body = json!({
+        "project": SLUG,
+        "published": published,
+        "work": published,
+        "moved": [{"old": "1".repeat(40), "new": published, "behind": 0}],
+    });
+    send(&app, Method::POST, "/do/publication", Some(body)).await;
+    let body = json!({
+        "project": SLUG,
+        "repo": ".",
+        "moved": [
+            {"old": "1".repeat(40), "new": "b".repeat(40), "behind": 0},
+            {"old": "2".repeat(40), "new": published, "behind": 1},
+        ],
+    });
+    let (status, out) = send(&app, Method::POST, "/do/squashed", Some(body)).await;
+    assert_eq!(status, StatusCode::OK, "{out}");
+    assert_eq!(out["recorded"], 1);
+    let rows = texts(
+        &db,
+        "SELECT left(old_sha, 1) || left(new_sha, 1) || (publication_id IS NOT NULL)::text \
+             FROM squash_map ORDER BY old_sha",
+    )
+    .await;
+    assert_eq!(rows, ["1atrue", "2atrue"]);
+}

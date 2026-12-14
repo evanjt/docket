@@ -9,6 +9,7 @@ use serde_json::{Map, Value, json};
 
 use docket_core::assignment::{Held, HeldFields};
 use docket_core::item::turn_of;
+use docket_core::proposal::Hold;
 use docket_core::stall::Wait;
 use docket_core::word::{ItemType, Kind, PRIORITIES, Standing, kind_of_type};
 
@@ -144,10 +145,12 @@ async fn totals<C: ConnectionTrait>(
 }
 
 /// The status word of a row, the same on every surface: an open claim is its open assignment, read
-/// with its job's end, an open ask the owner's turn, and `waiting` whether its dependencies hold it.
+/// with its job's end, an open ask the owner's turn, `waiting` whether its dependencies hold it and
+/// `proposal` the proposal that holds it, as `store::holds_in` reads it.
 pub fn word_of(
     state: &str,
     held: Option<&Held>,
+    proposal: Option<Hold>,
     waiting: bool,
     kind: Kind,
     members: Members,
@@ -159,6 +162,7 @@ pub fn word_of(
     let asked = matches!(held, Some(Held::Ask(_)));
     Standing::of(state, claim, waiting, turn_of(state, asked))
         .holding(kind, members.open, members.closed)
+        .held_by(proposal)
         .word()
 }
 
@@ -209,6 +213,8 @@ struct Facts {
     areas: HashMap<i64, String>,
     waits: std::collections::BTreeMap<i64, Wait>,
     held: HashMap<i64, Held>,
+    /// The proposal holding each row that one holds.
+    holds: HashMap<i64, Hold>,
     /// Each row's own label names, then those of each plan above it, nearest first, each once.
     labels: HashMap<i64, Vec<String>>,
     /// The repositories each row changes: the nearest set a repo label names, walking up.
@@ -251,6 +257,7 @@ async fn facts<C: ConnectionTrait>(db: &C, rows: &[Shaped]) -> Result<Facts, DbE
     let waits =
         crate::verbs::graph::waits_where(db, "d.rid = ANY(?)", vec![rids.clone().into()]).await?;
     let held = crate::store::held(db, &rids).await?;
+    let holds = crate::store::holds(db, &rids).await?;
     let mut chains: HashMap<i64, Vec<i64>> = HashMap::new();
     for r in db
         .query_all_raw(sql(
@@ -312,6 +319,7 @@ async fn facts<C: ConnectionTrait>(db: &C, rows: &[Shaped]) -> Result<Facts, DbE
         areas,
         waits,
         held,
+        holds,
         labels,
         repos,
     })
@@ -345,6 +353,7 @@ pub async fn public_many<C: ConnectionTrait>(
             json!(word_of(
                 &row.state,
                 held.as_ref(),
+                facts.holds.get(&row.rid).copied(),
                 wait.is_some(),
                 kind,
                 members

@@ -2,7 +2,8 @@ import type { Offer, Offers } from './types';
 
 /** The verbs an item can take, as the server names them. */
 export type Verb =
-  | 'answer' | 'reply' | 'start' | 'close' | 'release' | 'resume' | 'ask' | 'wait' | 'reopen' | 'drop';
+  | 'answer' | 'reply' | 'start' | 'close' | 'release' | 'resume' | 'ask' | 'wait' | 'reopen' | 'drop'
+  | 'lodge' | 'explore' | 'shelve' | 'unshelve';
 
 /** The verbs the server says an item takes now, the ones this page has a form for, in the server's order. */
 export function verbs(offers: Offers | undefined): Offer[] {
@@ -26,7 +27,26 @@ export const WORDING: Record<Verb, { label: string; done: string }> = {
   wait: { label: 'Wait', done: 'Waiting' },
   reopen: { label: 'Reopen', done: 'Reopened' },
   drop: { label: 'Drop', done: 'Dropped' },
+  lodge: { label: 'Lodge', done: 'Lodged' },
+  explore: { label: 'Explore', done: 'Explored' },
+  shelve: { label: 'Shelve', done: 'Shelved' },
+  unshelve: { label: 'Unshelve', done: 'Unshelved' },
 };
+
+/** A verb's wording on the item it is read on: dropping a proposal declines it. */
+export function wording(verb: Verb, proposal: boolean): { label: string; done: string } {
+  return proposal && verb === 'drop' ? { label: 'Decline', done: 'Declined' } : WORDING[verb];
+}
+
+/** The request that lodges a proposal into a release, the current one when none is named. */
+export function lodgeRequest(id: string, release: string, common: { project: string; branch: string | null }): object {
+  return { ...common, id, release: release.trim() || null };
+}
+
+/** The request that shelves a proposal until a date or a condition. */
+export function shelveRequest(id: string, until: string, note: string, common: { project: string; branch: string | null }): object {
+  return { ...common, id, until: until.trim(), note: note.trim() || null };
+}
 
 /** What the edit form held when it opened. */
 export interface Opened {

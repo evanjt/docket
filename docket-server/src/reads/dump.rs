@@ -15,7 +15,10 @@ use sea_orm::{
 };
 use serde::Deserialize;
 
-use docket_core::dump::{Dependency, DumpPage, EventDump, ItemDump, ProjectDump};
+use docket_core::api::Anchor;
+use docket_core::dump::{
+    Dependency, DumpPage, EventDump, ExploredDump, ItemDump, ProjectDump, ProposalDump,
+};
 use docket_core::jsontext;
 
 use crate::entities::project;
@@ -131,6 +134,9 @@ async fn projects(tx: &DatabaseTransaction) -> Result<Vec<ProjectDump>, DbErr> {
             .await
             .map_err(|e| DbErr::Custom(format!("{}: {e:?}", p.slug)))?
             .publications;
+        let squash_map = crate::squashed::rows(tx, &p.slug)
+            .await
+            .map_err(|e| DbErr::Custom(format!("{}: {e:?}", p.slug)))?;
         out.push(ProjectDump {
             slug: p.slug,
             remotes: p.remotes,
@@ -147,6 +153,7 @@ async fn projects(tx: &DatabaseTransaction) -> Result<Vec<ProjectDump>, DbErr> {
             areas,
             labels,
             publications,
+            squash_map,
         });
     }
     Ok(out)
@@ -165,6 +172,9 @@ async fn items(tx: &DatabaseTransaction, scope: &Scope) -> Result<Vec<ItemDump>,
     let mut links = links(tx, &rids, values.clone()).await?;
     let mut labels = labels(tx, &rids, values.clone()).await?;
     let mut depends = depends(tx, &rids, values.clone()).await?;
+    let mut proposals = proposals(tx, &rids, values.clone()).await?;
+    let mut explored = explored(tx, &rids, values.clone()).await?;
+    let mut anchors = anchors(tx, &rids, values.clone()).await?;
     let mut attempts = docket_migration::assignments::of_items(tx, &rids, values).await?;
     let mut out = Vec::with_capacity(rows.len());
     for row in rows {
@@ -177,6 +187,9 @@ async fn items(tx: &DatabaseTransaction, scope: &Scope) -> Result<Vec<ItemDump>,
         out.push(ItemDump {
             depends: depends.remove(&r.rid),
             labels: labels.remove(&r.rid),
+            proposal: proposals.remove(&r.rid),
+            explored: explored.remove(&r.rid),
+            anchors: anchors.remove(&r.rid),
             assignments: attempts.remove(&r.rid),
             origin: (!origin.is_empty()).then_some(origin),
             project: r.project,
@@ -264,6 +277,80 @@ async fn depends(
                 on: r.try_get_by_index(1)?,
                 created_at: r.try_get_by_index(2)?,
             });
+    }
+    Ok(out)
+}
+
+/// `{rid: its proposal row}` for the items of a scope.
+async fn proposals(
+    tx: &DatabaseTransaction,
+    rids: &str,
+    values: Vec<Value>,
+) -> Result<HashMap<i64, ProposalDump>, DbErr> {
+    let text = format!(
+        "SELECT rid, proposed_at, source, shelved_until, shelved_note, lodged_at \
+         FROM proposals WHERE rid IN ({rids})"
+    );
+    let mut out = HashMap::new();
+    for r in tx.query_all_raw(sql(&text, values)).await? {
+        out.insert(
+            r.try_get_by_index(0)?,
+            ProposalDump {
+                proposed_at: r.try_get_by_index(1)?,
+                source: r.try_get_by_index(2)?,
+                shelved_until: r.try_get_by_index(3)?,
+                shelved_note: r.try_get_by_index(4)?,
+                lodged_at: r.try_get_by_index(5)?,
+            },
+        );
+    }
+    Ok(out)
+}
+
+/// `{rid: its exploration row}` for the items of a scope.
+async fn explored(
+    tx: &DatabaseTransaction,
+    rids: &str,
+    values: Vec<Value>,
+) -> Result<HashMap<i64, ExploredDump>, DbErr> {
+    let text = format!("SELECT rid, at, host FROM explorations WHERE rid IN ({rids})");
+    let mut out = HashMap::new();
+    for r in tx.query_all_raw(sql(&text, values)).await? {
+        out.insert(
+            r.try_get_by_index(0)?,
+            ExploredDump {
+                at: r.try_get_by_index(1)?,
+                host: r.try_get_by_index(2)?,
+            },
+        );
+    }
+    Ok(out)
+}
+
+/// `{rid: its anchors by repository}` for the items of a scope.
+async fn anchors(
+    tx: &DatabaseTransaction,
+    rids: &str,
+    values: Vec<Value>,
+) -> Result<HashMap<i64, Vec<Anchor>>, DbErr> {
+    let text = format!(
+        "SELECT rid, repo, sha, at, cites, checked_at, checked_head, drift \
+         FROM anchors WHERE rid IN ({rids}) ORDER BY rid, repo"
+    );
+    let bad = |e: serde_json::Error| DbErr::Custom(format!("anchor: {e}"));
+    let mut out: HashMap<i64, Vec<Anchor>> = HashMap::new();
+    for r in tx.query_all_raw(sql(&text, values)).await? {
+        let cites: serde_json::Value = r.try_get_by_index(4)?;
+        let drift: Option<serde_json::Value> = r.try_get_by_index(7)?;
+        out.entry(r.try_get_by_index(0)?).or_default().push(Anchor {
+            repo: r.try_get_by_index(1)?,
+            sha: r.try_get_by_index(2)?,
+            at: r.try_get_by_index(3)?,
+            cites: serde_json::from_value(cites).map_err(bad)?,
+            checked_at: r.try_get_by_index(5)?,
+            checked_head: r.try_get_by_index(6)?,
+            drift: drift.map(serde_json::from_value).transpose().map_err(bad)?,
+        });
     }
     Ok(out)
 }

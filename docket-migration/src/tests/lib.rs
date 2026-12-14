@@ -45,6 +45,8 @@ const MIGRATIONS: &[&str] = &[
     "m20261210_045005_item_bodies",
     "m20261210_050000_related_both_ways",
     "m20261210_211810_canary_runs",
+    "m20261214_030333_proposals",
+    "m20261214_030959_squash_map_behind",
 ];
 
 /// A project with one row in every table that references its slug, as the tree stands just before
@@ -1509,4 +1511,114 @@ async fn test_the_related_repair_drops_an_unlinked_one_way_row_and_mirrors_the_r
         .map(|(a, b)| (a.to_string(), b.to_string()))
         .collect();
     assert_eq!(rows, want);
+}
+
+const SHA: &str = "0123456789abcdef0123456789abcdef01234567";
+
+#[tokio::test]
+async fn test_proposals_explorations_anchors_and_the_squash_map_hold_their_rules() {
+    let s = Scratch::bare(2).await;
+    Migrator::up(&s.db, Some(steps_before("m20261214_030333_proposals")))
+        .await
+        .unwrap();
+    s.seed(
+        "INSERT INTO projects (slug, created_at, updated_at) VALUES ('pottery/kiln', 'c', 'u'); \
+         INSERT INTO areas (id, project, name, position) VALUES (1, 'pottery/kiln', 'wheel', 1); \
+         INSERT INTO items (rid, project, key, num, title, state, type, opened_at, updated_at, area_id) VALUES \
+           (1, 'pottery/kiln', 'A', 1, 'Fire the glaze', 'open', 'plan', 'o', 'u', 1), \
+           (2, 'pottery/kiln', 'I', 1, 'Why cracks', 'open', 'investigation', 'o', 'u', 1), \
+           (3, 'pottery/kiln', 'T', 1, 'Wedge the clay', 'open', 'task', 'o', 'u', 1)",
+    )
+    .await;
+    Migrator::up(&s.db, Some(1)).await.unwrap();
+    let run = |sql: String| {
+        let db = &s.db;
+        async move { db.execute_unprepared(&sql).await }
+    };
+    run("INSERT INTO proposals (rid, proposed_at, source) VALUES (1, 't', 'scan')".into())
+        .await
+        .unwrap();
+    run("INSERT INTO explorations (rid, at, host) VALUES (2, 't', 'bench')".into())
+        .await
+        .unwrap();
+    let anchor = |sha: &str| {
+        format!("INSERT INTO anchors (rid, repo, sha, at) VALUES (3, '.', '{sha}', 't')")
+    };
+    assert!(run(anchor("abc123")).await.is_err());
+    run(anchor(SHA)).await.unwrap();
+    let squash = |sha: &str| {
+        format!(
+            "INSERT INTO squash_map (project, repo, old_sha, new_sha, at) \
+             VALUES ('pottery/kiln', '.', '{sha}', '{SHA}', 't')"
+        )
+    };
+    assert!(run(squash("abc123")).await.is_err());
+    run(squash(SHA)).await.unwrap();
+    for (n, kind) in [
+        "proposed",
+        "lodged",
+        "explored",
+        "shelved",
+        "unshelved",
+        "anchored",
+    ]
+    .iter()
+    .enumerate()
+    {
+        run(format!(
+            "INSERT INTO events (uid, project, rid, at, host, kind) \
+             VALUES ('k{n}', 'pottery/kiln', 1, 't', 'bench', '{kind}')"
+        ))
+        .await
+        .unwrap();
+    }
+    run("DELETE FROM events WHERE rid IN (1, 2, 3)".into())
+        .await
+        .unwrap();
+    run("DELETE FROM items WHERE rid IN (1, 2, 3)".into())
+        .await
+        .unwrap();
+    for table in ["proposals", "explorations", "anchors"] {
+        assert_eq!(
+            pairs(&s, &format!("SELECT count(*)::text, '' FROM {table}")).await,
+            [("0".to_string(), String::new())],
+            "{table}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_a_squash_map_row_keeps_no_distance_until_one_is_written_and_never_a_negative_one() {
+    let s = Scratch::bare(2).await;
+    Migrator::up(
+        &s.db,
+        Some(steps_before("m20261214_030959_squash_map_behind")),
+    )
+    .await
+    .unwrap();
+    s.seed(&format!(
+        "INSERT INTO projects (slug, created_at, updated_at) VALUES ('pottery/kiln', 'c', 'u'); \
+         INSERT INTO squash_map (project, repo, old_sha, new_sha, at) \
+           VALUES ('pottery/kiln', '.', '{}', '{SHA}', 't')",
+        "a".repeat(40)
+    ))
+    .await;
+    Migrator::up(&s.db, Some(1)).await.unwrap();
+    assert_eq!(
+        pairs(
+            &s,
+            "SELECT old_sha, COALESCE(behind::text, 'none') FROM squash_map"
+        )
+        .await,
+        [("a".repeat(40), "none".to_string())]
+    );
+    let insert = |behind: i64| {
+        format!(
+            "INSERT INTO squash_map (project, repo, old_sha, new_sha, at, behind) \
+             VALUES ('pottery/kiln', '.', '{}', '{SHA}', 't', {behind})",
+            if behind < 0 { "b" } else { "c" }.repeat(40)
+        )
+    };
+    assert!(s.db.execute_unprepared(&insert(-1)).await.is_err());
+    s.db.execute_unprepared(&insert(2)).await.unwrap();
 }

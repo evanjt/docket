@@ -456,6 +456,7 @@ pub async fn graph(
             word: word_of(
                 &r.state,
                 held_by.get(&r.rid),
+                r.held_by,
                 r.wait_on.is_some(),
                 kind,
                 open.get(&r.rid).copied().unwrap_or_default(),
@@ -577,8 +578,10 @@ where
     }
     drop(stream);
     let held = crate::store::held_in(db, &model.slug).await?;
+    let holds = crate::store::holds_in(db, &model.slug).await?;
     for i in &mut items {
         i.hold(held.get(&i.rid));
+        i.held_by = holds.get(&i.rid).copied();
     }
     let ties = TieRow::find_by_statement(sql(
         "SELECT l.rid, l.kind, l.to_rid FROM links l JOIN items i ON i.rid=l.rid \
@@ -801,8 +804,22 @@ pub async fn summary(
         "plans": plans(&board),
         "plan_count": plan_count(&board),
         "due": due(&board),
+        "proposals": board.proposal_count(&drifted(&db, &q.project).await?),
         "problems": problems(&db, &q.project, &board).await?,
     })))
+}
+
+/// The items of a project whose anchors reported drift at their last check.
+async fn drifted<C: ConnectionTrait>(c: &C, slug: &str) -> Result<HashSet<i64>, Failure> {
+    Ok(crate::store::column::<_, i64>(
+        c,
+        "SELECT DISTINCT a.rid FROM anchors a JOIN items i ON i.rid=a.rid WHERE i.project=? \
+         AND a.drift IS NOT NULL AND a.drift NOT IN ('null'::jsonb, '[]'::jsonb, '{}'::jsonb)",
+        vec![slug.into()],
+    )
+    .await?
+    .into_iter()
+    .collect())
 }
 
 /// Every claim in the project, oldest first: its branch, the host it was claimed on, since when, and

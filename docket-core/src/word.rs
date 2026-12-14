@@ -1,5 +1,7 @@
 use serde::{Deserialize, Serialize};
 
+use crate::proposal::{Hold, audit_due};
+
 pub const PRIORITIES: &[&str] = &["critical", "high", "normal", "low"];
 
 /// What an item is, fixed by docket. Each type names the key its new items are filed under.
@@ -127,9 +129,12 @@ pub enum Word {
     InProgress,
     ToLand,
     JobFailed,
+    /// Held by a proposal the owner has not lodged.
+    Proposed,
+    /// Held by a proposal the owner has shelved.
+    Shelved,
     Blocked,
     WaitingOnOwner,
-    Parked,
     UnderWay,
     AuditDue,
     Ready,
@@ -144,9 +149,10 @@ impl Word {
             Word::InProgress => "in progress",
             Word::ToLand => "to land",
             Word::JobFailed => "job failed",
+            Word::Proposed => "proposed",
+            Word::Shelved => "shelved",
             Word::Blocked => "blocked",
             Word::WaitingOnOwner => "waiting on owner",
-            Word::Parked => "parked",
             Word::UnderWay => "under way",
             Word::AuditDue => "audit due",
             Word::Ready => "ready",
@@ -200,8 +206,8 @@ pub struct Standing<'a> {
     pub unsatisfied_dependency: bool,
     /// The item's assignee is the owner, or it is a question without a decision.
     pub owner_turn: bool,
-    /// The item has a release.
-    pub released: bool,
+    /// The proposal that holds the item, none when no proposal does.
+    pub held: Option<Hold>,
     /// What the item opened, to any depth: open and closed.
     pub open_members: u64,
     pub closed_members: u64,
@@ -209,8 +215,8 @@ pub struct Standing<'a> {
 
 impl<'a> Standing<'a> {
     /// The standing of an item from its stored columns: the claim is its open assignment, with the
-    /// end its job reported, a wait its unsatisfied dependency, the user's turn the owner's, and
-    /// every item is released.
+    /// end its job reported, a wait its unsatisfied dependency and the user's turn the owner's. No
+    /// proposal holds it until `held_by` says one does.
     #[must_use]
     pub fn of(state: &'a str, claim: Option<JobEnd>, waiting: bool, turn: Option<&str>) -> Self {
         Standing {
@@ -219,7 +225,7 @@ impl<'a> Standing<'a> {
             job_end: claim.unwrap_or_default(),
             unsatisfied_dependency: waiting,
             owner_turn: turn == Some("user"),
-            released: true,
+            held: None,
             open_members: 0,
             closed_members: 0,
         }
@@ -238,6 +244,12 @@ impl<'a> Standing<'a> {
             },
             ..self
         }
+    }
+
+    /// The standing with the proposal that holds the item, as `proposal::held` reads it.
+    #[must_use]
+    pub fn held_by(self, held: Option<Hold>) -> Self {
+        Standing { held, ..self }
     }
 
     /// The word every read shows.
@@ -261,15 +273,19 @@ pub fn status(item: &Standing<'_>) -> Word {
             JobEnd::Done => Word::ToLand,
             JobEnd::Failed => Word::JobFailed,
         }
+    } else if let Some(hold) = item.held {
+        if hold.shelved {
+            Word::Shelved
+        } else {
+            Word::Proposed
+        }
     } else if item.unsatisfied_dependency {
         Word::Blocked
     } else if item.owner_turn {
         Word::WaitingOnOwner
-    } else if !item.released {
-        Word::Parked
     } else if item.open_members > 0 {
         Word::UnderWay
-    } else if item.closed_members > 0 {
+    } else if audit_due(item.open_members, item.closed_members, item.held.is_some()) {
         Word::AuditDue
     } else {
         Word::Ready

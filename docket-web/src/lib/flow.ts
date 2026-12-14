@@ -4,6 +4,8 @@ import type { Graph, GraphNode, Kind, Progress } from './types';
 export const FLOW = ['ready', 'in progress', 'to land'] as const;
 export const ASIDE = ['job failed', 'blocked', 'waiting on owner', 'parked'] as const;
 export const CLOSED = ['done', 'dropped'];
+/** The words of an item a proposal holds: out of every queue until the owner lodges it. */
+export const HELD = ['proposed', 'shelved'];
 
 /** What each word means, as the TUI's help words it. */
 export const MEANING: Record<string, string> = {
@@ -11,6 +13,8 @@ export const MEANING: Record<string, string> = {
   'in progress': 'a job or a person is working on it now',
   'to land': 'its job reported DONE: the build waits for the lead to land it',
   'job failed': 'its job ended without a build to land: the claim waits to be given back',
+  proposed: 'held by a proposal the owner has not lodged',
+  shelved: 'held by a proposal the owner has shelved',
   'under way': 'a plan whose tickets are open: not running work itself',
   'audit due': 'a plan whose tickets are all closed, waiting for its audit',
   blocked: 'held by a dependency that is not yet satisfied',
@@ -142,7 +146,7 @@ export function planCount(b: Board): { open: number; auditDue: number } {
 export function plans(b: Board, kind: Kind): PlanRow[] {
   const rows: PlanRow[] = [];
   for (const node of b.nodes.values()) {
-    if (node.kind !== kind || isClosed(node.word)) continue;
+    if (node.kind !== kind || isClosed(node.word) || HELD.includes(node.word)) continue;
     rows.push({ node, tally: bar(node.progress), due: node.due === true });
   }
   const share = (r: PlanRow) => (r.tally.total ? r.tally.done / r.tally.total : -1);

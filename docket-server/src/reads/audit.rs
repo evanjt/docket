@@ -126,12 +126,14 @@ pub async fn audit(
     let counts = member_counts(&db, &q.project).await?;
     let rids: Vec<i64> = found.iter().map(|r| r.rid).collect();
     let held = store::held(&db, &rids).await?;
+    let holds = store::holds(&db, &rids).await?;
     let waiting = waits(&db, &q.project).await?;
     let listed: Vec<Value> = found
         .iter()
         .map(|r| {
             let members = counts.get(&r.rid).copied().unwrap_or_default();
-            listed_row(r, held.get(&r.rid), waiting.get(&r.rid), members)
+            let proposal = holds.get(&r.rid).copied();
+            listed_row(r, held.get(&r.rid), proposal, waiting.get(&r.rid), members)
         })
         .collect();
     let mut out = json!({ "rows": listed, "breakdown": breakdown, "area": area });
@@ -148,6 +150,7 @@ pub async fn audit(
 fn listed_row(
     r: &item::Model,
     held: Option<&Held>,
+    proposal: Option<docket_core::proposal::Hold>,
     wait: Option<&Wait>,
     members: Members,
 ) -> Value {
@@ -158,7 +161,7 @@ fn listed_row(
     };
     json!({
         "id": r.id, "title": r.title, "state": r.state, "kind": kind.as_str(),
-        "word": word_of(&r.state, held, wait.is_some(), kind, members),
+        "word": word_of(&r.state, held, proposal, wait.is_some(), kind, members),
         "claim_branch": claim_branch, "wait_ref": wait.map(|w| &w.id), "resolution": r.resolution,
     })
 }
@@ -205,9 +208,12 @@ async fn about_target(
     let kind = t.item_type.kind();
     let members = counts.get(&t.rid).copied().unwrap_or_default();
     let model = rows(db, "SELECT * FROM items WHERE rid=?", vec![t.rid.into()]).await?;
+    let proposal = store::holds(db, &[t.rid]).await?.remove(&t.rid);
     let word = model
         .first()
-        .map(|m| listed_row(m, t.held.as_ref(), waiting.get(&m.rid), members)["word"].clone())
+        .map(|m| {
+            listed_row(m, t.held.as_ref(), proposal, waiting.get(&m.rid), members)["word"].clone()
+        })
         .unwrap_or_default();
     let mut served: Map<String, Value> = Map::new();
     let citing = Cited::find_by_statement(sql(

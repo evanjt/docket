@@ -443,6 +443,111 @@ pub struct RateRequest {
     pub level: String,
 }
 
+/// `propose`: a new plan filed as a proposal, or, given `id`, an open plan turned into one.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct ProposeRequest {
+    #[serde(flatten)]
+    pub common: Common,
+    /// The open plan to turn into a proposal; none files a new one from `title`.
+    #[serde(default)]
+    pub id: Option<String>,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub body: Option<String>,
+    #[serde(default)]
+    pub area: Option<String>,
+    /// The repositories it changes, comma-separated, as `new` takes them.
+    #[serde(default)]
+    pub repo: Option<String>,
+    /// Where the idea came from, as the owner or the session that raised it says.
+    #[serde(default)]
+    pub source: Option<String>,
+}
+
+/// `lodge`: a proposal's whole tree released into a release, current when none is named.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct LodgeRequest {
+    #[serde(flatten)]
+    pub common: Common,
+    pub id: String,
+    #[serde(default)]
+    pub release: Option<String>,
+}
+
+/// `explore` and `unshelve`: one item named.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct ProposalRequest {
+    #[serde(flatten)]
+    pub common: Common,
+    pub id: String,
+}
+
+/// `shelve`: a proposal out of the review until a date or a condition.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct ShelveRequest {
+    #[serde(flatten)]
+    pub common: Common,
+    pub id: String,
+    pub until: String,
+    #[serde(default)]
+    pub note: Option<String>,
+}
+
+/// One repository's anchor of an item: the commit its citations were read at, each citation with
+/// its text, and what the last recorded check found.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Anchor {
+    /// The repository, `.` or a path under the project root or `@OWNER/NAME`, as `repos` names it.
+    pub repo: String,
+    pub sha: String,
+    /// When it was recorded, set by the server.
+    #[serde(default)]
+    pub at: String,
+    #[serde(default)]
+    pub cites: Vec<crate::anchor::Cited>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checked_at: Option<String>,
+    /// The head the last recorded check read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checked_head: Option<String>,
+    /// Every citation the last recorded check found not unchanged; none before any check.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drift: Option<Vec<crate::anchor::Checked>>,
+}
+
+/// `anchor`: an item's anchors, one per repository, replacing every anchor it had.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct AnchorRequest {
+    #[serde(flatten)]
+    pub common: Common,
+    pub id: String,
+    pub anchors: Vec<Anchor>,
+}
+
+/// `anchor-check`: what a check found of one repository's anchor of an item, as `--record` posts it.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct AnchorCheckRequest {
+    #[serde(flatten)]
+    pub common: Common,
+    pub id: String,
+    pub repo: String,
+    /// The anchor's commit the check read from; a check of an anchor since replaced is refused.
+    pub sha: String,
+    pub head: String,
+    pub drift: Vec<crate::anchor::Checked>,
+}
+
+/// One item and its anchors, as `GET /anchors` returns them.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Anchored {
+    pub id: String,
+    pub state: String,
+    pub body: String,
+    pub updated_at: String,
+    pub anchors: Vec<Anchor>,
+}
+
 /// One `--set FIELD=VALUE`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SetField {
@@ -475,6 +580,9 @@ pub struct EditRequest {
     /// the plan's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub area: Option<String>,
+    /// Why the body changed, logged with the edit in place of `body replaced`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
 }
 
 /// `docket releases add|move|ship|rename|merge|rm`: one release added, its open items moved, shipped,
@@ -783,6 +891,48 @@ pub struct PublicationRequest {
     /// moved onto the published commit.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub replaces: Vec<String>,
+    /// Every commit of the squashed range with the commit that replaced it and how far it sat from
+    /// its group's end, recorded in the squash map; a commit `replaces` names that this omits is
+    /// recorded with no distance.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub moved: Vec<crate::squashed::Moved>,
+    /// Each submodule the squash rewrote, by its path, with where each of its commits went.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub inner: Vec<InnerMoved>,
+}
+
+/// A submodule's commits a squash replaced, by the submodule's path in the checkout.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InnerMoved {
+    pub path: String,
+    pub replaces: Vec<crate::squashed::Moved>,
+}
+
+/// `docket squash --index`: commits of a kept squashed range placed on the published history,
+/// recorded in the squash map where no row holds them yet.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SquashedRequest {
+    #[serde(flatten)]
+    pub common: Common,
+    /// `.` for the work branch, else a submodule's path.
+    pub repo: String,
+    pub moved: Vec<crate::squashed::Moved>,
+}
+
+/// The rows a backfill recorded; a commit the map held already is not counted.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SquashedRecorded {
+    pub project: String,
+    pub recorded: usize,
+}
+
+/// `GET /squashed`: each asked sha the map holds, resolved to the newest commit; a sha it does not
+/// hold, or a short one naming two rows, is left out.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Squashes {
+    pub project: String,
+    pub repo: String,
+    pub found: Vec<crate::squashed::Squash>,
 }
 
 /// A project's publications, newest first, the first being where the next squash starts:

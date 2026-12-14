@@ -17,7 +17,7 @@ use crate::verbs::areas;
 use crate::verbs::graph::{decided_like, refuse_later, release_list};
 use crate::verbs::releases::release_id;
 use crate::verbs::view::item_view;
-use crate::verbs::{Call, Failure, TURNS, chars, choice, require_owner};
+use crate::verbs::{Call, Failure, TURNS, chars, choice, given, require_owner};
 
 /// # Errors
 /// 403 on an agent's key whose branch holds no plan, investigation or question, 409 on an unknown
@@ -69,7 +69,7 @@ pub async fn add(
 /// What a job's filing springs from: the item its branch holds an open claim on, whatever its kind.
 /// A branch with no open claim, one that never held one or whose claim ended, files nothing and
 /// reports what it saw instead, and the owner files from nothing.
-async fn filing_from(call: &Call, caller: &Caller) -> Result<Option<Item>, Failure> {
+pub async fn filing_from(call: &Call, caller: &Caller) -> Result<Option<Item>, Failure> {
     if caller.owner {
         return Ok(None);
     }
@@ -183,6 +183,32 @@ async fn open_item(
     seen_by: Option<String>,
     from: Option<Item>,
 ) -> Result<Opened, Failure> {
+    let r = insert_item(&mut call, req, seen_by, from).await?;
+    let decided = decided_like(&call.tx.conn, &call.project, &r).await?;
+    let done = call.commit().await?;
+    let out = Opened {
+        item: item_view(&done.db, &r).await?,
+        kind: r.item_type.kind().as_str().to_string(),
+        decided_like: decided
+            .into_iter()
+            .map(|t| Decided {
+                id: t.id,
+                title: t.title,
+                decision: t.decision.unwrap_or_default(),
+            })
+            .collect(),
+    };
+    Ok(out)
+}
+
+/// A new item written inside the call's transaction: its row, its `opened` event, its origin and
+/// its plan. An item under a plan a proposal holds takes no release until the proposal is lodged.
+pub async fn insert_item(
+    call: &mut Call,
+    req: NewRequest,
+    seen_by: Option<String>,
+    from: Option<Item>,
+) -> Result<Item, Failure> {
     let key = req.key.to_uppercase();
     let item_type = require_fileable(&key)?;
     choice("turn", req.turn.as_deref(), TURNS)?;
@@ -195,9 +221,9 @@ async fn open_item(
     let body = req.body.unwrap_or_default();
     let priority = req.priority.as_deref().unwrap_or("normal");
     if turn == "user" {
-        crate::verbs::turn::ensure_owner_room(&call).await?;
+        crate::verbs::turn::ensure_owner_room(call).await?;
     }
-    let plan = parent_plan(&call, req.parent.as_deref()).await?;
+    let plan = parent_plan(call, req.parent.as_deref()).await?;
     let named_origin = match req
         .origin
         .as_deref()
@@ -207,12 +233,24 @@ async fn open_item(
         Some(id) => Some(call.item(id).await?),
         None => None,
     };
+    let held = match &plan {
+        Some(plan) => crate::verbs::proposals::held_by(&call.tx.conn, &call.slug, plan.rid)
+            .await?
+            .is_some(),
+        None => false,
+    };
+    if held && given(req.release.as_deref()).is_some() {
+        return Err(Failure::Refused(
+            crate::verbs::proposals::NO_RELEASE.to_string(),
+        ));
+    }
     let release_id = match (req.release.as_deref(), &plan) {
+        _ if held => None,
         (Some(given), _) => release_id(&call.tx.conn, &call.slug, given).await?,
         (None, Some(plan)) => plan.release_id,
         (None, None) => None,
     };
-    let area_id = filed_area(&call, req.area.as_deref(), plan.as_ref()).await?;
+    let area_id = filed_area(call, req.area.as_deref(), plan.as_ref()).await?;
     let title = req.title.trim().to_string();
     let labels = given_labels(
         req.theme.as_deref(),
@@ -259,25 +297,11 @@ async fn open_item(
         call.tx.set_link(r.rid, "origin", origin.rid, false).await?;
     }
     if let Some(plan) = &plan {
-        r = file_under(&mut call, plan, &r).await?;
+        r = file_under(call, plan, &r).await?;
     }
     if let Some(from) = &from {
         call.tx.set_link(r.rid, "origin", from.rid, false).await?;
         r = call.tx.fresh(r.rid).await?;
     }
-    let decided = decided_like(&call.tx.conn, &call.project, &r).await?;
-    let done = call.commit().await?;
-    let out = Opened {
-        item: item_view(&done.db, &r).await?,
-        kind: item_type.kind().as_str().to_string(),
-        decided_like: decided
-            .into_iter()
-            .map(|t| Decided {
-                id: t.id,
-                title: t.title,
-                decision: t.decision.unwrap_or_default(),
-            })
-            .collect(),
-    };
-    Ok(out)
+    Ok(r)
 }

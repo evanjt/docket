@@ -48,6 +48,11 @@ pub const SKILLS: &[Skill] = &[
         claude: include_str!("../../skills/squash/SKILL.md"),
         codex: include_str!("../../skills/squash/SKILL.codex.md"),
     },
+    Skill {
+        name: "ideate",
+        claude: include_str!("../../skills/ideate/SKILL.md"),
+        codex: include_str!("../../skills/ideate/SKILL.codex.md"),
+    },
 ];
 
 /// Skills an earlier docket installed that the three roles replace.

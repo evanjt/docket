@@ -209,3 +209,7 @@ and `D` items the surplus list names.
 
 In a public repository, answers and notes carry the mechanism only: run
 `docket private check --staged` before any commit.
+
+## Held questions
+
+A question under a proposal is held: it is asked in the `/ideate` review, never here. `docket proposals` lists them.

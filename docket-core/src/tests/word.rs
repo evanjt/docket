@@ -1,4 +1,5 @@
 use super::*;
+use crate::proposal::Hold;
 
 fn open(claimed: bool, waiting: bool, turn: Option<&str>) -> Standing<'_> {
     Standing::of("open", claimed.then_some(JobEnd::Running), waiting, turn)
@@ -61,7 +62,6 @@ fn test_priority_first_tier_named_or_normal() {
 fn live() -> Standing<'static> {
     Standing {
         state: "open",
-        released: true,
         ..Standing::default()
     }
 }
@@ -103,18 +103,9 @@ fn test_status_each_rule_in_order() {
         (
             Standing {
                 owner_turn: true,
-                released: false,
                 ..live()
             },
             Word::WaitingOnOwner,
-        ),
-        (
-            Standing {
-                released: false,
-                open_members: 1,
-                ..live()
-            },
-            Word::Parked,
         ),
         (
             Standing {
@@ -212,5 +203,35 @@ fn test_a_done_item_whose_job_reported_reads_done() {
         job_end: JobEnd::Done,
         ..live()
     };
+    assert_eq!(done.word(), "done");
+}
+
+fn hold(shelved: bool) -> Hold {
+    Hold {
+        proposal: 1,
+        shelved,
+    }
+}
+
+#[test]
+fn test_a_held_item_reads_proposed_or_shelved_after_its_state_and_claim() {
+    let proposal = live().holding(Kind::Audit, 2, 1).held_by(Some(hold(false)));
+    assert_eq!(proposal.word(), "proposed");
+    let ticket = Standing {
+        unsatisfied_dependency: true,
+        owner_turn: true,
+        ..live()
+    }
+    .held_by(Some(hold(false)));
+    assert_eq!(ticket.word(), "proposed");
+    let closed_tree = live().holding(Kind::Audit, 0, 3).held_by(Some(hold(false)));
+    assert_eq!(closed_tree.word(), "proposed");
+    assert_eq!(live().held_by(Some(hold(true))).word(), "shelved");
+    let explored = Standing::of("open", Some(JobEnd::Running), false, Some("agent")).held_by(None);
+    assert_eq!(explored.word(), "in progress");
+    let claimed_under = Standing::of("open", Some(JobEnd::Running), false, Some("agent"))
+        .held_by(Some(hold(false)));
+    assert_eq!(claimed_under.word(), "in progress");
+    let done = Standing::of("done", None, false, None).held_by(Some(hold(false)));
     assert_eq!(done.word(), "done");
 }

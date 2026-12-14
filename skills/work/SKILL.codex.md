@@ -107,3 +107,7 @@ its report.
 job. Beside a lead, take only what `docket next --role work` still offers.
 
 Say `stop` when done. No summary.
+
+## Held items
+
+An item under a proposal is held until the owner lodges it: never start it, dispatch it or file around it. `docket proposals` lists them.

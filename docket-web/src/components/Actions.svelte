@@ -4,7 +4,7 @@
   import { panel } from '../lib/here.svelte';
   import { act } from '../lib/session.svelte';
   import type { Kind, Offers, Shown } from '../lib/types';
-  import { WORDING, editRequest, filled, moveRequest, verbs, type Opened, type Verb } from '../lib/verbs';
+  import { WORDING, editRequest, filled, lodgeRequest, moveRequest, shelveRequest, verbs, wording, type Opened, type Verb } from '../lib/verbs';
 
   let { item, kind, offers, slug }: { item: Shown; kind: Kind; offers: Offers | undefined; slug: string } = $props();
 
@@ -17,12 +17,14 @@
   let busy = $state(false);
 
   const offered = $derived(verbs(offers));
+  /** A proposal is the item the server offers the lodge on. */
+  const proposal = $derived(offered.some((o) => o.verb === 'lodge'));
   const offerOf = (f: Form) => offered.find((o) => o.verb === f);
 
   $effect(() => {
     panel.id = item.id;
     panel.offers = [
-      ...offered.map((o) => ({ form: o.verb, label: WORDING[o.verb as Verb].label })),
+      ...offered.map((o) => ({ form: o.verb, label: wording(o.verb as Verb, proposal).label })),
       { form: 'note', label: 'Add note' },
       { form: 'edit', label: 'Edit' },
       { form: 'link', label: 'Link' },
@@ -51,7 +53,7 @@
     opened = { title: item.title, body: item.body, updated_at: item.updated_at };
     text = f === 'edit' ? item.title : '';
     extra = f === 'edit' ? item.body : f === 'start' ? 'main' : '';
-    choice = f === 'wait' ? 'until' : f === 'link' ? 'related' : f === 'release' ? 'ended' : '';
+    choice = f === 'lodge' ? (ctx.releases[0] ?? '') : f === 'wait' ? 'until' : f === 'link' ? 'related' : f === 'release' ? 'ended' : '';
   }
 
   const common = (branch?: string | null) => ({ project: slug, branch: branch ?? null });
@@ -74,7 +76,11 @@
           ? ['wait', { ...common(held), id, on: text.trim().toUpperCase() }, `Waiting on ${text.trim().toUpperCase()}`]
           : ['wait', { ...common(held), id, until: text.trim() }, 'Waiting'];
       case 'reopen': return ['reopen', { ...common(), id, why: text.trim() }, 'Reopened'];
-      case 'drop': return ['drop', { ...common(held), id, why: text.trim(), superseded_by: given(extra)?.toUpperCase() ?? null }, 'Dropped'];
+      case 'drop': return ['drop', { ...common(held), id, why: text.trim(), superseded_by: given(extra)?.toUpperCase() ?? null }, wording('drop', proposal).done];
+      case 'lodge': return ['lodge', lodgeRequest(id, choice, common()), choice ? `Lodged into ${choice}` : 'Lodged'];
+      case 'explore': return ['explore', { ...common(), id }, 'Explored'];
+      case 'shelve': return ['shelve', shelveRequest(id, text, extra, common()), 'Shelved'];
+      case 'unshelve': return ['unshelve', { ...common(), id }, 'Unshelved'];
       case 'note': return ['edit', { ...common(), id, append: text.trim() }, 'Note added'];
       case 'edit': {
         const req = editRequest(opened, text, extra, id, common());
@@ -136,6 +142,10 @@
     wait: { label: '', field: 'line', placeholder: '' },
     reopen: { label: 'Why', field: 'line', placeholder: 'What is still wrong' },
     drop: { label: 'Why', field: 'line', placeholder: 'Why it is no longer wanted' },
+    lodge: { label: 'Release', field: 'line', placeholder: '' },
+    explore: { label: '', field: 'line', placeholder: '' },
+    shelve: { label: 'Until', field: 'line', placeholder: 'A date, or the condition that brings it back' },
+    unshelve: { label: '', field: 'line', placeholder: '' },
     note: { label: 'Note', field: 'area', placeholder: 'Appended to the body under today’s date' },
     edit: { label: 'Title', field: 'line', placeholder: '' },
     link: { label: '', field: 'line', placeholder: 'An id, like A3' },
@@ -153,7 +163,7 @@
         class:on={form === v}
         onclick={() => open(v)}
       >
-        {WORDING[v].label}
+        {wording(v, proposal).label}
       </button>
     {/each}
     <span class="gap"></span>
@@ -212,6 +222,21 @@
         <input id="edit-title" class="field" bind:value={text} />
         <label class="lbl" for="edit-body">Body</label>
         <textarea id="edit-body" class="field tall" bind:value={extra}></textarea>
+      {:else if form === 'lodge'}
+        <label class="lbl" for="lodge-release">Release the whole tree goes into</label>
+        <select id="lodge-release" class="field" bind:value={choice}>
+          {#each ctx.releases as r, i (r)}<option value={r}>{r}{i === 0 ? ' (current)' : ''}</option>{/each}
+        </select>
+      {:else if form === 'explore' || form === 'unshelve'}
+        <p class="muted">
+          {form === 'explore' ? 'Opens the investigations under it to the plan role, whatever its other items wait on.' : 'Puts it back in the review.'}
+        </p>
+      {:else if form === 'shelve'}
+        <label class="lbl" for="shelve-until">Until</label>
+        <!-- svelte-ignore a11y_autofocus -->
+        <input id="shelve-until" class="field" bind:value={text} placeholder={p.placeholder} autofocus />
+        <label class="lbl" for="shelve-note">Note</label>
+        <input id="shelve-note" class="field" bind:value={extra} placeholder="Why (optional)" />
       {:else if form === 'start'}
         <label class="lbl" for="start-branch">Branch the work is on</label>
         <!-- svelte-ignore a11y_autofocus -->
@@ -226,14 +251,14 @@
           <!-- svelte-ignore a11y_autofocus -->
           <input id="verb-text" class="field" bind:value={text} placeholder={p.placeholder} autofocus />
         {/if}
-        {#if form === 'drop'}
+        {#if form === 'drop' && !proposal}
           <label class="lbl" for="drop-by">Superseded by</label>
           <input id="drop-by" class="field" bind:value={extra} placeholder="An id (optional)" />
         {/if}
       {/if}
       <div class="foot">
         <button class="btn primary small" disabled={!ready || busy}>
-          {form === 'note' ? 'Add note' : form === 'edit' ? 'Save' : form === 'link' ? 'Link' : form === 'ask' ? 'Park for me' : WORDING[form as Verb]?.label}
+          {form === 'note' ? 'Add note' : form === 'edit' ? 'Save' : form === 'link' ? 'Link' : form === 'ask' ? 'Park for me' : wording(form as Verb, proposal).label}
         </button>
         <button type="button" class="btn small" onclick={() => (form = null)}>Cancel</button>
         {#if PROMPTS[form].field === 'area'}<span class="faint hint"><kbd>Ctrl</kbd> <kbd>Enter</kbd> to send</span>{/if}

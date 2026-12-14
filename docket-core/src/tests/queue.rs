@@ -16,6 +16,7 @@ fn item(rid: i64, key: &'static str, kind: Kind) -> Candidate<'static> {
         area_tier: 2,
         area: None,
         opened_at: "2026-01-01",
+        held: false,
     }
 }
 
@@ -725,4 +726,116 @@ fn test_next_over_many_plans_and_ties_walks_one_children_map() {
     let rows = next(&items, &ties, &Filter::default(), 5000);
     assert!(started.elapsed() < std::time::Duration::from_secs(1));
     assert_eq!(rows.len(), 2000);
+}
+
+/// Proposal 1 holds plan 2, which holds plan 3 and investigation 5; plan 3 holds ticket 4 and
+/// ticket 6, closed. Each item is held as the proposal's rule reads it.
+fn under_a_proposal(
+    lodged: bool,
+    explored: &[i64],
+    all_closed: bool,
+) -> (Vec<Candidate<'static>>, Vec<Tie>) {
+    use crate::proposal::{Proposal, held};
+    let mut ties = parent(2, 1);
+    for (rid, to) in [(3, 2), (4, 3), (5, 2), (6, 3)] {
+        ties.extend(parent(rid, to));
+    }
+    let proposals = HashMap::from([(
+        1,
+        Proposal {
+            rid: 1,
+            lodged_at: lodged.then(|| "2026-12-14T00:00:00Z".to_string()),
+            ..Proposal::default()
+        },
+    )]);
+    let explored: HashSet<i64> = explored.iter().copied().collect();
+    let items = vec![
+        item(1, "A", Kind::Audit),
+        item(2, "A", Kind::Audit),
+        item(3, "A", Kind::Audit),
+        Candidate {
+            release: Some("1.0"),
+            open: !all_closed,
+            ..item(4, "T", Kind::Work)
+        },
+        Candidate {
+            release: Some("1.0"),
+            open: !all_closed,
+            ..item(5, "I", Kind::Research)
+        },
+        Candidate {
+            open: false,
+            ..item(6, "T", Kind::Work)
+        },
+    ]
+    .into_iter()
+    .map(|c| Candidate {
+        held: held(c.rid, &ties, &proposals, &explored).is_some(),
+        ..c
+    })
+    .collect();
+    (items, ties)
+}
+
+#[test]
+fn test_no_filter_reaches_an_item_a_proposal_holds() {
+    let (items, ties) = under_a_proposal(false, &[], false);
+    let r = releases(&["1.0"]);
+    let current = Filter {
+        releases: &r,
+        current_release_only: true,
+        ..Filter::default()
+    };
+    let any = Filter {
+        releases: &r,
+        ..Filter::default()
+    };
+    let named = Filter {
+        release: Some("1.0"),
+        ..any.clone()
+    };
+    let by_id = Filter {
+        rid: Some(4),
+        ..any.clone()
+    };
+    for f in [&current, &any, &named, &by_id] {
+        assert_eq!(ids(next(&items, &ties, f, 10)), Vec::<i64>::new(), "{f:?}");
+    }
+}
+
+#[test]
+fn test_an_explored_investigation_under_a_proposal_is_offered_to_plan() {
+    let (items, ties) = under_a_proposal(false, &[5], false);
+    let r = releases(&["1.0"]);
+    let f = Filter {
+        releases: &r,
+        ..Filter::default()
+    };
+    let rows = next(&items, &ties, &f, 10);
+    assert_eq!(ids(rows.clone()), vec![5]);
+    assert_eq!(rows[0].role, Role::Plan);
+}
+
+#[test]
+fn test_a_proposal_whose_tree_has_closed_is_not_due_for_audit() {
+    let (items, ties) = under_a_proposal(false, &[], true);
+    let audit = Filter {
+        roles: &[Role::Audit],
+        ..Filter::default()
+    };
+    assert_eq!(ids(next(&items, &ties, &audit, 10)), Vec::<i64>::new());
+    let (lodged, ties) = under_a_proposal(true, &[], true);
+    assert_eq!(ids(next(&lodged, &ties, &audit, 10)), vec![3]);
+}
+
+#[test]
+fn test_a_lodged_proposal_offers_its_ticket() {
+    let (items, ties) = under_a_proposal(true, &[], false);
+    let r = releases(&["1.0"]);
+    let f = Filter {
+        releases: &r,
+        roles: &[Role::Work],
+        ..Filter::default()
+    };
+    assert_eq!(ids(next(&items, &ties, &f, 10)), vec![4]);
 }

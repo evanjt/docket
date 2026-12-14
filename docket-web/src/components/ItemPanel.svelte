@@ -5,6 +5,7 @@
   import { bar, knownId, tally } from '../lib/flow';
   import { resource } from '../lib/live.svelte';
   import { render } from '../lib/markdown';
+  import { stageWord } from '../lib/proposals';
   import { ITEM_KEYS, kindOfType } from '../lib/newitem';
   import { href } from '../lib/route';
   import { ago, stamp } from '../lib/time';
@@ -23,6 +24,7 @@
   const offers = resource(() => api.offers(ctx.slug, id));
   const deps = resource(() => api.deps(ctx.slug, id));
   const log = resource(() => api.log(ctx.slug, id));
+  const about = resource(() => api.context(ctx.slug, id));
 
   const item = $derived(shown.data?.id === id ? shown.data : undefined);
   const node = $derived(ctx.board?.nodes.get(id));
@@ -48,6 +50,10 @@
   const check = resource(() => api.check(ctx.slug));
   const inversions = $derived(inversionsOf(check.data ?? [], id));
   const rel = $derived(item ? releaseRow(item.release, ctx.releases) : null);
+  const more = $derived(about.data && item ? about.data : undefined);
+  const stage = $derived(more?.proposal ?? null);
+  const heldBy = $derived(more?.held_by ?? null);
+  const anchors = $derived(more?.anchors ?? []);
   const host = (h: string | null | undefined) => (h ?? '').split('.')[0];
 </script>
 
@@ -112,12 +118,48 @@
       </div>
     {/if}
 
+    {#if stage}
+      <div class="standing" style="--c: var(--w-{item.word.replace(/ /g, '-')}, var(--w-proposed))">
+        <p><strong>Proposal</strong> <span class="tag" title={stageWord(stage.stage)}>{stage.stage}</span>
+          <span class="faint">{stageWord(stage.stage)}</span></p>
+        {#each anchors as a (a.repo)}
+          {@const found = a.drift?.length ?? 0}
+          <p><strong>Anchor</strong> <span class="id">{a.repo}@{a.sha.slice(0, 8)}</span>
+            <span class="faint">taken {ago(a.at)}</span>
+            {#if a.checked_at}<span class="faint">, checked {ago(a.checked_at)}</span>{/if}
+            {#if found > 0}<span class="tag drift">{found} drifted</span>{:else if a.checked_at}<span class="faint">no drift</span>{/if}
+          </p>
+        {/each}
+      </div>
+    {:else if heldBy}
+      <div class="standing" style="--c: var(--w-proposed)">
+        <p><strong>Held by</strong> <a class="id ref" href={ctx.item(heldBy)}>{heldBy}</a>
+          <span class="faint">out of every queue until the owner lodges it</span></p>
+      </div>
+    {/if}
+
     <Actions {item} {kind} offers={offers.data?.id === id ? offers.data : undefined} slug={ctx.slug} />
 
     {#if body}
       <div class="prose body">{@html body}</div>
     {:else}
       <p class="faint">No body.</p>
+    {/if}
+
+    {#if stage?.tree.length}
+      <section>
+        <h3>Held tree</h3>
+        <ul class="ties">
+          {#each stage.tree as h (h.id)}
+            <li style="padding-left: {h.depth * 14}px">
+              <a class="id" href={ctx.item(h.id)}>{h.id}</a>
+              <Word word={h.word} plain />
+              <span class="title">{h.title}</span>
+              {#if h.waits_on.length}<span class="faint">waits on {h.waits_on.join(', ')}</span>{/if}
+            </li>
+          {/each}
+        </ul>
+      </section>
     {/if}
 
     {#if parents.length || origins.length || related.length || children.length || spawned.length}
@@ -243,6 +285,11 @@
     border-radius: 10px;
     border: 1px solid var(--rule-strong);
     color: var(--muted);
+  }
+
+  .drift {
+    border-color: var(--w-blocked);
+    color: var(--w-blocked);
   }
 
   .pri-critical {

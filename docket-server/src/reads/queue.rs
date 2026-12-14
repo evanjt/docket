@@ -22,7 +22,7 @@ use crate::reads::public::{
     project_of, public_many, sql, word_of,
 };
 use crate::reads::shared::{self, Boards};
-use crate::store::held_in;
+use crate::store::{held_in, holds_in};
 use crate::verbs::graph::{open_dependencies, waits};
 use docket_core::word::kind_of_type;
 
@@ -50,6 +50,8 @@ pub struct Board {
     waiting: BTreeSet<i64>,
     /// Each item's open assignment: its claim, or the owner's ask.
     held: HashMap<i64, Held>,
+    /// The proposal that holds each open item one holds.
+    holds: HashMap<i64, docket_core::proposal::Hold>,
 }
 
 /// The item statement of the board: release and area names come through joins, not per-row subqueries.
@@ -91,11 +93,13 @@ async fn board(db: &DatabaseConnection, slug: &str) -> Result<Board, Failure> {
         .into_keys()
         .collect();
     let held = held_in(db, slug).await.map_err(|e| internal(&e))?;
+    let holds = holds_in(db, slug).await.map_err(|e| internal(&e))?;
     Ok(Board {
         items,
         ties,
         waiting,
         held,
+        holds,
     })
 }
 
@@ -123,6 +127,7 @@ fn candidate<'a>(row: &'a Slim, board: &Board) -> Candidate<'a> {
             .unwrap_or(2),
         area: row.area.as_deref(),
         opened_at: &row.opened_at,
+        held: board.holds.contains_key(&row.rid),
     }
 }
 
@@ -781,11 +786,13 @@ pub async fn status(
     let words: Vec<(&str, Kind, &str)> = board
         .items
         .iter()
+        .filter(|r| !board.holds.contains_key(&r.rid))
         .map(|r| {
             let kind = kind_of_type(&r.item_type);
             let word = word_of(
                 &r.state,
                 board.held.get(&r.rid),
+                None,
                 board.waiting.contains(&r.rid),
                 kind,
                 open.get(&r.rid).copied().unwrap_or_default(),

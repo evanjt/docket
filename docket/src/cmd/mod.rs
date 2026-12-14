@@ -1,6 +1,7 @@
 //! Each verb to its command.
 
 pub mod admin;
+pub mod anchors;
 pub mod areas;
 pub mod audit;
 pub mod dispatch;
@@ -14,6 +15,7 @@ pub mod lists;
 pub mod machines;
 pub mod private;
 pub mod projects;
+pub mod proposals;
 pub mod published;
 pub mod releases;
 pub mod show;
@@ -23,9 +25,9 @@ pub mod status;
 pub mod write;
 
 use docket_core::api::{
-    AnswerRequest, AskRequest, DecideRequest, DepRequest, DropRequest, PriorityRequest,
-    RateRequest, ReleaseRequest, ReopenRequest, ReplyRequest, ResumeRequest, StartRequest,
-    WaitRequest,
+    AnswerRequest, AskRequest, DecideRequest, DepRequest, DropRequest, LodgeRequest,
+    PriorityRequest, ProposalRequest, ProposeRequest, RateRequest, ReleaseRequest, ReopenRequest,
+    ReplyRequest, ResumeRequest, ShelveRequest, StartRequest, WaitRequest,
 };
 
 use crate::args::{Cmd, DepCmd, Queue};
@@ -59,6 +61,7 @@ pub fn run(ctx: &mut Ctx, cmd: Option<&Cmd>) -> Result<i32> {
         Cmd::Questions { label } => lists::questions(ctx, label.as_ref()),
         Cmd::Research => lists::research(ctx),
         Cmd::Derived { n } => lists::derived(ctx, *n),
+        Cmd::Proposals(a) => proposals::proposals(ctx, a),
         Cmd::Done(r) => lists::recent(ctx, r, "done"),
         Cmd::Changelog { release, plans } => lists::changelog(ctx, release.as_ref(), *plans),
         Cmd::Dropped(r) => lists::recent(ctx, r, "dropped"),
@@ -87,12 +90,14 @@ pub fn run(ctx: &mut Ctx, cmd: Option<&Cmd>) -> Result<i32> {
         ),
         Cmd::Check { deep } => status::check(ctx, *deep),
         Cmd::Citations { open_only } => audit::citations(ctx, *open_only),
+        Cmd::Anchors { what } => anchors::run(ctx, what),
         Cmd::Stale { prune } => audit::stale(ctx, *prune),
         Cmd::Squash {
             pushed: Some(reference),
             range,
             ..
         } => squash::pushed(ctx, reference, range.as_deref().unwrap_or_default()),
+        Cmd::Squash { index: true, .. } => squash::index(ctx),
         Cmd::Squash { messages, cap, .. } => squash::squash(ctx, messages.as_deref(), *cap),
         Cmd::Bind { slug, root } => write::bind(ctx, slug.as_ref(), root.as_ref()),
         Cmd::Unbind { path } => write::unbind(ctx, path.as_ref()),
@@ -223,6 +228,13 @@ fn opt(v: Option<&String>) -> Option<String> {
     v.filter(|s| !s.is_empty()).cloned()
 }
 
+/// The open plan `docket propose` names when its argument is a plan's id rather than a goal.
+fn proposed_plan(goal: &str) -> Option<String> {
+    let (key, num) = goal.trim().split_at_checked(1)?;
+    (key.eq_ignore_ascii_case("A") && !num.is_empty() && num.bytes().all(|b| b.is_ascii_digit()))
+        .then(|| format!("A{num}"))
+}
+
 #[allow(clippy::too_many_lines)]
 fn run_write(ctx: &mut Ctx, cmd: &Cmd) -> Result<i32> {
     match cmd {
@@ -240,6 +252,7 @@ fn run_write(ctx: &mut Ctx, cmd: &Cmd) -> Result<i32> {
             area,
             parent,
             origin,
+            anchor,
         } => write::new(
             ctx,
             &write::New {
@@ -256,6 +269,7 @@ fn run_write(ctx: &mut Ctx, cmd: &Cmd) -> Result<i32> {
                 area: area.as_ref(),
                 parent: parent.as_ref(),
                 origin: origin.as_ref(),
+                anchor: *anchor,
             },
         ),
         Cmd::Add {
@@ -468,6 +482,61 @@ fn run_write(ctx: &mut Ctx, cmd: &Cmd) -> Result<i32> {
             };
             write::moved(ctx, "rate", &req)
         }
+        Cmd::Propose {
+            goal,
+            area,
+            repo,
+            source,
+            body,
+        } => {
+            let plan = proposed_plan(goal);
+            let req = ProposeRequest {
+                common: ctx.common(false)?,
+                id: plan.clone(),
+                title: plan.is_none().then(|| goal.clone()),
+                body: write::read_body(body.as_ref())?,
+                area: opt(area.as_ref()),
+                repo: (!repo.is_empty()).then(|| repo.join(",")),
+                source: opt(source.as_ref()),
+            };
+            write::moved_anchored(ctx, "propose", &req, false)
+        }
+        Cmd::Lodge {
+            id,
+            release,
+            drifted_ok,
+        } => {
+            if !drifted_ok {
+                anchors::refuse_drift(ctx, id)?;
+            }
+            let req = LodgeRequest {
+                common: ctx.common(false)?,
+                id: id.clone(),
+                release: release.clone(),
+            };
+            write::moved(ctx, "lodge", &req)
+        }
+        Cmd::Explore { id } | Cmd::Unshelve { id } => {
+            let verb = if matches!(cmd, Cmd::Explore { .. }) {
+                "explore"
+            } else {
+                "unshelve"
+            };
+            let req = ProposalRequest {
+                common: ctx.common(false)?,
+                id: id.clone(),
+            };
+            write::moved(ctx, verb, &req)
+        }
+        Cmd::Shelve { id, until, note } => {
+            let req = ShelveRequest {
+                common: ctx.common(false)?,
+                id: id.clone(),
+                until: until.clone(),
+                note: opt(note.as_ref()),
+            };
+            write::moved(ctx, "shelve", &req)
+        }
         Cmd::Priority { ids, tier } => {
             let req = PriorityRequest {
                 common: ctx.common(false)?,
@@ -485,6 +554,7 @@ fn run_write(ctx: &mut Ctx, cmd: &Cmd) -> Result<i32> {
             repo,
             append,
             body,
+            anchor,
         } => write::edit(
             ctx,
             &write::Edit {
@@ -496,6 +566,7 @@ fn run_write(ctx: &mut Ctx, cmd: &Cmd) -> Result<i32> {
                 repo,
                 append: append.as_ref(),
                 body: body.as_ref(),
+                anchor: *anchor,
             },
         ),
         Cmd::Areas {

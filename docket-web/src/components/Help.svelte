@@ -6,7 +6,7 @@
 
   const KEYS: [string, string][] = [
     ['Ctrl K', 'go to an item, a page or a project, or run a verb on the open item'],
-    ['g o, g w, g p, g r', 'overview, work, plans, areas'],
+    ['g o, g w, g p, g l, g r', 'overview, work, plans, proposals, areas'],
     ['g y, g a, g s', 'yours, activity, settings'],
     ['g h', 'every project'],
     ['j, k', 'next and previous row on Work'],

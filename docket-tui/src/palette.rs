@@ -171,6 +171,24 @@ const SPECS: &[Spec] = &[
         ],
     },
     Spec {
+        names: &["explore"],
+        route: "explore",
+        slots: &[Id("id")],
+        flags: &[],
+    },
+    Spec {
+        names: &["shelve"],
+        route: "shelve",
+        slots: &[Id("id"), MaybeRest("note")],
+        flags: &[("--until", "until")],
+    },
+    Spec {
+        names: &["unshelve"],
+        route: "unshelve",
+        slots: &[Id("id")],
+        flags: &[],
+    },
+    Spec {
         names: &["link"],
         route: "link",
         slots: &[Ids("a"), Word("kind"), Id("b")],

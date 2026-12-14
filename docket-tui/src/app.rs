@@ -9,7 +9,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use crate::doc::{Cursor, Doc, Listing, Target};
 use crate::mouse::{Map, Zone};
 use crate::page::{
-    Browser, Cadence, Detail, Help, Home, Page, Plans, Project, Queue, Settings, Typing,
+    Browser, Cadence, Detail, Help, Home, Page, Plans, Project, Proposals, Queue, Settings, Typing,
 };
 use crate::source::Source;
 use crate::view;
@@ -309,6 +309,7 @@ impl<S: Source> App<S> {
                 })
             }),
             KeyCode::Char('t') => self.in_project(|slug| Page::Plans(Plans::new(slug))),
+            KeyCode::Char('P') => self.in_project(|slug| Page::Proposals(Proposals::new(slug))),
             KeyCode::Char('/') => self.search(),
             KeyCode::Esc | KeyCode::Char('h') | KeyCode::Left | KeyCode::Backspace => {
                 self.go_back();
@@ -528,6 +529,7 @@ impl<S: Source> App<S> {
             Page::Plans(p) => &mut p.cursor,
             Page::Settings(p) => &mut p.cursor,
             Page::Cadence(p) => &mut p.cursor,
+            Page::Proposals(p) => &mut p.cursor,
             Page::Help(p) => &mut p.cursor,
         }
     }
@@ -542,6 +544,7 @@ impl<S: Source> App<S> {
             Page::Plans(p) => &p.cursor,
             Page::Settings(p) => &p.cursor,
             Page::Cadence(p) => &p.cursor,
+            Page::Proposals(p) => &p.cursor,
             Page::Help(p) => &p.cursor,
         }
     }

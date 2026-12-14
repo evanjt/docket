@@ -16,16 +16,36 @@ use docket_core::word::PRIORITIES;
 
 use crate::entities::item;
 use crate::reads::public::{
-    Failure, Shaped, decision_keys, failure, internal, items_where, marks, member_counts, one_of,
-    project_of, public_many, public_rows, sql,
+    Failure, Shaped, decision_keys, failure, internal, item_of, items_where, marks, member_counts,
+    one_of, project_of, public_many, public_rows, sql,
 };
 use crate::reads::queue::under_cond;
 use crate::reads::search::{Narrow, nearest_each};
-use crate::store::{ASKED, CLAIMED, CLAIMED_ON, HELD_SINCE, JOB_CLAIMED, held_in};
+use crate::store::{ASKED, CLAIMED, CLAIMED_ON, HELD_SINCE, JOB_CLAIMED, held_in, holds_in};
 use crate::verbs::graph::waits;
 use crate::verbs::labels::{carried_cond, carriers, exactly, narrowed};
 use docket_core::label;
 use docket_core::word::kind_of_type;
+
+/// Every open item of a project a proposal holds, by `store::holds_in`.
+async fn held_rids(db: &DatabaseConnection, slug: &str) -> Result<Vec<i64>, Failure> {
+    Ok(holds_in(db, slug)
+        .await
+        .map_err(|e| internal(&e))?
+        .into_keys()
+        .collect())
+}
+
+/// The condition keeping `column` off the `held` items, and its value; empty when none is held.
+fn unheld(column: &str, held: &[i64]) -> (String, Vec<sea_orm::Value>) {
+    if held.is_empty() {
+        return (String::new(), vec![]);
+    }
+    (
+        format!(" AND NOT ({column} = ANY(?))"),
+        vec![held.to_vec().into()],
+    )
+}
 
 async fn listed(
     db: &DatabaseConnection,
@@ -107,10 +127,12 @@ async fn owner_rows(
     if !qkeys.is_empty() {
         bound.extend(values);
     }
+    let (free, free_values) = unheld("rid", &held_rids(db, &q.project).await?);
+    bound.extend(free_values);
     let items = items_where(
         db,
         &q.project,
-        &format!("{cond} AND state='open' AND ({ASKED}{derived})"),
+        &format!("{cond} AND state='open' AND ({ASKED}{derived}){free}"),
         bound,
     )
     .await?;
@@ -334,9 +356,17 @@ pub async fn waiting(
         .filter(|(_, w)| f.on.as_deref().is_none_or(|on| on == w.on))
         .collect();
     let (cond, mut values) = f.condition(&db).await?;
+    let (free, free_values) = unheld("rid", &held_rids(&db, &f.project).await?);
+    values.extend(free_values);
     let rids: Vec<i64> = held.iter().map(|(rid, _)| *rid).collect();
     values.push(rids.into());
-    let rows = items_where(&db, &f.project, &format!("{cond} AND rid = ANY(?)"), values).await?;
+    let rows = items_where(
+        &db,
+        &f.project,
+        &format!("{cond}{free} AND rid = ANY(?)"),
+        values,
+    )
+    .await?;
     let mut rows: HashMap<i64, item::Model> = rows.into_iter().map(|r| (r.rid, r)).collect();
     held.retain(|(rid, _)| rows.contains_key(rid));
     held.sort_by(|(a, x), (b, y)| (x.on, &x.id, &x.since, a).cmp(&(y.on, &y.id, &y.since, b)));
@@ -375,6 +405,8 @@ pub struct ByLabel {
     /// Add each question's closest decided twin as `close_to`.
     #[serde(default)]
     close_to: bool,
+    /// Only the questions this proposal holds, for its review; without it, no held question.
+    proposal: Option<String>,
 }
 
 /// `docket questions`: open decisions still undecided, by area in the areas' order. Empty where no
@@ -405,6 +437,22 @@ pub async fn questions(
     let (cond, under) = under_cond(&db, &q.project, q.under.as_deref(), "rid").await?;
     tail.push_str(&cond);
     values.extend(under);
+    if let Some(id) = &q.proposal {
+        let proposal = item_of(&db, &q.project, id).await?.rid;
+        let held: Vec<i64> = holds_in(&db, &q.project)
+            .await
+            .map_err(|e| internal(&e))?
+            .into_iter()
+            .filter(|(_, h)| h.proposal == proposal)
+            .map(|(rid, _)| rid)
+            .collect();
+        tail.push_str(" AND rid = ANY(?)");
+        values.push(held.into());
+    } else {
+        let (free, free_values) = unheld("rid", &held_rids(&db, &q.project).await?);
+        tail.push_str(&free);
+        values.extend(free_values);
+    }
     tail.push_str(
         " ORDER BY (SELECT a.position FROM areas a WHERE a.id=items.area_id) NULLS LAST, rid",
     );
@@ -462,18 +510,14 @@ pub async fn research(
 ) -> Result<Json<Value>, Failure> {
     project_of(&db, &q.project).await?;
     let qkeys = decision_keys();
+    let (free, free_values) = unheld("rid", &held_rids(&db, &q.project).await?);
     let tail = format!(
-        "AND key IN ({}) AND state='open' AND decision IS NOT NULL ORDER BY decided_at, rid",
+        "AND key IN ({}) AND state='open' AND decision IS NOT NULL{free} ORDER BY decided_at, rid",
         marks(qkeys.len())
     );
-    listed(
-        &db,
-        &q.project,
-        q.under.as_deref(),
-        &tail,
-        qkeys.into_iter().map(Into::into).collect(),
-    )
-    .await
+    let mut values: Vec<sea_orm::Value> = qkeys.into_iter().map(Into::into).collect();
+    values.extend(free_values);
+    listed(&db, &q.project, q.under.as_deref(), &tail, values).await
 }
 
 /// What a stored list narrows, orders and cuts by. Every field is optional.
@@ -731,16 +775,20 @@ pub async fn derived(
         under_cond(&db, &q.project, q.under.as_deref(), "rid").await?;
     let (joined_under, joined_under_values) =
         under_cond(&db, &q.project, q.under.as_deref(), "i.rid").await?;
+    let held = held_rids(&db, &q.project).await?;
+    let (own_free, own_free_values) = unheld("rid", &held);
+    let (joined_free, joined_free_values) = unheld("i.rid", &held);
     let mut values: Vec<sea_orm::Value> = vec![q.project.clone().into()];
     values.extend(qkeys.iter().map(|k| k.clone().into()));
     values.push(format!("{DERIVED}%").into());
     values.extend(own_values);
     values.extend(own_under_values);
+    values.extend(own_free_values);
     values.push(q.n.into());
     let questions = DerivedQuestion::find_by_statement(sql(
         &format!(
             "SELECT id, state, decided_at, title, decision FROM items WHERE project=? AND key IN ({}) \
-             AND decision ILIKE ? ESCAPE ''{own}{own_under} ORDER BY decided_at DESC, rid LIMIT ?",
+             AND decision ILIKE ? ESCAPE ''{own}{own_under}{own_free} ORDER BY decided_at DESC, rid LIMIT ?",
             marks(qkeys.len())
         ),
         values,
@@ -751,11 +799,12 @@ pub async fn derived(
     let mut event_values: Vec<sea_orm::Value> = vec![q.project.clone().into()];
     event_values.extend(joined_values);
     event_values.extend(joined_under_values);
+    event_values.extend(joined_free_values);
     event_values.push(q.n.into());
     let events = DerivedEvent::find_by_statement(sql(
         &format!(
             "SELECT e.at, e.note, e.data, i.id, i.state, i.title FROM events e JOIN items i ON i.rid=e.rid \
-             WHERE e.project=? AND e.kind='decided' AND e.data::text ILIKE '%\"derived\"%' ESCAPE ''{joined}{joined_under} \
+             WHERE e.project=? AND e.kind='decided' AND e.data::text ILIKE '%\"derived\"%' ESCAPE ''{joined}{joined_under}{joined_free} \
              ORDER BY e.at DESC, e.seq DESC LIMIT ?"
         ),
         event_values,

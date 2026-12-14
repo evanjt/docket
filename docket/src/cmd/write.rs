@@ -12,6 +12,7 @@ use docket_core::api::{
 };
 use docket_core::word::ItemType;
 
+use crate::cmd::anchors;
 use crate::cmd::lists::shares_text;
 use crate::ctx::{Ctx, id};
 use crate::fail::{Fail, Result};
@@ -166,6 +167,7 @@ pub struct New<'a> {
     pub area: Option<&'a String>,
     pub parent: Option<&'a String>,
     pub origin: Option<&'a String>,
+    pub anchor: bool,
 }
 
 /// # Errors
@@ -192,7 +194,25 @@ pub fn new(ctx: &mut Ctx, n: &New) -> Result<i32> {
     };
     let out: Opened = ctx.api.post("new", &req)?;
     opened(ctx, &out, body.as_deref());
+    anchor_written(ctx, &out.item, n.anchor)?;
     Ok(0)
+}
+
+/// Record the anchor of an item just written when a proposal holds it or `--anchor` asked; a
+/// refusal names the command that anchors it once the cause is fixed.
+fn anchor_written(ctx: &mut Ctx, item: &ItemView, asked: bool) -> Result<()> {
+    if !anchors::anchors_on_write(item, asked) {
+        return Ok(());
+    }
+    anchor(ctx, &item.id, &item.body, &item.repos)
+}
+
+fn anchor(ctx: &mut Ctx, item: &str, body: &str, repos: &[String]) -> Result<()> {
+    anchors::record(ctx, item, body, repos).map_err(|Fail::Refused(why)| {
+        Fail::refused(format!(
+            "{why}\n{item} is written; anchor it with: docket edit {item} --anchor"
+        ))
+    })
 }
 
 fn opened(ctx: &Ctx, out: &Opened, body: Option<&str>) {
@@ -264,6 +284,7 @@ pub fn add(ctx: &mut Ctx, a: &Add) -> Result<i32> {
     };
     let out: Opened = ctx.api.post("add", &req)?;
     opened(ctx, &out, body.as_deref());
+    anchor_written(ctx, &out.item, false)?;
     Ok(0)
 }
 
@@ -426,6 +447,23 @@ pub fn moved(ctx: &mut Ctx, verb: &str, req: &impl serde::Serialize) -> Result<i
     Ok(0)
 }
 
+/// As [`moved`], then the item's anchor recorded when a proposal holds it or `asked`.
+///
+/// # Errors
+/// As [`moved`], or the anchor is refused.
+pub fn moved_anchored(
+    ctx: &mut Ctx,
+    verb: &str,
+    req: &impl serde::Serialize,
+    asked: bool,
+) -> Result<i32> {
+    refuse_in_job(verb)?;
+    let out: Moved = ctx.api.post(verb, req)?;
+    print_item(ctx, &out.item);
+    anchor_written(ctx, &out.item, asked)?;
+    Ok(0)
+}
+
 /// # Errors
 /// The server refuses.
 pub fn ask(ctx: &mut Ctx, req: &AskRequest) -> Result<i32> {
@@ -482,6 +520,7 @@ pub struct Edit<'a> {
     pub repo: &'a [String],
     pub append: Option<&'a String>,
     pub body: Option<&'a String>,
+    pub anchor: bool,
 }
 
 /// # Errors
@@ -490,17 +529,25 @@ pub fn edit(ctx: &mut Ctx, e: &Edit) -> Result<i32> {
     let common = ctx.common(false)?;
     let append = note_text(e.append)?;
     let body = e.body.filter(|b| !b.is_empty());
-    if e.set.is_empty()
+    let unchanged = e.set.is_empty()
         && append.is_none()
         && body.is_none()
         && e.release.is_none()
         && e.area.is_none()
-        && e.repo.is_empty()
-    {
+        && e.repo.is_empty();
+    if unchanged && e.anchor {
+        let item = id(e.id)?;
+        let v = ctx.read(&format!("/show/{item}"), &[])?;
+        let repos: Vec<String> = serde_json::from_value(v["repos"].clone()).unwrap_or_default();
+        anchor(ctx, &item, v["body"].as_str().unwrap_or_default(), &repos)?;
+        return Ok(0);
+    }
+    if unchanged {
         return Err(Fail::refused(
-            "edit needs --set field=value, --release NAME, --area NAME, --repo PATH, --append \"text\" or --body FILE|-.",
+            "edit needs --set field=value, --release NAME, --area NAME, --repo PATH, --append \"text\", --body FILE|- or --anchor.",
         ));
     }
+    let rewritten = append.is_some() || body.is_some() || !e.repo.is_empty();
     let repos = (!e.repo.is_empty()).then(|| SetField {
         field: "repo".to_string(),
         value: e.repo.join(","),
@@ -527,7 +574,11 @@ pub fn edit(ctx: &mut Ctx, e: &Edit) -> Result<i32> {
         release: e.release.cloned(),
         carry: e.carry,
         area: e.area.cloned(),
+        note: None,
     };
+    if rewritten || e.anchor {
+        return moved_anchored(ctx, "edit", &req, e.anchor);
+    }
     moved(ctx, "edit", &req)
 }
 

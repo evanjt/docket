@@ -344,6 +344,47 @@ async fn test_dump_after_every_verb_equals_a_full_dump_and_names_the_write() {
     questions(&mut d).await;
     moves(&mut d).await;
     assert_eq!(messages(&d.page(0).await.events), d.named);
+    proposals(&mut d).await;
+}
+
+/// A proposal with an investigation under it, explored, shelved, unshelved, lodged and anchored:
+/// each write leaves the files a full dump writes, and the files carry the three fields.
+async fn proposals(d: &mut Dumped) {
+    let sha = "0123456789abcdef0123456789abcdef01234567";
+    d.write("releases", json!({ "action": "add", "name": "2.0.0" }))
+        .await;
+    d.write(
+        "propose",
+        json!({ "title": "A lantern festival", "area": "general" }),
+    )
+    .await;
+    d.write(
+        "new",
+        json!({ "key": "I", "title": "How much paper a shade takes", "parent": "A3" }),
+    )
+    .await;
+    d.write("explore", json!({ "id": "I1" })).await;
+    d.write(
+        "shelve",
+        json!({ "id": "A3", "until": "2099-01-01", "note": "after the thaw" }),
+    )
+    .await;
+    d.write("unshelve", json!({ "id": "A3" })).await;
+    d.write(
+        "anchor",
+        json!({ "id": "I1", "anchors": [{ "repo": ".", "sha": sha, "cites": [] }] }),
+    )
+    .await;
+    d.write("lodge", json!({ "id": "A3" })).await;
+    let held = &d.files[&format!("{SLUG}/items/A3.md")];
+    assert!(held.contains("\nproposal: {"), "{held}");
+    assert!(held.contains("\"lodged_at\": \"20"), "{held}");
+    let explored = &d.files[&format!("{SLUG}/items/I1.md")];
+    assert!(explored.contains("\nexplored: {"), "{explored}");
+    assert!(
+        explored.contains(&format!("\"sha\": \"{sha}\"")),
+        "{explored}"
+    );
 }
 
 #[tokio::test]

@@ -64,10 +64,19 @@ fn opt(v: Option<&String>) -> &str {
 }
 
 /// # Errors
-/// Refused when the item is not open, held elsewhere, waiting or parked. `wait` is what
-/// its dependencies hold it on.
-pub fn start(row: &Item, ctx: &Ctx, wait: Option<&Wait>) -> Result<(), Refused> {
+/// Refused when the item is not open, held by a proposal, held elsewhere, waiting or parked. `wait`
+/// is what its dependencies hold it on, `held_by` the id of the proposal that holds it, which no
+/// force passes.
+pub fn start(
+    row: &Item,
+    ctx: &Ctx,
+    wait: Option<&Wait>,
+    held_by: Option<&str>,
+) -> Result<(), Refused> {
     require_open(row, "start")?;
+    if let Some(proposal) = held_by {
+        return Err(Refused(crate::proposal::refusal(&row.id, proposal)));
+    }
     if let Some(c) = row.claim() {
         if c.branch == ctx.branch && c.host == ctx.host {
             return Err(Refused(format!(

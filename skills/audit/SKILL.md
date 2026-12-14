@@ -94,3 +94,7 @@ machine: a comment states the rule itself, and tests use invented names.
 ## When you are done
 
 Say `stop`. The docket holds the audit; no summary.
+
+## Held items
+
+An item under a proposal is held until the owner lodges it: never start it, dispatch it or file around it. `docket proposals` lists them.

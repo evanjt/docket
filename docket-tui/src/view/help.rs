@@ -33,6 +33,8 @@ Pages
               a answers a question, r replies to a parked item, R retries what the loop parked.
   Plans (t)   plans, stories, packages and central ideas with their progress, then the areas. Space opens
               one's children, and the side shows what comes next under the selected one.
+  Proposals (P) the plans the owner has not lodged, by area: stage, what hangs under each and the
+              drift of its anchor. A proposal and what it holds are left out of Plans and the queues.
   Settings (S) every fact of the project, its value and what it means. Tab or j/k picks a fact,
               Enter edits it in place, and an empty value unsets it. A value the server refuses is
               named under the fact.
@@ -120,7 +122,8 @@ pub fn doc() -> Doc {
             "audit due",
             "done",
             "blocked",
-            "parked",
+            "proposed",
+            "shelved",
             "dropped",
         ] {
             if let Some(tail) = line.strip_prefix(&format!("  {w} ")) {

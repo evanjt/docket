@@ -1,5 +1,9 @@
+pub mod anchor;
 pub mod assignment;
 pub mod event;
+pub mod exploration;
 pub mod item;
 pub mod link;
 pub mod project;
+pub mod proposal;
+pub mod squash_map;

@@ -184,7 +184,8 @@ pub async fn deps(
     Ok(Json(Value::Object(out)))
 }
 
-/// What `docket show` prints beside the row: the priority tier, what waits on it, its area.
+/// What `docket show` prints beside the row: the priority tier, what waits on it, its area, and its
+/// anchors without their citations.
 ///
 /// # Errors
 /// 404 for an unknown project or item.
@@ -207,6 +208,13 @@ pub async fn context(
         "priority": tier,
         "holds": holds,
         "area": crate::verbs::areas::name_of(&db, r.area_id).await?,
+        "anchors": crate::verbs::anchors::brief(&db, r.rid).await?,
+        "proposal": crate::reads::proposals::detail_of(&db, &q.project, r.rid).await?,
+        "held_by": if r.state == "open" {
+            crate::verbs::proposals::held_by(&db, &q.project, r.rid).await?
+        } else {
+            None
+        },
     })))
 }
 

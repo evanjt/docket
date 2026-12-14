@@ -17,6 +17,7 @@
   import Overview from './Overview.svelte';
   import Work from './Work.svelte';
   import Plans from './Plans.svelte';
+  import Proposals from './Proposals.svelte';
   import Areas from './Areas.svelte';
   import Yours from './Yours.svelte';
   import Activity from './Activity.svelte';
@@ -147,6 +148,7 @@
     { tab: 'overview', label: 'Overview', key: 'o' },
     { tab: 'work', label: 'Work', key: 'w' },
     { tab: 'plans', label: 'Plans', key: 'p' },
+    { tab: 'proposals', label: 'Proposals', key: 'l' },
     { tab: 'areas', label: 'Areas', key: 'r' },
     { tab: 'yours', label: 'Yours', key: 'y' },
     { tab: 'activity', label: 'Activity', key: 'a' },
@@ -207,6 +209,7 @@
       {#if tab === 'overview'}<Overview />
       {:else if tab === 'work'}<Work />
       {:else if tab === 'plans'}<Plans />
+      {:else if tab === 'proposals'}<Proposals />
       {:else if tab === 'areas'}<Areas />
       {:else if tab === 'yours'}<Yours />
       {:else if tab === 'activity'}<Activity />

@@ -2,6 +2,8 @@
 //! next squash starts, and `POST /do/publication` records one a squash wrote. The rows are the
 //! server's; a client only posts and reads them.
 
+use std::collections::HashSet;
+
 use axum::extract::{Extension, Query, State};
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -10,6 +12,7 @@ use sea_orm::{ConnectionTrait, DatabaseConnection, FromQueryResult};
 use docket_core::api::{PublicationRequest, Publications, UncoveredPlan};
 use docket_core::publication::{Publication, check_sha};
 use docket_core::remap::Map;
+use docket_core::squashed::{Moved, WORK_REPO};
 use docket_core::word::ItemType;
 
 use crate::auth::Caller;
@@ -128,6 +131,10 @@ pub async fn record(
     for old in &req.replaces {
         check_sha("replaced", old)?;
     }
+    crate::squashed::check(&req.moved)?;
+    for i in &req.inner {
+        crate::squashed::check(&i.replaces)?;
+    }
     let slug = req.common.project.clone();
     let mut tx = Tx::begin(&db, &caller.host).await?;
     tx.touch_project(&slug);
@@ -177,6 +184,22 @@ pub async fn record(
         .map(|old| (old.clone(), req.published.clone()))
         .collect();
     crate::verbs::remap::apply(&mut tx, &slug, &Map::from_pairs(&onto), false).await?;
+    let mut moved = req.moved.clone();
+    let named: HashSet<&str> = req.moved.iter().map(|m| m.old.as_str()).collect();
+    moved.extend(
+        req.replaces
+            .iter()
+            .filter(|old| !named.contains(old.as_str()))
+            .map(|old| Moved {
+                old: old.clone(),
+                new: req.published.clone(),
+                behind: None,
+            }),
+    );
+    crate::squashed::store(&tx, &slug, WORK_REPO, &moved, Some(id)).await?;
+    for i in &req.inner {
+        crate::squashed::store(&tx, &slug, &i.path, &i.replaces, Some(id)).await?;
+    }
     let out = listed(&tx.conn, &slug).await?;
     tx.commit().await?;
     Ok(Json(out))

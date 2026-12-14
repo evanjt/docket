@@ -18,6 +18,7 @@ use docket_core::metrics::{
 };
 use docket_core::pace::epoch;
 use docket_core::release::{self, Listed, Release};
+use docket_core::rows::ItemRow;
 
 use crate::reads::board::{held_later_ids, shared_core_board};
 use crate::reads::public::sql;
@@ -103,7 +104,8 @@ pub async fn metrics(
         &first_claims(&db, &q.project).await?,
         &closes(&db, &q.project).await?,
     );
-    let counted = subjects(&board, &listed, &order, &dates);
+    let kept: Vec<&ItemRow> = board.items.iter().filter(|i| i.held_by.is_none()).collect();
+    let counted = subjects(&board, &kept, &listed, &order, &dates);
     let now = at(&clock_now());
     let days = q.days.unwrap_or(WINDOW).clamp(1, 366);
     if q.scope.as_deref() == Some("releases") {
@@ -122,7 +124,7 @@ pub async fn metrics(
     } else {
         release::resolve(&listed.all(), given)?.unwrap_or_default()
     };
-    let held = if whole {
+    let mut held: HashSet<i64> = if whole {
         board.items.iter().map(|i| i.rid).collect()
     } else if plan {
         plan_rids(&board, q.plan.as_deref())?
@@ -135,8 +137,8 @@ pub async fn metrics(
             .map(|i| i.rid)
             .collect()
     };
-    let items: Vec<Subject> = board
-        .items
+    held.retain(|rid| board.by_rid(*rid).is_some_and(|i| i.held_by.is_none()));
+    let items: Vec<Subject> = kept
         .iter()
         .zip(&counted)
         .filter(|(i, _)| held.contains(&i.rid))
@@ -644,11 +646,16 @@ fn unshipped(order: &[Release]) -> Vec<Unshipped> {
         .collect()
 }
 
-/// Every item as the metrics read it, in the board's order.
-fn subjects(board: &Board, listed: &Listed, order: &[Release], dates: &Dates) -> Vec<Subject> {
-    board
-        .items
-        .iter()
+/// Each of `kept`, the items no proposal holds, as the metrics read it, in the board's order: a held
+/// item counts in no progress, pace, forecast or release row.
+fn subjects(
+    board: &Board,
+    kept: &[&ItemRow],
+    listed: &Listed,
+    order: &[Release],
+    dates: &Dates,
+) -> Vec<Subject> {
+    kept.iter()
         .map(|i| {
             let name = listed.name(i.release_id);
             Subject {

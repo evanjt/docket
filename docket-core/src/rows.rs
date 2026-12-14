@@ -100,6 +100,9 @@ pub struct ItemRow {
     pub opened_at: String,
     #[serde(default)]
     pub updated_at: String,
+    /// The proposal that holds the item, as `proposal::held` reads it; none when no proposal does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub held_by: Option<crate::proposal::Hold>,
 }
 
 /// An item's open assignment, as `/held` lists a project's.
@@ -240,6 +243,9 @@ pub struct Shown {
     pub cites: Vec<Cite>,
     #[serde(default)]
     pub progress: Option<Progress>,
+    /// The proposal this item is: its stage, counts and anchor, none for any other item.
+    #[serde(default)]
+    pub proposal: Option<serde_json::Value>,
 }
 
 /// The flow counts `/status` answers with.

@@ -203,6 +203,38 @@ impl Default for Fixture {
 }
 
 impl Fixture {
+    /// Files the plan as a proposal not lodged: it and what hangs under it are held.
+    pub fn hold(&self, id: &str) {
+        let mut items = self.items.lock().unwrap();
+        let Some(root) = items.iter().find(|i| i.id == id).map(|i| i.rid) else {
+            return;
+        };
+        for i in items.iter_mut() {
+            if i.rid == root {
+                i.area_id = Some(1);
+            }
+            if i.rid == root || i.parent_rid == Some(root) {
+                i.held_by = Some(docket_core::proposal::Hold {
+                    proposal: root,
+                    shelved: false,
+                });
+            }
+        }
+    }
+
+    fn proposal_of(b: &Board, i: &ItemRow) -> Option<Value> {
+        let held = i.held_by.filter(|h| h.proposal == i.rid)?;
+        let area = b.project.areas.name(i.area_id).unwrap_or("no area");
+        let under = b.children(held.proposal);
+        Some(serde_json::json!({
+            "id": i.id, "title": i.title, "state": i.state, "area": area,
+            "stage": "ready", "shelved_until": null, "lodged_at": null,
+            "counts": [{ "key": "T", "n": under.len() }],
+            "anchor": { "repo": "r", "sha": "abc1234", "at": "2026-10-01T08:00:00Z",
+                        "drift": { "changed": 2 } },
+        }))
+    }
+
     fn nap(&self) {
         let delay = *self.delay.lock().unwrap();
         std::thread::sleep(delay);
@@ -325,6 +357,14 @@ impl Source for Fixture {
     fn releases(&self, _slug: &str) -> Result<Vec<ReleaseRow>> {
         self.nap();
         Ok(self.releases.lock().unwrap().clone())
+    }
+
+    fn proposals(&self, _slug: &str) -> Result<Vec<Value>> {
+        let b = self.board_now();
+        Ok(b.items
+            .iter()
+            .filter_map(|i| Self::proposal_of(&b, i))
+            .collect())
     }
 
     fn problems(&self, _slug: &str) -> Result<Vec<Value>> {
@@ -517,6 +557,7 @@ impl Source for Fixture {
             children,
             cites: Vec::new(),
             progress,
+            proposal: Self::proposal_of(&b, i),
         })
     }
 

@@ -262,6 +262,20 @@ fn test_parse_setup_verbs_post_their_requests() {
 }
 
 #[test]
+fn test_parse_proposal_verbs_post_their_requests() {
+    let (verb, body) = post("shelve A3 --until 'after the audit' paused", &[]);
+    assert_eq!(verb, "shelve");
+    assert_eq!(
+        (&body["id"], &body["until"], &body["note"]),
+        (&json!("A3"), &json!("after the audit"), &json!("paused"))
+    );
+    let (verb, body) = post("explore A3", &[]);
+    assert_eq!((verb.as_str(), &body["id"]), ("explore", &json!("A3")));
+    let (verb, body) = post("unshelve A3", &[]);
+    assert_eq!((verb.as_str(), &body["id"]), ("unshelve", &json!("A3")));
+}
+
+#[test]
 fn test_parse_setup_verbs_refuse_what_they_cannot_read() {
     assert!(parse("machine wipe oven", "o/p", &[]).is_err());
     assert!(parse("areas move billing --to two", "o/p", &[]).is_err());
@@ -324,6 +338,15 @@ const NOT_FOR_THE_SCREEN: &[&str] = &[
     "remap",
     // a project's move to a new slug, posted by `docket projects rename`; the screen is opened on a slug
     "projects-rename",
+    // a plan filed or turned into a proposal, and a proposal lodged: the command line reads the
+    // checkout's commits for the item's anchors and refuses a lodge over drifted citations
+    "propose",
+    "lodge",
+    // an item's anchors and their drift check, recorded from a checkout's commits
+    "anchor",
+    "anchor-check",
+    // what a squash wrote, posted by `docket squash`
+    "squashed",
 ];
 
 #[test]

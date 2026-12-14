@@ -8,8 +8,10 @@ use regex::Regex;
 use serde_json::Value;
 
 use docket_core::label::{self, Label};
+use docket_core::squashed::WORK_REPO;
 use docket_core::word::{Kind, kind_of_type};
 
+use crate::cmd::published;
 use crate::cmd::show::progress_line;
 use crate::ctx::{Ctx, id};
 use crate::fail::{Fail, Result};
@@ -21,7 +23,8 @@ const SECTIONS: &[&str] = &[
     "under way",
     "checking",
     "blocked",
-    "parked",
+    "proposed",
+    "shelved",
     "done",
     "dropped",
 ];
@@ -143,6 +146,41 @@ pub fn sha_state(dirs: &[PathBuf], sha: &str, integration: Option<&str>) -> ShaS
         }
     }
     best
+}
+
+/// Where each sha the rows' resolutions name sits: in the checkout's history first, then, for one
+/// not on the integration branch, where the commit a squash replaced it with sits, when that is
+/// further along.
+fn mapped_states(
+    ctx: &Ctx,
+    slug: &str,
+    dirs: &[PathBuf],
+    integration: Option<&str>,
+    rows: &[Value],
+) -> HashMap<String, ShaState> {
+    let mut known: HashMap<String, ShaState> = HashMap::new();
+    for r in rows {
+        for s in shas(r["resolution"].as_str().unwrap_or_default()) {
+            known
+                .entry(s)
+                .or_insert_with_key(|s| sha_state(dirs, s, integration));
+        }
+    }
+    let off: Vec<String> = known
+        .iter()
+        .filter(|(_, st)| **st != ShaState::OnIntegration)
+        .map(|(s, _)| s.clone())
+        .collect();
+    if off.is_empty() {
+        return known;
+    }
+    for (sha, squash) in published::squash_map(ctx, slug, WORK_REPO, &off) {
+        let now = sha_state(dirs, &squash.into, integration);
+        if known.get(&sha).is_none_or(|st| now.rank() > st.rank()) {
+            known.insert(sha, now);
+        }
+    }
+    known
 }
 
 /// Each done work item with the best state any of its resolution's shas has. One naming no sha is
@@ -270,7 +308,8 @@ pub fn audit(ctx: &mut Ctx, t: &Target) -> Result<i32> {
         .collect();
     let dirs = repo_dirs(ctx, &slug, &project);
     let integration = project["integration_ref"].as_str();
-    let states = closed_states(&done, |s| sha_state(&dirs, s, integration));
+    let known = mapped_states(ctx, &slug, &dirs, integration, &done);
+    let states = closed_states(&done, |s| known.get(s).cloned().unwrap_or(ShaState::Gone));
     let ids = |keep: fn(&ShaState) -> bool| -> Vec<String> {
         states
             .iter()
@@ -1172,13 +1211,8 @@ fn closed_off_integration(
         })
         .collect();
     let integration = project["integration_ref"].as_str();
-    let mut cache: HashMap<String, ShaState> = HashMap::new();
-    let mut states = closed_states(&done, |s| {
-        cache
-            .entry(s.to_string())
-            .or_insert_with(|| sha_state(&dirs, s, integration))
-            .clone()
-    });
+    let known = mapped_states(ctx, slug, &dirs, integration, &done);
+    let mut states = closed_states(&done, |s| known.get(s).cloned().unwrap_or(ShaState::Gone));
     states.retain(|(_, st)| *st != ShaState::OnIntegration);
     Ok(states)
 }

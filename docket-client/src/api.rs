@@ -336,6 +336,14 @@ impl Api {
         self.get("/check", &of(slug))
     }
 
+    /// `/proposals`: every proposal with its area, stage, counts and anchor.
+    ///
+    /// # Errors
+    /// As `get`.
+    pub fn proposals(&self, slug: &str) -> Result<Vec<Value>> {
+        self.get("/proposals", &of(slug))
+    }
+
     /// `/summary`: the plan counts, the plans under way, the plans due for audit and the problems.
     ///
     /// # Errors

@@ -4,6 +4,7 @@
 use serde::Serialize;
 
 use crate::item::Item;
+use crate::proposal::Hold;
 use crate::stall::Wait;
 use crate::word::Kind;
 
@@ -20,9 +21,16 @@ pub struct Offer {
 /// The verbs the rules accept on the item as it stands, in the order a panel lists them. A verb on a
 /// claimed item carries the holder's branch, since `rules::require_hold` refuses any other. A plan's
 /// `open_under` ids are what `rules::close` takes: `close` is left out where it refuses. `wait` is what
-/// its dependencies hold it on.
+/// its dependencies hold it on. `held_by` is the proposal that holds the item: a held item is never
+/// started, a proposal offers the owner its own verbs, and a held investigation can be explored.
 #[must_use]
-pub fn offers(row: &Item, kind: Kind, open_under: &[String], wait: Option<&Wait>) -> Vec<Offer> {
+pub fn offers(
+    row: &Item,
+    kind: Kind,
+    open_under: &[String],
+    wait: Option<&Wait>,
+    held_by: Option<&Hold>,
+) -> Vec<Offer> {
     let offer = |verb, needs: &[&'static str], branch: Option<&String>| Offer {
         verb,
         needs: needs.to_vec(),
@@ -39,8 +47,21 @@ pub fn offers(row: &Item, kind: Kind, open_under: &[String], wait: Option<&Wait>
     } else if parked {
         out.push(offer("reply", &["note"], None));
     }
-    if held.is_none() && wait.is_none() && !parked {
-        out.push(offer("start", &[], None));
+    match held_by {
+        None if held.is_none() && wait.is_none() && !parked => {
+            out.push(offer("start", &[], None));
+        }
+        Some(h) if h.proposal == row.rid => {
+            out.push(offer("lodge", &[], None));
+            out.push(offer("explore", &[], None));
+            if h.shelved {
+                out.push(offer("unshelve", &[], None));
+            } else {
+                out.push(offer("shelve", &["until"], None));
+            }
+        }
+        Some(_) if kind == Kind::Research => out.push(offer("explore", &[], None)),
+        _ => {}
     }
     if wait.is_some() {
         out.push(offer("resume", &[], None));

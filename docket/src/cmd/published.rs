@@ -2,15 +2,17 @@
 //! one is due, and the owner's ask to push the squashed work branch. Each is read from
 //! the checkout the verb runs in and stays out of the way where there is none.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
-use docket_core::api::{AskRequest, CloseRequest, Opened, ReleasesDone, ReleasesRequest};
+use docket_core::api::{AskRequest, CloseRequest, Opened, ReleasesDone, ReleasesRequest, Squashes};
 use docket_core::cut::Group;
 use docket_core::fact::{Publish, publish};
-use docket_core::release::{Release, Row, ship_destination, tagged, unshipped};
 use docket_core::publication::{Publication, first_containing, push_title, squash_due};
+use docket_core::release::{Release, Row, ship_destination, tagged, unshipped};
+use docket_core::squashed::{Squash, WORK_REPO, annotate, tokens};
 
 use crate::cmd::audit::shas;
 use crate::ctx::Ctx;
@@ -55,7 +57,7 @@ fn open(ctx: &mut Ctx) -> Option<Published> {
 }
 
 /// `published: SHA  DATE`: the publication whose work snapshot is the first to contain the item's
-/// close sha.
+/// close sha, or the commit a squash replaced it with.
 #[must_use]
 pub fn show_line(ctx: &mut Ctx, resolution: &str) -> Option<String> {
     let named = shas(resolution);
@@ -63,10 +65,16 @@ pub fn show_line(ctx: &mut Ctx, resolution: &str) -> Option<String> {
         return None;
     }
     let p = open(ctx)?;
-    let closes: Vec<String> = named
-        .iter()
-        .filter_map(|s| rev(&p.repo, &format!("{s}^{{commit}}")))
-        .collect();
+    let slug = ctx.project().ok()?;
+    let closes: Vec<String> =
+        resolve_shas(ctx, &slug, Some(&p.repo), WORK_REPO, &p.work_ref, &named)
+            .into_iter()
+            .filter_map(|(_, r)| match r {
+                Resolved::Here(full) => Some(full),
+                Resolved::Squashed(s) => rev(&p.repo, &format!("{}^{{commit}}", s.into)),
+                Resolved::Unknown => None,
+            })
+            .collect();
     let found = closes
         .iter()
         .filter_map(|c| first_containing(&p.publications, |w| contains(&p.repo, c, w)))
@@ -290,4 +298,112 @@ fn ship_tagged(ctx: &mut Ctx) -> Result<()> {
         println!("Shipped {name}: its tag is on {remote}{moved}");
     }
     Ok(())
+}
+
+/// Where a sha a verb names is now.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Resolved {
+    /// The commit is in the checkout's history, as this full sha.
+    Here(String),
+    /// A squash replaced it, as the squash map records.
+    Squashed(Squash),
+    /// Neither the checkout nor the map holds it.
+    Unknown,
+}
+
+/// The most shas one map request asks about.
+const ASK_AT_ONCE: usize = 64;
+
+/// Each of `shas` the project's squash map for `repo` holds, by the sha as asked, read in as few
+/// requests as fit. A map that cannot be read holds none of them.
+pub fn squash_map(ctx: &Ctx, slug: &str, repo: &str, shas: &[String]) -> HashMap<String, Squash> {
+    let mut found = HashMap::new();
+    for chunk in shas.chunks(ASK_AT_ONCE) {
+        let query = [
+            ("project", slug.to_string()),
+            ("repo", repo.to_string()),
+            ("sha", chunk.join(",")),
+        ];
+        let Ok(answer) = ctx.api.get("/squashed", &query) else {
+            continue;
+        };
+        let Ok(answer) = serde_json::from_value::<Squashes>(answer) else {
+            continue;
+        };
+        found.extend(answer.found.into_iter().map(|s| (s.sha.clone(), s)));
+    }
+    found
+}
+
+/// Where each of `shas` is now: local history first, a commit `dir` holds that `against` (a branch,
+/// or HEAD) contains; then the project's squash map for `repo` (`.` for the work branch); then any
+/// commit `dir` holds at all. A map that cannot be read leaves its shas unresolved by it.
+pub fn resolve_shas(
+    ctx: &Ctx,
+    slug: &str,
+    dir: Option<&Path>,
+    repo: &str,
+    against: &str,
+    shas: &[String],
+) -> Vec<(String, Resolved)> {
+    let local = |sha: &str| dir.and_then(|d| rev(d, &format!("{sha}^{{commit}}")));
+    let mut out: Vec<(String, Resolved)> = shas
+        .iter()
+        .map(|sha| {
+            let here = local(sha).filter(|full| dir.is_some_and(|d| contains(d, full, against)));
+            (sha.clone(), here.map_or(Resolved::Unknown, Resolved::Here))
+        })
+        .collect();
+    let ask: Vec<String> = out
+        .iter()
+        .filter(|(_, r)| *r == Resolved::Unknown)
+        .map(|(s, _)| s.clone())
+        .collect();
+    let mut found = squash_map(ctx, slug, repo, &ask);
+    for (sha, r) in &mut out {
+        if *r != Resolved::Unknown {
+            continue;
+        }
+        *r = match found.remove(sha.as_str()) {
+            Some(s) => Resolved::Squashed(s),
+            None => local(sha).map_or(Resolved::Unknown, Resolved::Here),
+        };
+    }
+    out
+}
+
+/// The top of the git checkout the verb runs in, if it runs in one.
+fn checkout() -> Option<PathBuf> {
+    let cwd = std::env::current_dir().ok()?;
+    git(&cwd, &["rev-parse", "--show-toplevel"])
+        .ok()
+        .map(PathBuf::from)
+}
+
+/// The texts with each sha a squash replaced followed by where it went, the map read once for all
+/// of them; texts naming no such sha are returned as they are.
+pub fn annotate_squashed(ctx: &mut Ctx, texts: &[&str]) -> Vec<String> {
+    let mut words: Vec<String> = Vec::new();
+    for t in texts {
+        for w in tokens(t) {
+            if !words.contains(&w) {
+                words.push(w);
+            }
+        }
+    }
+    if words.is_empty() {
+        return texts.iter().map(|t| (*t).to_string()).collect();
+    }
+    let Ok(slug) = ctx.project() else {
+        return texts.iter().map(|t| (*t).to_string()).collect();
+    };
+    let dir = checkout();
+    let found: Vec<Squash> = resolve_shas(ctx, &slug, dir.as_deref(), WORK_REPO, "HEAD", &words)
+        .into_iter()
+        .filter_map(|(_, r)| match r {
+            Resolved::Squashed(s) => Some(s),
+            _ => None,
+        })
+        .collect();
+    texts.iter().map(|t| annotate(t, &found)).collect()
 }

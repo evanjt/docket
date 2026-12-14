@@ -1,5 +1,5 @@
 use axum::Json;
-use axum::extract::{Path, Query, State};
+use axum::extract::{Extension, Path, Query, State};
 use sea_orm::sea_query::NullOrdering;
 use sea_orm::{ColumnTrait, DatabaseConnection, EntityTrait, Order, QueryFilter, QueryOrder};
 use serde::Deserialize;
@@ -9,6 +9,7 @@ use docket_core::offers::offers as rules_offers;
 use docket_core::rules::COMPLEXITIES;
 use docket_core::word::{Kind, PRIORITIES};
 
+use crate::auth::Caller;
 use crate::entities::{item, link};
 use crate::reads::public::{Failure, Members, asked, id_of, internal, item_of, project_of, public};
 use crate::store::to_item;
@@ -129,6 +130,9 @@ pub async fn show(
     Ok(Json(Value::Object(out)))
 }
 
+/// The verbs only the owner's key takes, which an agent's key is never offered.
+const OWNER_VERBS: &[&str] = &["lodge", "explore", "shelve", "unshelve"];
+
 /// What an item takes now: the verbs the rules accept on it, each with the fields it is refused without and
 /// the branch it is sent with, and the priority tiers and complexity levels the verbs that set them accept.
 ///
@@ -136,6 +140,7 @@ pub async fn show(
 /// 404 when the project or the item is unknown.
 pub async fn offers(
     State(db): State<DatabaseConnection>,
+    Extension(caller): Extension<Caller>,
     Path(id): Path<String>,
     Query(q): Query<InProject>,
 ) -> Result<Json<Value>, Failure> {
@@ -156,9 +161,17 @@ pub async fn offers(
     let wait = crate::verbs::graph::wait_of(&db, row.rid)
         .await
         .map_err(|e| internal(&e))?;
+    let hold = crate::verbs::proposals::hold_of(&db, &q.project, row.rid)
+        .await
+        .map_err(|e| internal(&e))?
+        .map(|(h, _)| h);
+    let mut verbs = rules_offers(&to_item(row), kind, &pending, wait.as_ref(), hold.as_ref());
+    if !caller.owner {
+        verbs.retain(|o| !OWNER_VERBS.contains(&o.verb));
+    }
     Ok(Json(json!({
         "id": id,
-        "verbs": rules_offers(&to_item(row), kind, &pending, wait.as_ref()),
+        "verbs": verbs,
         "priorities": PRIORITIES,
         "levels": COMPLEXITIES,
     })))

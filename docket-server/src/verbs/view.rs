@@ -18,6 +18,25 @@ pub fn brief(row: &Item) -> Brief {
     }
 }
 
+/// The item's status word, with the proposal that holds it read beside its stored columns.
+async fn word<C: ConnectionTrait>(
+    c: &C,
+    row: &Item,
+    waiting: bool,
+    kind: Kind,
+    members: Members,
+) -> Result<&'static str, DbErr> {
+    let proposal = crate::store::holds(c, &[row.rid]).await?.remove(&row.rid);
+    Ok(word_of(
+        &row.state,
+        row.held.as_ref(),
+        proposal,
+        waiting,
+        kind,
+        members,
+    ))
+}
+
 pub async fn item_view<C: ConnectionTrait>(c: &C, row: &Item) -> Result<ItemView, DbErr> {
     let kind = row.item_type.kind();
     let members = if kind.is_plan() {
@@ -60,6 +79,7 @@ pub async fn item_view<C: ConnectionTrait>(c: &C, row: &Item) -> Result<ItemView
         .collect();
     let repos = crate::verbs::labels::repos(c, row.rid).await?;
     let held = HeldFields::of(&row.state, row.held.as_ref());
+    let word = word(c, row, wait.is_some(), kind, members).await?;
     Ok(ItemView {
         project: row.project.clone(),
         key: row.key.clone(),
@@ -96,7 +116,7 @@ pub async fn item_view<C: ConnectionTrait>(c: &C, row: &Item) -> Result<ItemView
         conflict: 0,
         opened_at: row.opened_at.clone(),
         updated_at: row.updated_at.clone(),
-        word: word_of(&row.state, row.held.as_ref(), wait.is_some(), kind, members).to_string(),
+        word: word.to_string(),
         priority: row.priority.clone(),
         item_type: row.item_type.as_str().to_string(),
         superseded_by,

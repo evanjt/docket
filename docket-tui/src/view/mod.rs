@@ -7,6 +7,7 @@ pub mod home;
 pub mod item;
 pub mod plans;
 pub mod project;
+pub mod proposals;
 pub mod settings;
 
 use std::collections::BTreeSet;
@@ -73,6 +74,7 @@ fn build<S: Source>(app: &App<S>) -> Doc {
             )
         }),
         Page::Cadence(c) => cadence::doc(c, full),
+        Page::Proposals(p) => proposals::doc(p, full),
         Page::Help(_) => help::doc(),
     }
 }
@@ -203,7 +205,7 @@ fn keys(page: &Page) -> &'static str {
     match page {
         Page::Home(_) => "j/k move   Enter open a project   ? what everything means   q quit",
         Page::Project(_) => {
-            "Tab/j/k move   Enter open   m all moves   / search   o yours   t plans   p cadence   S settings   : verb   ? help   q quit"
+            "Tab/j/k move   Enter open   m all moves   / search   o yours   t plans   p cadence   P proposals   S settings   : verb   ? help   q quit"
         }
         Page::Browser(_) => {
             "j/k row   Enter open   x mark   a answer   r reply   ! priority   c rate   L link   : verb   ? help"
@@ -217,6 +219,7 @@ fn keys(page: &Page) -> &'static str {
         Page::Settings(_) => {
             "Tab/j/k fact   Enter edit it   : verb   PgUp/PgDn scroll   Esc back   q quit"
         }
+        Page::Proposals(_) => "Tab/j/k move   Enter open   PgUp/PgDn scroll   Esc back   q quit",
         Page::Cadence(_) => "y 90 days or a year   PgUp/PgDn scroll   Esc back   q quit",
         Page::Help(_) => "PgUp/PgDn scroll   Esc back   g home   q quit",
     }

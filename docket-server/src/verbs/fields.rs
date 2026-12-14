@@ -160,7 +160,11 @@ pub async fn edit(
     }
     if let Some(whole) = &req.body {
         body = whole.trim_end_matches('\n').to_string();
-        notes.push("body replaced".to_string());
+        notes.push(
+            req.note
+                .clone()
+                .unwrap_or_else(|| "body replaced".to_string()),
+        );
     }
     if body != r.body {
         cols.push(Field::Body(body.trim_start_matches('\n').to_string()));

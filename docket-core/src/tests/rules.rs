@@ -106,7 +106,7 @@ fn test_require_open_names_the_state_and_resolution() {
 
 #[test]
 fn test_start_takes_an_open_unclaimed_item() {
-    assert!(start(&open("B1"), &ctx(), None).is_ok());
+    assert!(start(&open("B1"), &ctx(), None, None).is_ok());
 }
 
 #[test]
@@ -122,18 +122,18 @@ fn test_the_turn_is_the_owners_while_an_ask_is_open_and_none_once_closed() {
 #[test]
 fn test_start_refusals() {
     assert_eq!(
-        refusal(start(&claimed("B1"), &ctx(), None)),
+        refusal(start(&claimed("B1"), &ctx(), None, None)),
         "B1 is already yours, claimed 2026-09-30T00:00:00Z."
     );
     assert_eq!(
-        refusal(start(&held_elsewhere("B1"), &ctx(), None)),
+        refusal(start(&held_elsewhere("B1"), &ctx(), None, None)),
         "B1 is held by audit/other-2 on otherbox since 2026-09-30T00:00:00Z. Pick another, or --force if that claim is abandoned."
     );
     let forced = Ctx {
         force: true,
         ..ctx()
     };
-    assert!(start(&held_elsewhere("B1"), &forced, None).is_ok());
+    assert!(start(&held_elsewhere("B1"), &forced, None, None).is_ok());
     let mut wait = Wait {
         on: "item",
         item: 7,
@@ -141,24 +141,42 @@ fn test_start_refusals() {
         since: "t".into(),
     };
     assert_eq!(
-        refusal(start(&open("B1"), &ctx(), Some(&wait))),
+        refusal(start(&open("B1"), &ctx(), Some(&wait), None)),
         "B1 is waiting on item Q1 since t. resume it first."
     );
     wait.on = "condition";
     wait.id = "T4".into();
     assert_eq!(
-        refusal(start(&open("B1"), &ctx(), Some(&wait))),
+        refusal(start(&open("B1"), &ctx(), Some(&wait), None)),
         "B1 is waiting on T4, a task on the owner's turn, since t. resume it first."
     );
     assert_eq!(
-        refusal(start(&asked("Q1", None), &ctx(), None)),
+        refusal(start(&asked("Q1", None), &ctx(), None, None)),
         "Q1 is the owner's turn: asked t. reply to it first if you are taking it back."
     );
     assert_eq!(
-        refusal(start(&asked("Q1", Some("needs the handset")), &ctx(), None)),
+        refusal(start(
+            &asked("Q1", Some("needs the handset")),
+            &ctx(),
+            None,
+            None
+        )),
         "Q1 is the owner's turn: needs the handset. reply to it first if you are taking it back."
     );
-    assert!(start(&done("B1"), &ctx(), None).is_err());
+    assert!(start(&done("B1"), &ctx(), None, None).is_err());
+}
+
+#[test]
+fn test_start_refuses_an_item_a_proposal_holds_naming_the_verbs_that_release_it() {
+    assert_eq!(
+        refusal(start(&open("T900"), &ctx(), None, Some("A200"))),
+        "T900 is held by proposal A200, which the owner has not lodged: docket lodge A200, or docket explore for one of its investigations."
+    );
+    let forced = Ctx {
+        force: true,
+        ..ctx()
+    };
+    assert!(start(&open("T900"), &forced, None, Some("A200")).is_err());
 }
 
 #[test]

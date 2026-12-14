@@ -4,7 +4,9 @@
 //! gate run lock, with the old tip kept under `refs/docket/squashed/`. Each done item closed on a
 //! squashed commit is moved onto its group's commit. Each submodule the project names among its
 //! repos is squashed the same way on its own branch first, and the parent's commits pin its new
-//! commits. Nothing is pushed.
+//! commits. Every commit the squash replaced is recorded in the server's squash map with the commit
+//! that replaced it, and `--index` records the squashes kept here that the map lacks. Nothing is
+//! pushed.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ops::Bound;
@@ -13,10 +15,13 @@ use std::process::Command;
 
 use serde_json::Value;
 
-use docket_core::api::{PublicationRequest, Publications};
+use docket_core::api::{
+    InnerMoved, PublicationRequest, Publications, SquashedRecorded, SquashedRequest,
+};
 use docket_core::cut::{Group, Landed, Snapshot, cut};
 use docket_core::fact::{Publish, publish};
 use docket_core::publication::{Publication, Start, push_command, start_at, unpublished};
+use docket_core::squashed::{self, Moved, WORK_REPO, place};
 
 use crate::cmd::audit::shas;
 use crate::cmd::private::{Look, read};
@@ -51,6 +56,8 @@ struct Inner {
     /// The lines the messages file gives this submodule's new commits, one per entry of `new`;
     /// empty when it has no section, and the groups' own lines are used.
     lines: Vec<String>,
+    /// Where each commit the squash replaced went, with the group whose publication records it.
+    moved: Vec<(usize, Moved)>,
 }
 
 /// What the work branch's snapshots since the start landed.
@@ -282,14 +289,30 @@ fn write(ctx: &mut Ctx, s: &Setup, p: &Plan, file: &str) -> Result<Made> {
     git(&s.repo, &["update-ref", &work, &parent, &p.tip]).map_err(Fail::refused)?;
     in_step(&s.repo, &s.work, &p.tip, &parent, &inners);
     let replaced = replaced(&p.landings, &p.groups);
-    for ((g, sha), replaces) in p.groups.iter().zip(&commits).zip(replaced) {
+    let mut moved = moved(&s.repo, p, &commits)?.into_iter();
+    for (n, ((g, sha), replaces)) in p.groups.iter().zip(&commits).zip(replaced).enumerate() {
         let plans: Vec<String> = g.finished.iter().chain(&g.partial).cloned().collect();
+        let inner = inners
+            .iter()
+            .map(|i| InnerMoved {
+                path: i.path.clone(),
+                replaces: i
+                    .moved
+                    .iter()
+                    .filter(|(group, _)| *group == n)
+                    .map(|(_, m)| m.clone())
+                    .collect(),
+            })
+            .filter(|i| !i.replaces.is_empty())
+            .collect();
         let req = PublicationRequest {
             common: ctx.common(false)?,
             published: sha.clone(),
             work: sha.clone(),
             plans,
             replaces,
+            moved: moved.next().unwrap_or_default(),
+            inner,
         };
         let _: Publications = ctx.api.post("publication", &req)?;
         ctx.refresh();
@@ -329,6 +352,48 @@ fn replaced(l: &Landings, groups: &[Group]) -> Vec<Vec<String>> {
             all
         })
         .collect()
+}
+
+/// Where each commit of the squashed range went, by group: each snapshot and the commits it brought
+/// in onto the commit of the first group whose end's tree is reached from it.
+fn moved(repo: &Path, p: &Plan, commits: &[String]) -> Result<Vec<Vec<Moved>>> {
+    let trees = first_parent_trees(repo, &format!("{}..{}", p.start.work, p.tip))?;
+    let tree = |sha: &str| trees.get(sha).cloned().unwrap_or_default();
+    let old: Vec<squashed::Snapshot> = p
+        .landings
+        .snapshots
+        .iter()
+        .zip(&p.landings.brought)
+        .map(|(s, brought)| squashed::Snapshot {
+            sha: s.sha.clone(),
+            tree: tree(&s.sha),
+            brought: brought.clone(),
+        })
+        .collect();
+    let published: Vec<(String, String)> = commits
+        .iter()
+        .zip(&p.groups)
+        .map(|(c, g)| (c.clone(), tree(&g.end)))
+        .collect();
+    let mut by_group = vec![Vec::new(); commits.len()];
+    for m in place(&old, &published).moved {
+        if let Some(n) = commits.iter().position(|c| *c == m.new) {
+            by_group[n].push(m);
+        }
+    }
+    Ok(by_group)
+}
+
+/// Each first-parent commit of `range` with its tree.
+fn first_parent_trees(repo: &Path, range: &str) -> Result<HashMap<String, String>> {
+    Ok(
+        git(repo, &["log", "--first-parent", "--format=%H %T", range])
+            .map_err(Fail::refused)?
+            .lines()
+            .filter_map(|l| l.split_once(' '))
+            .map(|(sha, tree)| (sha.to_string(), tree.to_string()))
+            .collect(),
+    )
 }
 
 /// The old tip kept under a hidden ref named for the moment, a second squash in the same second
@@ -451,6 +516,90 @@ pub fn pushed(ctx: &mut Ctx, reference: &str, range: &str) -> Result<i32> {
         if bad.len() == 1 { "" } else { "s" },
         s.work
     )))
+}
+
+/// `docket squash --index`: each old tip kept under `refs/docket/squashed/` walked back to where
+/// the work branch left it, every commit of that range placed on the work branch's published
+/// commits by tree and recorded in the squash map where it holds none yet. Prints, for each kept
+/// tip, what it recorded and each commit it could not place.
+///
+/// # Errors
+/// The project does not squash, the checkout or the server cannot be read, or git refuses.
+pub fn index(ctx: &mut Ctx) -> Result<i32> {
+    let s = setup(ctx)?;
+    let work = rev(&s.repo, &format!("refs/heads/{}", s.work))
+        .ok_or_else(|| Fail::refused(format!("{} is no branch in this checkout", s.work)))?;
+    let kept = git(
+        &s.repo,
+        &[
+            "for-each-ref",
+            "--format=%(refname) %(objectname)",
+            SQUASHED,
+        ],
+    )
+    .map_err(Fail::refused)?;
+    let kept: Vec<(&str, &str)> = kept.lines().filter_map(|l| l.split_once(' ')).collect();
+    if kept.is_empty() {
+        println!("no squash is kept under {SQUASHED}/ in this checkout");
+        return Ok(0);
+    }
+    for (name, tip) in kept {
+        let Ok(base) = git(&s.repo, &["merge-base", tip, &work]) else {
+            println!("{name}: shares no commit with {}, nothing placed", s.work);
+            continue;
+        };
+        let placed = placed_on(&s.repo, &base, tip, &work)?;
+        let req = SquashedRequest {
+            common: ctx.common(false)?,
+            repo: WORK_REPO.to_string(),
+            moved: placed.moved.clone(),
+        };
+        let recorded: SquashedRecorded = ctx.api.post("squashed", &req)?;
+        println!(
+            "{name}: placed {} of {} commits, recorded {} the map lacked",
+            placed.moved.len(),
+            placed.moved.len() + placed.unplaced.len(),
+            recorded.recorded
+        );
+        for sha in &placed.unplaced {
+            println!(
+                "  {sha} could not be placed: no published commit carries its tree or a later one"
+            );
+        }
+    }
+    Ok(0)
+}
+
+/// The commits of the old chain `base..tip` placed on the work branch's first-parent commits
+/// `base..work`.
+fn placed_on(repo: &Path, base: &str, tip: &str, work: &str) -> Result<squashed::Placed> {
+    let (snapshots, brought) = walk(repo, base, tip)?;
+    let trees = first_parent_trees(repo, &format!("{base}..{tip}"))?;
+    let old: Vec<squashed::Snapshot> = snapshots
+        .iter()
+        .zip(brought)
+        .map(|(s, brought)| squashed::Snapshot {
+            sha: s.sha.clone(),
+            tree: trees.get(&s.sha).cloned().unwrap_or_default(),
+            brought,
+        })
+        .collect();
+    let published: Vec<(String, String)> = git(
+        repo,
+        &[
+            "log",
+            "--first-parent",
+            "--reverse",
+            "--format=%H %T",
+            &format!("{base}..{work}"),
+        ],
+    )
+    .map_err(Fail::refused)?
+    .lines()
+    .filter_map(|l| l.split_once(' '))
+    .map(|(sha, tree)| (sha.to_string(), tree.to_string()))
+    .collect();
+    Ok(place(&old, &published))
 }
 
 /// Prints the push commands, each submodule's first and the parent's last, and returns them.
@@ -882,6 +1031,7 @@ fn inner(
         pins,
         tail,
         lines: Vec::new(),
+        moved: Vec::new(),
     }))
 }
 
@@ -965,6 +1115,7 @@ fn squash_inner(i: &mut Inner, lines: &[String], stamp: &str) -> Result<()> {
         parent = carry_over(&i.dir, old, &parent)?;
         rewritten.insert(old.clone(), parent.clone());
     }
+    inner_moved(i, &rewritten, lines.len().saturating_sub(1))?;
     if !i.was.is_empty() {
         keep(&i.dir, &i.was, stamp)?;
     }
@@ -976,6 +1127,53 @@ fn squash_inner(i: &mut Inner, lines: &[String], stamp: &str) -> Result<()> {
         && let Some(onto) = rewritten.get(&head)
     {
         let _ = git(&i.dir, &["checkout", "--quiet", "--detach", onto]);
+    }
+    Ok(())
+}
+
+/// Where each of the submodule's commits the squash replaced went: every commit up to a pinned one
+/// and past the commits before it onto that pin's squashed commit, its distance the commits after
+/// it to the pin, 0 when it carries the pin's tree; each carried-over commit onto its copy, in the
+/// last group.
+fn inner_moved(i: &mut Inner, rewritten: &HashMap<String, String>, last: usize) -> Result<()> {
+    let mut before = vec![i.base.clone()];
+    for (pin, n) in &i.new {
+        let Some(new) = rewritten.get(pin) else {
+            continue;
+        };
+        let pin_tree = tree_of(&i.dir, pin)?;
+        let mut args = vec!["log", "--reverse", "--format=%H %T", pin.as_str(), "--not"];
+        args.extend(before.iter().map(String::as_str));
+        let listed = git(&i.dir, &args).map_err(Fail::refused)?;
+        let commits: Vec<(&str, &str)> = listed.lines().filter_map(|l| l.split_once(' ')).collect();
+        for (k, (sha, tree)) in commits.iter().enumerate() {
+            let behind = if *tree == pin_tree {
+                0
+            } else {
+                commits.len() - 1 - k
+            };
+            i.moved.push((
+                *n,
+                Moved {
+                    old: (*sha).to_string(),
+                    new: new.clone(),
+                    behind: Some(i64::try_from(behind).unwrap_or(i64::MAX)),
+                },
+            ));
+        }
+        before.push(pin.clone());
+    }
+    for old in &i.tail {
+        if let Some(new) = rewritten.get(old) {
+            i.moved.push((
+                last,
+                Moved {
+                    old: old.clone(),
+                    new: new.clone(),
+                    behind: Some(0),
+                },
+            ));
+        }
     }
     Ok(())
 }

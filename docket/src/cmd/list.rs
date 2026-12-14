@@ -21,7 +21,8 @@ pub const WORDS: &[&str] = &[
     "job failed",
     "blocked",
     "waiting on owner",
-    "parked",
+    "proposed",
+    "shelved",
     "under way",
     "audit due",
 ];

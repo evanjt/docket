@@ -35,6 +35,9 @@ pub const OPTIONAL: &[&str] = &[
     "origin",
     "depends",
     "labels",
+    "proposal",
+    "explored",
+    "anchors",
     "assignments",
 ];
 
@@ -57,6 +60,9 @@ pub const FIELDS: &[&str] = &[
     "origin",
     "depends",
     "labels",
+    "proposal",
+    "explored",
+    "anchors",
     "assignments",
     "opened_at",
     "updated_at",
@@ -92,11 +98,34 @@ pub struct ItemDump {
     pub depends: Option<Vec<Dependency>>,
     /// The labels it was given, never those it inherits; none when it was given none.
     pub labels: Option<Vec<String>>,
+    /// The proposal row of a held idea; none for any other item.
+    pub proposal: Option<ProposalDump>,
+    /// When and where an investigation under a proposal was explored; none until it is.
+    pub explored: Option<ExploredDump>,
+    /// One anchor per repository, with the last check; none when the item is anchored nowhere.
+    pub anchors: Option<Vec<crate::api::Anchor>>,
     /// Every attempt at the item, oldest first; none when it has had none.
     pub assignments: Option<Vec<Assignment>>,
     pub opened_at: String,
     pub updated_at: String,
     pub body: String,
+}
+
+/// The proposal row of an item as its file holds it.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProposalDump {
+    pub proposed_at: String,
+    pub source: Option<String>,
+    pub shelved_until: Option<String>,
+    pub shelved_note: Option<String>,
+    pub lodged_at: Option<String>,
+}
+
+/// The exploration row of an item as its file holds it.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExploredDump {
+    pub at: String,
+    pub host: String,
 }
 
 /// One dependency as an item file holds it: the id of the item depended on, and when it was added.
@@ -146,6 +175,9 @@ pub struct ProjectDump {
     /// Every publication, newest first.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub publications: Vec<crate::publication::Publication>,
+    /// Every squash map row, by repo then old sha; written to its own file, not `project.json`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub squash_map: Vec<crate::squashed::Row>,
 }
 
 /// What changed after a cursor: every project, the items to rewrite and the events to add. A full
@@ -186,6 +218,12 @@ pub fn events_path(slug: &str) -> String {
 #[must_use]
 pub fn project_path(slug: &str) -> String {
     format!("{slug}/project.json")
+}
+
+/// The file holding a project's squash map, one row per line.
+#[must_use]
+pub fn squash_map_path(slug: &str) -> String {
+    format!("{slug}/squash_map.jsonl")
 }
 
 /// An item file: the frontmatter in field order, then the body.
@@ -236,7 +274,10 @@ pub fn event_line(e: &EventDump) -> String {
 /// `project.json`: the row's fields, sorted and indented.
 #[must_use]
 pub fn project_text(p: &ProjectDump) -> String {
-    let value = serde_json::to_value(p).unwrap_or_default();
+    let mut value = serde_json::to_value(p).unwrap_or_default();
+    if let Some(fields) = value.as_object_mut() {
+        fields.remove("squash_map");
+    }
     format!("{}\n", dumps_styled(&value, PROJECT))
 }
 
@@ -296,6 +337,17 @@ pub fn files(page: &DumpPage, read: impl Fn(&str) -> Option<String>) -> Vec<(Str
         .iter()
         .map(|p| (project_path(&p.slug), project_text(p)))
         .collect();
+    out.extend(
+        page.projects
+            .iter()
+            .filter(|p| !p.squash_map.is_empty())
+            .map(|p| {
+                (
+                    squash_map_path(&p.slug),
+                    crate::squashed::rows_text(&p.squash_map),
+                )
+            }),
+    );
     out.extend(
         page.items
             .iter()

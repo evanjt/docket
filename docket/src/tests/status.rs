@@ -7,11 +7,11 @@ fn test_flow_line_reads_the_flow_then_what_is_aside() {
     let total = vec![
         ("done".to_string(), 4),
         ("ready".to_string(), 2),
-        ("parked".to_string(), 1),
+        ("waiting on owner".to_string(), 1),
     ];
     assert_eq!(
         flow_line(&total),
-        "ready 2 > in progress 0 > to land 0 > done 4    parked 1"
+        "ready 2 > in progress 0 > to land 0 > done 4    waiting on owner 1"
     );
 }
 
@@ -286,4 +286,21 @@ fn test_status_text_prints_each_stall_line_under_the_flow_line() {
         "{text}"
     );
     assert!(!render("o/p", &read()).join("\n").contains("Stall:"));
+}
+
+#[test]
+fn test_status_text_prints_the_held_proposals_after_the_plans_line_and_nothing_without_one() {
+    let mut r = read();
+    let text = render("o/p", &r).join("\n");
+    assert!(!text.contains("Proposals:"), "{text}");
+    r.summary["proposals"] = json!({"held": 0, "shelved": 0, "drifted": 0, "items": 0});
+    assert!(!render("o/p", &r).join("\n").contains("Proposals:"));
+    r.summary["proposals"] = json!({"held": 14, "shelved": 2, "drifted": 3, "items": 60});
+    let lines = render("o/p", &r);
+    let plans = lines.iter().position(|l| l.starts_with("Plans: ")).unwrap();
+    assert_eq!(
+        lines[plans + 1],
+        "Proposals: 14 held (2 shelved, 3 drifted): docket proposals"
+    );
+    assert_eq!(json_status(&r)["proposals"]["held"], 14);
 }

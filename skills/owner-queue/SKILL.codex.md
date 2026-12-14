@@ -118,3 +118,7 @@ At each group boundary: closed, replied, opened, what was unblocked for the
 agents, and what remains in the `yours` column. The `docket` screen's owner line
 shows the same numbers live, so name them the way it does: on your side,
 questions, asked, and how many wait behind them.
+
+## Proposals
+
+At the end of the queue, say in one line how many proposals `docket status` counts and that `/ideate` reviews them. Never walk them here.

@@ -22,7 +22,7 @@ static CITE: LazyLock<Regex> = LazyLock::new(|| {
     // The extension has to end where it ends: what follows it is a line number, a non-word
     // character, or the closing backtick.
     Regex::new(&format!(
-        "`([A-Za-z0-9_./()-]+\\.(?:{}))(?::([0-9]+)[^`]*|[^A-Za-z0-9`][^`]*)?`",
+        "`([A-Za-z0-9_./()-]+\\.(?:{}))(?::([0-9]+)(?:-([0-9]+))?[^`]*|[^A-Za-z0-9`][^`]*)?`",
         exts.join("|")
     ))
     .unwrap()
@@ -108,6 +108,30 @@ pub struct Citation {
 #[must_use]
 pub fn citations(body: &str) -> Vec<Citation> {
     let mut out: Vec<Citation> = Vec::new();
+    for (cite, _) in cited(body) {
+        if !out.contains(&cite) {
+            out.push(cite);
+        }
+    }
+    out
+}
+
+/// Every citation [`citations`] reads, with the last line of a cited range (`path:12-30`), once
+/// each.
+#[must_use]
+pub fn cited_ranges(body: &str) -> Vec<(Citation, Option<i64>)> {
+    let mut out: Vec<(Citation, Option<i64>)> = Vec::new();
+    for c in cited(body) {
+        if !out.contains(&c) {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// Each citation in the order written, with the end of its range.
+fn cited(body: &str) -> Vec<(Citation, Option<i64>)> {
+    let mut out = Vec::new();
     let mut label: Option<String> = None;
     for line in body.split('\n') {
         if ORIGINAL.is_match(line) {
@@ -134,9 +158,7 @@ pub fn citations(body: &str) -> Vec<Citation> {
                 line: line_no,
                 kind,
             };
-            if !out.contains(&cite) {
-                out.push(cite);
-            }
+            out.push((cite, m.get(3).and_then(|n| n.as_str().parse().ok())));
         }
     }
     out

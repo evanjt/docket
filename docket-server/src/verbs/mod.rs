@@ -1,5 +1,6 @@
 //! The write verbs: `POST /do/{verb}`, each one rule run inside one transaction.
 
+pub mod anchors;
 pub mod areas;
 pub mod claim;
 pub mod fields;
@@ -8,6 +9,7 @@ pub mod labels;
 pub mod land;
 pub mod open;
 pub mod project;
+pub mod proposals;
 pub mod releases;
 pub mod remap;
 pub mod turn;
@@ -200,6 +202,13 @@ pub fn router() -> Router<DatabaseConnection> {
         .route("/reindex", post(project::reindex))
         .route("/projects-rename", post(project::rename))
         .route("/remap", post(remap::remap))
+        .route("/propose", post(proposals::propose))
+        .route("/lodge", post(proposals::lodge))
+        .route("/explore", post(proposals::explore))
+        .route("/shelve", post(proposals::shelve))
+        .route("/unshelve", post(proposals::unshelve))
+        .route("/anchor", post(anchors::anchor))
+        .route("/anchor-check", post(anchors::check))
 }
 
 #[cfg(test)]

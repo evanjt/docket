@@ -305,3 +305,7 @@ machine: a comment states the rule itself, and tests use invented names.
     docket lead give --session <your session>
 
 Then say `stop` with one line: what ended the loop.
+
+## Held items
+
+An item under a proposal is held until the owner lodges it: never start it, dispatch it or file around it. `docket proposals` lists them.

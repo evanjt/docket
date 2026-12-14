@@ -53,6 +53,7 @@ impl<S: Source> App<S> {
                 self.board(&slug);
             }
             Page::Cadence(_) => self.load_cadence(),
+            Page::Proposals(_) => self.load_proposals(),
             Page::Help(_) => {}
         }
     }
@@ -86,6 +87,20 @@ impl<S: Source> App<S> {
                 }
             }
             (Err(e), _) | (_, Err(e)) => self.flash = Some(e),
+        }
+    }
+
+    fn load_proposals(&mut self) {
+        let Page::Proposals(p) = &self.page else {
+            return;
+        };
+        match self.source.proposals(&p.slug) {
+            Ok(rows) => {
+                if let Page::Proposals(p) = &mut self.page {
+                    p.rows = rows;
+                }
+            }
+            Err(e) => self.flash = Some(e),
         }
     }
 
@@ -169,6 +184,7 @@ impl<S: Source> App<S> {
                 releases,
                 lead,
                 machines,
+                proposals,
             ) = std::thread::scope(|s| {
                 let status = s.spawn(|| source.status(slug));
                 let next = s.spawn(|| source.next(slug, NEXT_ROWS, &Filter::default()));
@@ -181,6 +197,7 @@ impl<S: Source> App<S> {
                 let releases = s.spawn(|| source.releases(slug));
                 let lead = s.spawn(|| source.lead(slug));
                 let machines = s.spawn(|| source.machines());
+                let proposals = s.spawn(|| source.proposals(slug));
                 (
                     joined(status),
                     joined(next),
@@ -193,6 +210,7 @@ impl<S: Source> App<S> {
                     joined(releases),
                     joined(lead),
                     joined(machines),
+                    joined(proposals),
                 )
             });
             let (status, next, wip, recent) = (status?, next?, wip?, recent?);
@@ -209,6 +227,7 @@ impl<S: Source> App<S> {
                 data.trend = whole.daily.iter().map(|d| (d.opened, d.closed)).collect();
             }
             data.releases = releases.unwrap_or_default();
+            data.proposals = held_count(&proposals.unwrap_or_default());
             data.lead = lead.ok();
             data.machines = machines.map(|m| m.machines).unwrap_or_default();
             Ok(data)
@@ -511,6 +530,28 @@ pub fn project_data(
         plans: docket_core::api::Summary::default(),
         yours: Vec::new(),
         questions: 0,
+        proposals: docket_core::board::ProposalCount::default(),
+    }
+}
+
+/// The proposals not lodged, as `docket status` counts them: how many, how many shelved and how many
+/// whose anchor reported drift at its last check.
+#[must_use]
+pub fn held_count(rows: &[serde_json::Value]) -> docket_core::board::ProposalCount {
+    let held: Vec<&serde_json::Value> = rows
+        .iter()
+        .filter(|r| r["state"] == "open" && r["lodged_at"].is_null())
+        .collect();
+    let n = |f: &dyn Fn(&&serde_json::Value) -> bool| held.iter().filter(|r| f(r)).count() as u64;
+    docket_core::board::ProposalCount {
+        held: held.len() as u64,
+        shelved: n(&|r| !r["shelved_until"].is_null()),
+        drifted: n(&|r| {
+            r["anchor"]["drift"]
+                .as_object()
+                .is_some_and(|d| !d.is_empty())
+        }),
+        items: 0,
     }
 }
 
@@ -553,7 +594,11 @@ const SECTIONS: &[(&str, Kind)] = &[
 pub fn plan_rows(board: &Board, open: &std::collections::BTreeSet<String>) -> Vec<PlanRow> {
     let mut out = Vec::new();
     for (heading, kind) in SECTIONS.iter().copied() {
-        let roots = board.open_of(&[kind]);
+        let roots: Vec<_> = board
+            .open_of(&[kind])
+            .into_iter()
+            .filter(|i| i.held_by.is_none())
+            .collect();
         if roots.is_empty() {
             continue;
         }
@@ -620,7 +665,7 @@ fn push_plan(
     }
     let mut kids: Vec<&docket_core::rows::ItemRow> = board.children(item.rid);
     kids.sort_by(|a, b| (&a.key, a.num).cmp(&(&b.key, b.num)));
-    for kid in kids {
+    for kid in kids.into_iter().filter(|k| k.held_by.is_none()) {
         push_plan(board, kid, depth + 1, open, out);
     }
 }

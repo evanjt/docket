@@ -1,6 +1,7 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::member::{Tie, below, children_of};
+use crate::proposal::audit_due;
 use crate::word::Kind;
 
 /// The stored facts the ready queue filters and orders by; `tier` is the item's own, 0 for critical.
@@ -25,6 +26,9 @@ pub struct Candidate<'a> {
     /// The item's area by name.
     pub area: Option<&'a str>,
     pub opened_at: &'a str,
+    /// A proposal the owner has not lodged holds the item, as `proposal::held` reads it: no filter
+    /// reaches it.
+    pub held: bool,
 }
 
 /// The three roles a session takes from the queue with, in the order they rank within a release and
@@ -124,16 +128,18 @@ pub fn holds_to_current(any_release: bool, release: Option<&str>, rid: Option<i6
 }
 
 /// The role an open item is taken by: the one owner of the rule, which the job's role follows. A
-/// plan with children is due for its audit once everything under it, at any depth, is closed; before
-/// that it belongs to no role. A question without its decision belongs to the owner.
+/// plan with children is due for its audit as `proposal::audit_due` says; before that it belongs to
+/// no role. A question without its decision belongs to the owner.
 fn role_of(c: &Candidate, children: &HashMap<i64, Vec<i64>>, open: &HashSet<i64>) -> Option<Role> {
     match c.kind {
         Kind::Work => Some(Role::Work),
         Kind::Audit => {
             let under = below(children, c.rid);
+            let open_members = under.iter().filter(|r| open.contains(r)).count();
+            let closed_members = under.len() - open_members;
             if under.is_empty() {
                 Some(Role::Plan)
-            } else if under.is_disjoint(open) {
+            } else if audit_due(open_members as u64, closed_members as u64, c.held) {
                 Some(Role::Audit)
             } else {
                 None
@@ -175,6 +181,7 @@ fn takeable(
     open: &HashSet<i64>,
 ) -> bool {
     c.open
+        && !c.held
         && c.turn == Some("agent")
         && !c.claimed
         && !c.waiting

@@ -4190,9 +4190,22 @@ async fn test_offers_give_the_owner_the_proposal_verbs_and_an_agent_none() {
     for verb in ["lodge", "explore", "shelve", "unshelve"] {
         assert!(!agent.contains(&verb.to_string()), "{agent:?}");
     }
-    assert!(offered(&s, "ownerkey", "T1").await.iter().all(|v| v != "start"));
-    assert!(offered(&s, "ownerkey", "I1").await.contains(&"explore".to_string()));
-    assert!(!offered(&s, "agentkey", "I1").await.contains(&"explore".to_string()));
+    assert!(
+        offered(&s, "ownerkey", "T1")
+            .await
+            .iter()
+            .all(|v| v != "start")
+    );
+    assert!(
+        offered(&s, "ownerkey", "I1")
+            .await
+            .contains(&"explore".to_string())
+    );
+    assert!(
+        !offered(&s, "agentkey", "I1")
+            .await
+            .contains(&"explore".to_string())
+    );
     let (_, about) = s
         .send(
             Method::GET,
@@ -4204,7 +4217,11 @@ async fn test_offers_give_the_owner_the_proposal_verbs_and_an_agent_none() {
     assert_eq!(about["held_by"], "A1");
     s.ok("shelve", json!({ "id": "A1", "until": "a condition" }))
         .await;
-    assert!(offered(&s, "ownerkey", "A1").await.contains(&"unshelve".to_string()));
+    assert!(
+        offered(&s, "ownerkey", "A1")
+            .await
+            .contains(&"unshelve".to_string())
+    );
 }
 
 #[tokio::test]
